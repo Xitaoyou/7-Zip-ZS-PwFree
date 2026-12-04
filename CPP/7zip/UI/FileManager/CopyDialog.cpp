@@ -9,6 +9,7 @@
 #include "BrowseDialog.h"
 #include "CopyDialog.h"
 #include "LangUtils.h"
+#include "ModernTheme.h"
 
 using namespace NWindows;
 
@@ -31,6 +32,7 @@ bool CCopyDialog::OnInit()
     _path.AddString(Strings[i]);
   _path.SetText(Value);
   SetItemText(IDT_COPY_INFO, Info);
+  NModernUI::StyleDialog(*this);
   NormalizeSize(true);
   return CModalDialog::OnInit();
 }

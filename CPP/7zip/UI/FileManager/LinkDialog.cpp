@@ -9,6 +9,7 @@
 #include "../../../Windows/FileName.h"
 
 #include "LangUtils.h"
+#include "ModernTheme.h"
 
 #include "BrowseDialog.h"
 #include "CopyDialogRes.h"
@@ -175,6 +176,7 @@ bool CLinkDialog::OnInit()
       Set_LinkType_Radio(linkType);
   }
 
+  NModernUI::StyleDialog(*this);
   NormalizeSize();
   return CModalDialog::OnInit();
 }

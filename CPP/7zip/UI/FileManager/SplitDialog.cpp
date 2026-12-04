@@ -5,6 +5,7 @@
 #include "../../../Windows/FileName.h"
 
 #include "LangUtils.h"
+#include "ModernTheme.h"
 
 #include "BrowseDialog.h"
 #include "CopyDialogRes.h"
@@ -43,6 +44,7 @@ bool CSplitDialog::OnInit()
   _pathCombo.SetText(Path);
   AddVolumeItems(_volumeCombo);
   _volumeCombo.SetCurSel(0);
+  NModernUI::StyleDialog(*this);
   NormalizeSize();
   return CModalDialog::OnInit();
 }

@@ -42,6 +42,7 @@ WIN_CTRL_OBJS = \
 
 UI_COMMON_OBJS = \
   $O\ArchiveExtractCallback.obj \
+  $O\ArchiveExpander.obj \
   $O\ArchiveName.obj \
   $O\ArchiveOpenCallback.obj \
   $O\AutoUpdate.obj \

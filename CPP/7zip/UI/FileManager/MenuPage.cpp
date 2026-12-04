@@ -19,6 +19,7 @@
 #include "FormatUtils.h"
 #include "HelpUtils.h"
 #include "LangUtils.h"
+#include "ModernTheme.h"
 #include "MenuPage.h"
 #include "MenuPageRes.h"
 
@@ -289,6 +290,7 @@ bool CMenuPage::OnInit()
   dmlib::setDarkListViewCheckboxes(_listView);
 #endif
 
+  NModernUI::StyleDialog(*this);
   return CPropertyPage::OnInit();
 }
 

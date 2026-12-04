@@ -25,6 +25,9 @@
 #include "../Common/ZipRegistry.h"
 
 #include "CompressDialog.h"
+#include "../Common/ArchiveExpander.h"
+#include "../Common/UiLang.h"
+#include "../FileManager/ModernTheme.h"
 
 #ifndef _UNICODE
 extern bool g_IsNT;
@@ -533,6 +536,7 @@ bool CCompressDialog::OnInit()
   LangSetDlgItems(*this, kLangIDs, Z7_ARRAY_SIZE(kLangIDs));
   // LangSetDlgItemText(*this, IDB_COMPRESS_OPTIONS, IDS_OPTIONS); // IDG_COMPRESS_OPTIONS
   #endif
+  NModernUI::StyleDialog(*this);
 
   {
     size_t size = (size_t)sizeof(size_t) << 29;
@@ -1448,6 +1452,32 @@ bool CCompressDialog::OnCommand(unsigned code, unsigned itemID, LPARAM lParam)
       
       case IDC_COMPRESS_LEVEL:
       {
+        const UInt32 selLevel = GetLevel();
+        if (NArchiveExpander::IsExpandLevel(selLevel) && !Get_ArcInfoEx().Name.IsEqualTo_NoCase(L"zip"))
+        {
+          const int fmtCount = m_Format.GetCount();
+          for (int fi = 0; fi < fmtCount; fi++)
+          {
+            const unsigned arcIdx = (unsigned)(size_t)m_Format.GetItemData(fi);
+            if ((*ArcFormats)[arcIdx].Name.IsEqualTo_NoCase(L"zip"))
+            {
+              m_Format.SetCurSel(fi);
+              SaveOptionsInMem();
+              FormatChanged(true);
+              SetArchiveName2(false);
+              const int lvCount = m_Level.GetCount();
+              for (int li = 0; li < lvCount; li++)
+              {
+                if ((UInt32)(size_t)m_Level.GetItemData(li) == selLevel)
+                {
+                  m_Level.SetCurSel(li);
+                  break;
+                }
+              }
+              break;
+            }
+          }
+        }
         Get_FormatOptions().ResetForLevelChange();
 
         SetMethod(GetMethodID());
@@ -1725,8 +1755,8 @@ void CCompressDialog::SetLevel2()
     }
   }
 
-  const WCHAR t[] = L"Level ";
-  const WCHAR tf[] = L"Fast ";
+  const WCHAR *t = NUiLang::Tr(L"Level ", L"\x7B49\x7EA7 ");
+  const WCHAR *tf = NUiLang::Tr(L"Fast ", L"\x6781\x901F ");
   for (Int32 i = LevelsStart, ir, j = 0; i <= LevelsEnd; i++)
   {
     if (!i && id == kZSTD) continue;
@@ -1780,6 +1810,14 @@ void CCompressDialog::SetLevel2()
       s = LangString(IDS_METHOD_HIGHEST);
     }
     m_Level.AddString_SetItemData(s, (LPARAM)Z7_ZSTD_ULTIMATE_LEV);
+  }
+  if (id != kCopy)
+  {
+    m_Level.AddString_SetItemData(NUiLang::Tr(L"Expand 2x (200% Larger)", L"\x81A8\x80C0 2x (200% \x589E\x5927)"), NArchiveExpander::kLevelExpand2x);
+    m_Level.AddString_SetItemData(NUiLang::Tr(L"Expand 3x (300% Larger)", L"\x81A8\x80C0 3x (300% \x589E\x5927)"), NArchiveExpander::kLevelExpand3x);
+    m_Level.AddString_SetItemData(NUiLang::Tr(L"Expand 5x (500% Larger)", L"\x81A8\x80C0 5x (500% \x589E\x5927)"), NArchiveExpander::kLevelExpand5x);
+    m_Level.AddString_SetItemData(NUiLang::Tr(L"Expand 10x (1000% Larger)", L"\x81A8\x80C0 10x (1000% \x589E\x5927)"), NArchiveExpander::kLevelExpand10x);
+    m_Level.AddString_SetItemData(NUiLang::Tr(L"Expand Max (~210x Extreme)", L"\x6781\x9650\x81A8\x80C0 (~210x \x6700\x5927\x5316)"), NArchiveExpander::kLevelExpandMax);
   }
   SetNearestSelectComboBox(m_Level, level);
 }
@@ -2479,7 +2517,7 @@ UInt64 CCompressDialog::GetComboValue_64(NWindows::NControl::CComboBox &c, int d
 UInt32 CCompressDialog::GetLevel2()
 {
   UInt32 level = GetLevel();
-  if (level == (UInt32)(Int32)-1)
+  if (level == (UInt32)(Int32)-1 || NArchiveExpander::IsExpandLevel(level))
     level = 5;
   return level;
 }
@@ -4014,6 +4052,7 @@ bool COptionsDialog::OnInit()
   // LangSetDlgItemText(*this, IDB_COMPRESS_TIME_DEFAULT, IDB_COMPRESS_TIME_DEFAULT);
   // LangSetDlgItemText(*this, IDX_COMPRESS_TIME_DEFAULT, IDX_COMPRESS_TIME_DEFAULT);
   #endif
+  NModernUI::StyleDialog(*this);
 
   LangString(IDS_COMPRESS_SEC, SecString);
   if (SecString.IsEmpty())

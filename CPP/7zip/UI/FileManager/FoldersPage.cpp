@@ -8,6 +8,7 @@
 #include "../FileManager/BrowseDialog.h"
 #include "../FileManager/HelpUtils.h"
 #include "../FileManager/LangUtils.h"
+#include "../FileManager/ModernTheme.h"
 
 using namespace NWindows;
 
@@ -57,6 +58,7 @@ bool CFoldersPage::OnInit()
   MyEnableControls();
   
   _initMode = false;
+  NModernUI::StyleDialog(*this);
   return CPropertyPage::OnInit();
 }
 

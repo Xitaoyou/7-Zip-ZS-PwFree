@@ -8,6 +8,9 @@
 #ifdef Z7_LANG
 #include "LangUtils.h"
 #endif
+#ifndef Z7_SFX
+#include "ModernTheme.h"
+#endif
 
 using namespace NWindows;
 
@@ -35,6 +38,9 @@ bool CComboDialog::OnInit()
   _comboBox.SetText(Value);
   FOR_VECTOR (i, Strings)
     _comboBox.AddString(Strings[i]);
+#ifndef Z7_SFX
+  NModernUI::StyleDialog(*this);
+#endif
   NormalizeSize();
   return CModalDialog::OnInit();
 }

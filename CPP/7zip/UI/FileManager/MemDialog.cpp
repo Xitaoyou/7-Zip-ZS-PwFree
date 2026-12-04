@@ -18,6 +18,7 @@
 #ifdef Z7_LANG
 #include "LangUtils.h"
 #endif
+#include "ModernTheme.h"
 
 #ifdef Z7_LANG
 static const UInt32 kLangIDs[] =
@@ -171,6 +172,7 @@ bool CMemDialog::OnInit()
   */
   if (!ShowRemember)
     HideItem(IDX_MEM_REMEMBER);
+  NModernUI::StyleDialog(*this);
   return CModalDialog::OnInit();
 }
 

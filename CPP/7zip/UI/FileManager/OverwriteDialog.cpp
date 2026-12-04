@@ -13,6 +13,9 @@
 
 #include "FormatUtils.h"
 #include "LangUtils.h"
+#ifndef Z7_SFX
+#include "ModernTheme.h"
+#endif
 #include "OverwriteDialog.h"
 
 #include "PropertyNameRes.h"
@@ -260,6 +263,9 @@ bool COverwriteDialog::OnInit()
     // ::SetFocus(h);
   }
 
+#ifndef Z7_SFX
+  NModernUI::StyleDialog(*this);
+#endif
   return CModalDialog::OnInit();
 }
 

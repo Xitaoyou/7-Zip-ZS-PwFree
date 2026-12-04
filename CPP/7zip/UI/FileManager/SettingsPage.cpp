@@ -20,6 +20,7 @@
 
 #include "HelpUtils.h"
 #include "LangUtils.h"
+#include "ModernTheme.h"
 #include "RegistryUtils.h"
 #include "SettingsPage.h"
 #include "../Common/UiLang.h"
@@ -317,6 +318,7 @@ bool CSettingsPage::OnInit()
 #endif
 
   _initMode = false;
+  NModernUI::StyleDialog(*this);
   return CPropertyPage::OnInit();
 }
 

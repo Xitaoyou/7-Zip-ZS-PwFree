@@ -7,6 +7,7 @@
 #ifdef Z7_LANG
 #include "LangUtils.h"
 #endif
+#include "ModernTheme.h"
 
 bool CEditDialog::OnInit()
 {
@@ -18,6 +19,7 @@ bool CEditDialog::OnInit()
   SetText(Title);
   _edit.SetText(Text);
 
+  NModernUI::StyleDialog(*this);
   NormalizeSize();
   return CModalDialog::OnInit();
 }

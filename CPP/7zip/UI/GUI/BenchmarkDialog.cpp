@@ -23,6 +23,7 @@
 #include "../FileManager/DialogSize.h"
 #include "../FileManager/HelpUtils.h"
 #include "../FileManager/LangUtils.h"
+#include "../FileManager/ModernTheme.h"
 #include "../FileManager/resourceGui.h"
 
 #include "../../MyVersion.h"
@@ -638,6 +639,7 @@ bool CBenchmarkDialog::OnInit()
 
   RestartBenchmark();
 
+  NModernUI::StyleDialog(*this);
   return CModalDialog::OnInit();
 }
 

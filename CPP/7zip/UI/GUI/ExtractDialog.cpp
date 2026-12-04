@@ -16,6 +16,9 @@
 
 #include "../FileManager/BrowseDialog.h"
 #include "../FileManager/LangUtils.h"
+#ifndef Z7_SFX
+#include "../FileManager/ModernTheme.h"
+#endif
 #include "../FileManager/resourceGui.h"
 
 #include "ExtractDialog.h"
@@ -239,6 +242,9 @@ bool CExtractDialog::OnInit()
   // CWindow filesWindow = GetItem(IDC_EXTRACT_RADIO_FILES);
   // filesWindow.Enable(_enableFilesButton);
 
+#ifndef Z7_SFX
+  NModernUI::StyleDialog(*this);
+#endif
   NormalizePosition();
 
   return CModalDialog::OnInit();

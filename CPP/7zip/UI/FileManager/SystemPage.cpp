@@ -19,6 +19,7 @@
 #include "HelpUtils.h"
 #include "IFolder.h"
 #include "LangUtils.h"
+#include "ModernTheme.h"
 #include "PropertyNameRes.h"
 #include "SystemPage.h"
 #include "SystemPageRes.h"
@@ -262,6 +263,9 @@ bool CSystemPage::OnInit()
   if (_listView.GetItemCount() > 0)
     _listView.SetItemState(0, LVIS_FOCUSED, LVIS_FOCUSED);
 
+  NModernUI::StyleDialog(*this);
+  if (::GetParent(*this))
+    NModernUI::StyleDialog(::GetParent(*this));
   return CPropertyPage::OnInit();
 }
 

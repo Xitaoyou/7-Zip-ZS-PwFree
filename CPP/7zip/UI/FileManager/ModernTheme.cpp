@@ -524,4 +524,45 @@ void StyleStatusBar(HWND hStatusBar)
   }
 }
 
+namespace {
+
+struct CDialogStyleCtx
+{
+  HFONT Font;
+  bool IsDark;
+};
+
+static BOOL CALLBACK StyleDialogChildProc(HWND hChild, LPARAM lParam)
+{
+  const CDialogStyleCtx *ctx = (const CDialogStyleCtx *)lParam;
+  if (!ctx)
+    return FALSE;
+  if (ctx->Font)
+    ::SendMessageW(hChild, WM_SETFONT, (WPARAM)ctx->Font, TRUE);
+
+  wchar_t cls[64];
+  cls[0] = 0;
+  ::GetClassNameW(hChild, cls, 64);
+  if (::_wcsicmp(cls, L"msctls_progress32") != 0)
+    ApplyUxTheme(hChild, ctx->IsDark ? L"DarkMode_Explorer" : L"Explorer");
+  return TRUE;
+}
+
+} // namespace
+
+void StyleDialog(HWND hDlg)
+{
+  if (!hDlg)
+    return;
+  ApplyWindowChrome(hDlg);
+  const UINT dpi = GetDpiForHwnd(hDlg);
+  const CPalette pal = GetPalette();
+  CDialogStyleCtx ctx;
+  ctx.Font = GetCachedUiFont(dpi, 90, FW_NORMAL);
+  ctx.IsDark = pal.IsDark;
+  if (ctx.Font)
+    ::SendMessageW(hDlg, WM_SETFONT, (WPARAM)ctx.Font, TRUE);
+  ::EnumChildWindows(hDlg, StyleDialogChildProc, (LPARAM)&ctx);
+}
+
 } // namespace NModernUI

@@ -8,6 +8,7 @@
 #include "BrowseDialog.h"
 #include "HelpUtils.h"
 #include "LangUtils.h"
+#include "ModernTheme.h"
 #include "RegistryUtils.h"
 
 using namespace NWindows;
@@ -55,6 +56,7 @@ bool CEditPage::OnInit()
 
   _initMode = false;
 
+  NModernUI::StyleDialog(*this);
   return CPropertyPage::OnInit();
 }
 

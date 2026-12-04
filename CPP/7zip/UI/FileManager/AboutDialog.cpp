@@ -13,6 +13,7 @@
 
 #include "HelpUtils.h"
 #include "LangUtils.h"
+#include "ModernTheme.h"
 
 #ifdef Z7_LANG
 static const UInt32 kLangIDs[] =
@@ -21,8 +22,8 @@ static const UInt32 kLangIDs[] =
 };
 #endif
 
-#define kHomePageURL  TEXT("https://www.7-zip.org/")
-#define kHomePageURL2 TEXT("https://github.com/mcmilk/7-Zip-zstd/")
+#define kHomePageURL  TEXT("https://github.com/Xitaoyou/7-Zip-ZS-PwFree")
+#define kHomePageURL2 TEXT("https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases")
 #define kHelpTopic "start.htm"
 
 #define LLL_(quote) L##quote
@@ -46,9 +47,10 @@ bool CAboutDialog::OnInit()
   LangSetWindowText(*this, IDD_ABOUT);
   LangSetDlgItems(*this, kLangIDs, Z7_ARRAY_SIZE(kLangIDs));
   #endif
-  SetItemText(IDT_ABOUT_VERSION, UString("7-Zip " MY_VERSION_CPU));
+  SetItemText(IDT_ABOUT_VERSION, UString("UnlockZip v2.2.0 (" MY_VERSION_CPU ")"));
   SetItemText(IDT_ABOUT_DATE, LLL(MY_DATE));
   
+  NModernUI::StyleDialog(*this);
   NormalizePosition();
   return CModalDialog::OnInit();
 }

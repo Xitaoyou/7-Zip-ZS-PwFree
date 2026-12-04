@@ -11,6 +11,7 @@
 #ifdef Z7_LANG
 #include "LangUtils.h"
 #endif
+#include "ModernTheme.h"
 
 using namespace NWindows;
 
@@ -126,6 +127,7 @@ bool CListViewDialog::OnInit()
     _listView.SetColumnWidthAuto(1);
   StringsWereChanged = false;
 
+  NModernUI::StyleDialog(*this);
   NormalizeSize();
   return CModalDialog::OnInit();
 }

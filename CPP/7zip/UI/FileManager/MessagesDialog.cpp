@@ -9,6 +9,7 @@
 #include "MessagesDialog.h"
 
 #include "LangUtils.h"
+#include "ModernTheme.h"
 
 #include "ProgressDialog2Res.h"
 
@@ -55,6 +56,7 @@ bool CMessagesDialog::OnInit()
 
   _messageList.SetColumnWidthAuto(0);
   _messageList.SetColumnWidthAuto(1);
+  NModernUI::StyleDialog(*this);
   NormalizeSize();
   return CModalDialog::OnInit();
 }

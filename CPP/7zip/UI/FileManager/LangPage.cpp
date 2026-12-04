@@ -11,6 +11,7 @@
 #include "LangPage.h"
 #include "LangPageRes.h"
 #include "LangUtils.h"
+#include "ModernTheme.h"
 #include "RegistryUtils.h"
 #include "../Common/UiLang.h"
 
@@ -291,6 +292,7 @@ bool CLangPage::OnInit()
   
   if (!error.IsEmpty())
     MessageBoxW(NULL, error, L"Error in Lang file", MB_ICONERROR);
+  NModernUI::StyleDialog(*this);
   return CPropertyPage::OnInit();
 }
 

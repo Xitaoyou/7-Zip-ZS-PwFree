@@ -55,6 +55,9 @@ void StyleStatusBar(HWND hStatusBar);
 // Helper to draw a rounded rectangle using pure Win32 GDI.
 void FillRoundRectGdi(HDC hdc, const RECT &rc, int radius, COLORREF fill, COLORREF border, bool drawBorder);
 
+// Apply modern Win11 chrome, ClearType Microsoft YaHei UI / Segoe UI font, and Explorer theming to a dialog and its child controls.
+void StyleDialog(HWND hDlg);
+
 }
 
 #endif

@@ -21,6 +21,7 @@
 
 #include "CompressDialog.h"
 #include "UpdateGUI.h"
+#include "../Common/ArchiveExpander.h"
 
 #include "resource2.h"
 
@@ -555,8 +556,33 @@ HRESULT UpdateGUI(
   bool needSetPath  = true;
   if (showDialog)
   {
-    RINOK(ShowDialog(codecs, censor.CensorPaths, options, callback, hwndParent))
-    needSetPath = false;
+    UInt32 expandPercent = 0;
+    {
+      // Peek selected level via ShowDialog -> options
+      RINOK(ShowDialog(codecs, censor.CensorPaths, options, callback, hwndParent))
+      needSetPath = false;
+      FOR_VECTOR (pi, options.MethodMode.Properties)
+      {
+        const CProperty &prop = options.MethodMode.Properties[pi];
+        if (prop.Name.IsEqualTo_Ascii_NoCase("x"))
+        {
+          const wchar_t *end = NULL;
+          const UInt32 lv = ConvertStringToUInt32(prop.Value, &end);
+          if (NArchiveExpander::IsExpandLevel(lv))
+            expandPercent = NArchiveExpander::LevelToTargetPercent(lv);
+        }
+      }
+    }
+    if (expandPercent != 0)
+    {
+      UString outZip = fs2us(options.ArchivePath.GetFinalPath());
+      int dot = outZip.ReverseFind_Dot();
+      int sep = outZip.ReverseFind_PathSepar();
+      if (dot > sep)
+        outZip.DeleteFrom((unsigned)dot);
+      outZip += L".zip";
+      return NArchiveExpander::ExpandToZipWithProgress(censor, outZip, expandPercent, hwndParent);
+    }
   }
   if (options.SfxMode && options.SfxModule.IsEmpty())
   {
