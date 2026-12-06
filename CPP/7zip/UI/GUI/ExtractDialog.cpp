@@ -17,6 +17,7 @@
 #include "../FileManager/BrowseDialog.h"
 #include "../FileManager/LangUtils.h"
 #ifndef Z7_SFX
+#include "../Common/UiLang.h"
 #include "../FileManager/ModernTheme.h"
 #endif
 #include "../FileManager/resourceGui.h"
@@ -245,6 +246,16 @@ bool CExtractDialog::OnInit()
 #ifndef Z7_SFX
   NModernUI::StyleDialog(*this);
 #endif
+  _advancedMode = false;
+  RECT wr;
+  GetWindowRect(&wr);
+  _fullDlgHeight = wr.bottom - wr.top;
+  RECT br;
+  ::GetWindowRect(GetItem(IDOK), &br);
+  POINT pt = { br.left, br.top };
+  ::ScreenToClient(*this, &pt);
+  _fullBtnY = pt.y;
+  ApplyAdvancedMode();
   NormalizePosition();
 
   return CModalDialog::OnInit();
@@ -264,6 +275,10 @@ bool CExtractDialog::OnButtonClicked(unsigned buttonID, HWND buttonHWND)
 {
   switch (buttonID)
   {
+    case IDB_EXTRACT_ADVANCED:
+      _advancedMode = !_advancedMode;
+      ApplyAdvancedMode();
+      return true;
     case IDB_EXTRACT_SET_PATH:
       OnButtonSetPath();
       return true;
@@ -279,6 +294,60 @@ bool CExtractDialog::OnButtonClicked(unsigned buttonID, HWND buttonHWND)
     #endif
   }
   return CModalDialog::OnButtonClicked(buttonID, buttonHWND);
+}
+
+void CExtractDialog::ApplyAdvancedMode()
+{
+  static const UINT kAdvIds[] = {
+    IDT_EXTRACT_PATH_MODE,
+    IDC_EXTRACT_PATH_MODE,
+    IDT_EXTRACT_OVERWRITE_MODE,
+    IDC_EXTRACT_OVERWRITE_MODE,
+    IDX_EXTRACT_ELIM_DUP,
+    IDX_EXTRACT_NT_SECUR
+  };
+  for (unsigned i = 0; i < Z7_ARRAY_SIZE(kAdvIds); i++)
+    ShowItem_Bool(kAdvIds[i], _advancedMode);
+  ShowItem_Bool(IDHELP, false);
+
+  int btnY = _fullBtnY;
+  int dlgH = _fullDlgHeight;
+  if (!_advancedMode)
+  {
+    RECT dluRect = { 0, 112, 0, 134 };
+    ::MapDialogRect(*this, &dluRect);
+    RECT cr, wr;
+    GetClientRect(&cr);
+    GetWindowRect(&wr);
+    const int ncH = (wr.bottom - wr.top) - cr.bottom;
+    btnY = dluRect.top;
+    dlgH = dluRect.bottom + ncH;
+  }
+
+  static const UINT kBtnIds[] = { IDB_EXTRACT_ADVANCED, IDOK, IDCANCEL };
+  for (unsigned i = 0; i < Z7_ARRAY_SIZE(kBtnIds); i++)
+  {
+    HWND hBtn = GetItem(kBtnIds[i]);
+    if (hBtn)
+    {
+      RECT br;
+      ::GetWindowRect(hBtn, &br);
+      POINT pt = { br.left, br.top };
+      ::ScreenToClient(*this, &pt);
+      ::SetWindowPos(hBtn, NULL, pt.x, btnY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+  }
+#ifndef Z7_SFX
+  SetItemText(IDB_EXTRACT_ADVANCED, NUiLang::Tr(
+      _advancedMode ? L"<< Simple" : L"Advanced >>",
+      _advancedMode ? L"<< \x6536\x8D77\x9AD8\x7EA7" : L"\x9AD8\x7EA7\x9009\x9879 >>"));
+#else
+  SetItemText(IDB_EXTRACT_ADVANCED, _advancedMode ? L"<< Simple" : L"Advanced >>");
+#endif
+
+  RECT wr;
+  GetWindowRect(&wr);
+  ::SetWindowPos(*this, NULL, 0, 0, wr.right - wr.left, dlgH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void CExtractDialog::OnButtonSetPath()

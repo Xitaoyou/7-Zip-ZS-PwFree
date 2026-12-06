@@ -64,12 +64,6 @@ static const CContextMenuItem kMenuItems[] =
   { IDS_CONTEXT_COMPRESS_TO, kCompressTo7z },
   { IDS_CONTEXT_COMPRESS_TO, kCompressToZip },
 
-  #ifndef UNDER_CE
-  { IDS_CONTEXT_COMPRESS_EMAIL, kCompressEmail },
-  { IDS_CONTEXT_COMPRESS_TO_EMAIL, kCompressTo7zEmail },
-  { IDS_CONTEXT_COMPRESS_TO_EMAIL, kCompressToZipEmail },
-  #endif
-
   { IDS_PROP_CHECKSUM, kCRC },
   { IDS_PROP_CHECKSUM, kCRC_Cascaded },
 };

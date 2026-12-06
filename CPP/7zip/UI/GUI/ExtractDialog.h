@@ -68,6 +68,10 @@ class CExtractDialog: public NWindows::NControl::CModalDialog
   #endif
   
   bool IsShowPasswordChecked() const { return IsButtonCheckedBool(IDX_PASSWORD_SHOW); }
+  bool _advancedMode;
+  int _fullDlgHeight;
+  int _fullBtnY;
+  void ApplyAdvancedMode();
 public:
   // bool _enableSelectedFilesButton;
   // bool _enableFilesButton;

@@ -648,7 +648,16 @@ bool CCompressDialog::OnInit()
 
   FormatChanged(false); // isChanged
 
-  // OnButtonSFX();
+  _advancedMode = false;
+  RECT wr;
+  GetWindowRect(&wr);
+  _fullDlgHeight = wr.bottom - wr.top;
+  RECT br;
+  ::GetWindowRect(GetItem(IDOK), &br);
+  POINT pt = { br.left, br.top };
+  ::ScreenToClient(*this, &pt);
+  _fullBtnY = pt.y;
+  ApplyAdvancedMode();
 
   NormalizePosition();
 
@@ -691,6 +700,12 @@ bool CCompressDialog::OnButtonClicked(unsigned buttonID, HWND buttonHWND)
 {
   switch (buttonID)
   {
+    case IDB_COMPRESS_ADVANCED:
+    {
+      _advancedMode = !_advancedMode;
+      ApplyAdvancedMode();
+      return true;
+    }
     case IDB_COMPRESS_SET_ARCHIVE:
     {
       OnButtonSetArchive();
@@ -717,6 +732,79 @@ bool CCompressDialog::OnButtonClicked(unsigned buttonID, HWND buttonHWND)
     }
   }
   return CModalDialog::OnButtonClicked(buttonID, buttonHWND);
+}
+
+void CCompressDialog::ApplyAdvancedMode()
+{
+  static const UINT kAdvIds[] = {
+    IDT_COMPRESS_METHOD,
+    IDC_COMPRESS_METHOD,
+    IDT_COMPRESS_DICTIONARY,
+    IDC_COMPRESS_DICTIONARY,
+    IDT_COMPRESS_ORDER,
+    IDC_COMPRESS_ORDER,
+    IDT_COMPRESS_SOLID,
+    IDC_COMPRESS_SOLID,
+    IDT_COMPRESS_THREADS,
+    IDC_COMPRESS_THREADS,
+    IDT_COMPRESS_HARDWARE_THREADS,
+    IDT_COMPRESS_MEMORY,
+    IDC_COMPRESS_MEM_USE,
+    IDT_COMPRESS_MEMORY_VALUE,
+    IDT_COMPRESS_MEMORY_DE,
+    IDT_COMPRESS_MEMORY_DE_VALUE,
+    IDB_COMPRESS_OPTIONS,
+    IDT_COMPRESS_OPTIONS,
+    IDT_COMPRESS_UPDATE_MODE,
+    IDC_COMPRESS_UPDATE_MODE,
+    IDT_COMPRESS_PATH_MODE,
+    IDC_COMPRESS_PATH_MODE,
+    IDT_COMPRESS_ENCRYPTION_METHOD,
+    IDC_COMPRESS_ENCRYPTION_METHOD,
+    IDG_COMPRESS_OPTIONS,
+    IDX_COMPRESS_SFX,
+    IDX_COMPRESS_SHARED,
+    IDT_COMPRESS_PARAMETERS,
+    IDE_COMPRESS_PARAMETERS
+  };
+  for (unsigned i = 0; i < Z7_ARRAY_SIZE(kAdvIds); i++)
+    ShowItem_Bool(kAdvIds[i], _advancedMode);
+  ShowItem_Bool(IDHELP, false);
+
+  int btnY = _fullBtnY;
+  int dlgH = _fullDlgHeight;
+  if (!_advancedMode)
+  {
+    RECT dluRect = { 0, 164, 0, 186 };
+    ::MapDialogRect(*this, &dluRect);
+    RECT cr, wr;
+    GetClientRect(&cr);
+    GetWindowRect(&wr);
+    const int ncH = (wr.bottom - wr.top) - cr.bottom;
+    btnY = dluRect.top;
+    dlgH = dluRect.bottom + ncH;
+  }
+
+  static const UINT kBtnIds[] = { IDB_COMPRESS_ADVANCED, IDOK, IDCANCEL };
+  for (unsigned i = 0; i < Z7_ARRAY_SIZE(kBtnIds); i++)
+  {
+    HWND hBtn = GetItem(kBtnIds[i]);
+    if (hBtn)
+    {
+      RECT br;
+      ::GetWindowRect(hBtn, &br);
+      POINT pt = { br.left, br.top };
+      ::ScreenToClient(*this, &pt);
+      ::SetWindowPos(hBtn, NULL, pt.x, btnY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+  }
+  SetItemText(IDB_COMPRESS_ADVANCED, NUiLang::Tr(
+      _advancedMode ? L"<< Simple" : L"Advanced >>",
+      _advancedMode ? L"<< \x6536\x8D77\x9AD8\x7EA7" : L"\x9AD8\x7EA7\x9009\x9879 >>"));
+
+  RECT wr;
+  GetWindowRect(&wr);
+  ::SetWindowPos(*this, NULL, 0, 0, wr.right - wr.left, dlgH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void CCompressDialog::CheckSFXControlsEnable()

@@ -26,6 +26,7 @@
 #include "../FileManager/FormatUtils.h"
 #include "../FileManager/LangUtils.h"
 #include "../FileManager/PropertyName.h"
+#include "../FileManager/resourceGui.h"
 
 #include "ContextMenu.h"
 #include "ContextMenuFlags.h"
@@ -654,7 +655,39 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
   {
     ODS("### 45")
     if (!_bitmap)
-      _bitmap = ::LoadBitmap(g_hInstance, MAKEINTRESOURCE(IDB_MENU_LOGO));
+    {
+      const int cx = ::GetSystemMetrics(SM_CXSMICON);
+      const int cy = ::GetSystemMetrics(SM_CYSMICON);
+      HICON hIcon = (HICON)::LoadImageW(g_hInstance, MAKEINTRESOURCEW(IDI_ICON), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+      if (hIcon)
+      {
+        BITMAPINFO bmi;
+        ZeroMemory(&bmi, sizeof(bmi));
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = cx;
+        bmi.bmiHeader.biHeight = cy;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void *bits = NULL;
+        HDC hdcScreen = ::GetDC(NULL);
+        HBITMAP hDIB = ::CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (hDIB)
+        {
+          HDC hdcMem = ::CreateCompatibleDC(hdcScreen);
+          HGDIOBJ oldBmp = ::SelectObject(hdcMem, hDIB);
+          ::DrawIconEx(hdcMem, 0, 0, hIcon, cx, cy, 0, NULL, DI_NORMAL);
+          ::SelectObject(hdcMem, oldBmp);
+          ::DeleteDC(hdcMem);
+          _bitmap = hDIB;
+        }
+        if (hdcScreen)
+          ::ReleaseDC(NULL, hdcScreen);
+        ::DestroyIcon(hIcon);
+      }
+      if (!_bitmap)
+        _bitmap = ::LoadBitmap(g_hInstance, MAKEINTRESOURCE(IDB_MENU_LOGO));
+    }
     bitmap = _bitmap;
   }
 
@@ -777,9 +810,8 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
           MyInsertMenu(popupMenu, subIndex++, currentCommandID++, mainString, bitmap);
         }
       }
-      if ((contextMenuFlags & NContextMenuFlags::kOpenAs) != 0
-          // && (!thereIsMainOpenItem || !FindExt(kNoOpenAsExtensions, fi0.Name))
-          && hMenu // we want to reduce number of menu items below 16
+      if (ci.Cascaded.Val && (contextMenuFlags & NContextMenuFlags::kOpenAs) != 0
+          && hMenu
           )
       {
         CMenu subMenu;
@@ -863,15 +895,6 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
           specFolder = GetSubFolderNameForExtract(fs2us(fi0.Name));
         specFolder.Add_PathSepar();
 
-        if ((contextMenuFlags & NContextMenuFlags::kExtract) != 0)
-        {
-          // Extract
-          CCommandMapItem cmi;
-          cmi.Folder = baseFolder + specFolder;
-          AddCommand(kExtract, mainString, cmi);
-          MyInsertMenu(popupMenu, subIndex++, currentCommandID++, mainString, bitmap);
-        }
-
         if ((contextMenuFlags & NContextMenuFlags::kExtractHere) != 0)
         {
           // Extract Here
@@ -892,9 +915,18 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
           Set_UserString_in_LastCommand(s);
           MyInsertMenu(popupMenu, subIndex++, currentCommandID++, s, bitmap);
         }
+
+        if ((contextMenuFlags & NContextMenuFlags::kExtract) != 0)
+        {
+          // Extract
+          CCommandMapItem cmi;
+          cmi.Folder = baseFolder + specFolder;
+          AddCommand(kExtract, mainString, cmi);
+          MyInsertMenu(popupMenu, subIndex++, currentCommandID++, mainString, bitmap);
+        }
       }
 
-      if ((contextMenuFlags & NContextMenuFlags::kTest) != 0)
+      if (needExtendedVerbs && (contextMenuFlags & NContextMenuFlags::kTest) != 0)
       {
         // Test
         CCommandMapItem cmi;
@@ -940,95 +972,57 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
     arcName_zip_Show += ".zip";
 
 
-    // Compress
-    if ((contextMenuFlags & NContextMenuFlags::kCompress) != 0)
+    if (!needExtract || needExtendedVerbs)
     {
-      CCommandMapItem cmi;
-      if (_dropMode)
-        cmi.Folder = _dropPath;
-      else
-        cmi.Folder = fs2us(folderPrefix);
-      cmi.ArcName = arcName;
-      AddCommand(kCompress, mainString, cmi);
-      MyInsertMenu(popupMenu, subIndex++, currentCommandID++, mainString, bitmap);
-    }
+      // CompressToZip (Bandizip-style clean order: .zip -> .7z -> Add to archive...)
+      if (contextMenuFlags & NContextMenuFlags::kCompressToZip &&
+          !arcName_zip.IsEqualTo_NoCase(fs2us(fi0.Name)))
+      {
+        CCommandMapItem cmi;
+        UString s;
+        if (_dropMode)
+          cmi.Folder = _dropPath;
+        else
+          cmi.Folder = fs2us(folderPrefix);
+        cmi.ArcName = arcName_zip;
+        cmi.ArcType = "zip";
+        AddCommand(kCompressToZip, s, cmi);
+        MyFormatNew_ReducedName(s, arcName_zip_Show);
+        Set_UserString_in_LastCommand(s);
+        MyInsertMenu(popupMenu, subIndex++, currentCommandID++, s, bitmap);
+      }
 
-    #ifdef EMAIL_SUPPORT
-    // CompressEmail
-    if ((contextMenuFlags & NContextMenuFlags::kCompressEmail) != 0 && !_dropMode)
-    {
-      CCommandMapItem cmi;
-      cmi.ArcName = arcName;
-      AddCommand(kCompressEmail, mainString, cmi);
-      MyInsertMenu(popupMenu, subIndex++, currentCommandID++, mainString, bitmap);
-    }
-    #endif
+      // CompressTo7z
+      if (contextMenuFlags & NContextMenuFlags::kCompressTo7z &&
+          !arcName_7z.IsEqualTo_NoCase(fs2us(fi0.Name)))
+      {
+        CCommandMapItem cmi;
+        UString s;
+        if (_dropMode)
+          cmi.Folder = _dropPath;
+        else
+          cmi.Folder = fs2us(folderPrefix);
+        cmi.ArcName = arcName_7z;
+        cmi.ArcType = "7z";
+        AddCommand(kCompressTo7z, s, cmi);
+        MyFormatNew_ReducedName(s, arcName_7z_Show);
+        Set_UserString_in_LastCommand(s);
+        MyInsertMenu(popupMenu, subIndex++, currentCommandID++, s, bitmap);
+      }
 
-    // CompressTo7z
-    if (contextMenuFlags & NContextMenuFlags::kCompressTo7z &&
-        !arcName_7z.IsEqualTo_NoCase(fs2us(fi0.Name)))
-    {
-      CCommandMapItem cmi;
-      UString s;
-      if (_dropMode)
-        cmi.Folder = _dropPath;
-      else
-        cmi.Folder = fs2us(folderPrefix);
-      cmi.ArcName = arcName_7z;
-      cmi.ArcType = "7z";
-      AddCommand(kCompressTo7z, s, cmi);
-      MyFormatNew_ReducedName(s, arcName_7z_Show);
-      Set_UserString_in_LastCommand(s);
-      MyInsertMenu(popupMenu, subIndex++, currentCommandID++, s, bitmap);
+      // Compress
+      if ((contextMenuFlags & NContextMenuFlags::kCompress) != 0)
+      {
+        CCommandMapItem cmi;
+        if (_dropMode)
+          cmi.Folder = _dropPath;
+        else
+          cmi.Folder = fs2us(folderPrefix);
+        cmi.ArcName = arcName;
+        AddCommand(kCompress, mainString, cmi);
+        MyInsertMenu(popupMenu, subIndex++, currentCommandID++, mainString, bitmap);
+      }
     }
-
-    #ifdef EMAIL_SUPPORT
-    // CompressTo7zEmail
-    if ((contextMenuFlags & NContextMenuFlags::kCompressTo7zEmail) != 0  && !_dropMode)
-    {
-      CCommandMapItem cmi;
-      UString s;
-      cmi.ArcName = arcName_7z;
-      cmi.ArcType = "7z";
-      AddCommand(kCompressTo7zEmail, s, cmi);
-      MyFormatNew_ReducedName(s, arcName_7z_Show);
-      Set_UserString_in_LastCommand(s);
-      MyInsertMenu(popupMenu, subIndex++, currentCommandID++, s, bitmap);
-    }
-    #endif
-
-    // CompressToZip
-    if (contextMenuFlags & NContextMenuFlags::kCompressToZip &&
-        !arcName_zip.IsEqualTo_NoCase(fs2us(fi0.Name)))
-    {
-      CCommandMapItem cmi;
-      UString s;
-      if (_dropMode)
-        cmi.Folder = _dropPath;
-      else
-        cmi.Folder = fs2us(folderPrefix);
-      cmi.ArcName = arcName_zip;
-      cmi.ArcType = "zip";
-      AddCommand(kCompressToZip, s, cmi);
-      MyFormatNew_ReducedName(s, arcName_zip_Show);
-      Set_UserString_in_LastCommand(s);
-      MyInsertMenu(popupMenu, subIndex++, currentCommandID++, s, bitmap);
-    }
-
-    #ifdef EMAIL_SUPPORT
-    // CompressToZipEmail
-    if ((contextMenuFlags & NContextMenuFlags::kCompressToZipEmail) != 0  && !_dropMode)
-    {
-      CCommandMapItem cmi;
-      UString s;
-      cmi.ArcName = arcName_zip;
-      cmi.ArcType = "zip";
-      AddCommand(kCompressToZipEmail, s, cmi);
-      MyFormatNew_ReducedName(s, arcName_zip_Show);
-      Set_UserString_in_LastCommand(s);
-      MyInsertMenu(popupMenu, subIndex++, currentCommandID++, s, bitmap);
-    }
-    #endif
   }
 
   ODS("### 300")
@@ -1059,8 +1053,8 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
        NContextMenuFlags::kCRC_Cascaded)) != 0);
   
   if (
-      // !_isMenuForFM && // 21.04: we don't hide CRC SHA menu in 7-Zip FM
-      needCrc
+      ((flags & Z7_WIN_CMF_EXTENDEDVERBS) != 0)
+      && needCrc
       && currentCommandID + 1 < commandIDLast)
   {
     CMenu subMenu;

@@ -253,6 +253,11 @@ public:
 
   void SetEncryptionMethod();
 
+  bool _advancedMode;
+  int _fullDlgHeight;
+  int _fullBtnY;
+  void ApplyAdvancedMode();
+
   int AddDict2(size_t sizeReal, size_t sizeShow);
   int AddDict(size_t size);
   // int AddDict_Chain(size_t size);

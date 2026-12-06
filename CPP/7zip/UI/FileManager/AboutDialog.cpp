@@ -47,7 +47,7 @@ bool CAboutDialog::OnInit()
   LangSetWindowText(*this, IDD_ABOUT);
   LangSetDlgItems(*this, kLangIDs, Z7_ARRAY_SIZE(kLangIDs));
   #endif
-  SetItemText(IDT_ABOUT_VERSION, UString("UnlockZip v2.2.0 (" MY_VERSION_CPU ")"));
+  SetItemText(IDT_ABOUT_VERSION, UString("UnlockZip v2.3.0 (" MY_VERSION_CPU ")"));
   SetItemText(IDT_ABOUT_DATE, LLL(MY_DATE));
   
   NModernUI::StyleDialog(*this);

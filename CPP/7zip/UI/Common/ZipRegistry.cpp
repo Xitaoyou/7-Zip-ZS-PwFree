@@ -13,7 +13,7 @@
 
 #include "../FileManager/RegistryUtils.h"
 
-// #include "../Explorer/ContextMenuFlags.h"
+#include "../Explorer/ContextMenuFlags.h"
 #include "ZipRegistry.h"
 
 using namespace NWindows;
@@ -604,7 +604,7 @@ void CContextMenuInfo::Save() const
 
 void CContextMenuInfo::Load()
 {
-  Cascaded.Val = true;
+  Cascaded.Val = false;
   Cascaded.Def = false;
 
   MenuIcons.Val = true;
@@ -615,15 +615,13 @@ void CContextMenuInfo::Load()
 
   WriteZone = (UInt32)(Int32)-1;
 
-  /* we can disable email items by default,
-     because email code doesn't work in some systems */
-  Flags = (UInt32)(Int32)-1
-      /*
-      & ~NContextMenuFlags::kCompressEmail
-      & ~NContextMenuFlags::kCompressTo7zEmail
-      & ~NContextMenuFlags::kCompressToZipEmail
-      */
-      ;
+  Flags = NContextMenuFlags::kOpen
+      | NContextMenuFlags::kExtract
+      | NContextMenuFlags::kExtractHere
+      | NContextMenuFlags::kExtractTo
+      | NContextMenuFlags::kCompress
+      | NContextMenuFlags::kCompressTo7z
+      | NContextMenuFlags::kCompressToZip;
   Flags_Def = false;
   
   CS_LOCK
@@ -632,7 +630,7 @@ void CContextMenuInfo::Load()
   if (OpenMainKey(key, kOptionsInfoKeyName) != ERROR_SUCCESS)
     return;
   
-  Key_Get_BoolPair_true(key, kCascadedMenu, Cascaded);
+  Key_Get_BoolPair(key, kCascadedMenu, Cascaded);
   Key_Get_BoolPair_true(key, kElimDup, ElimDup);
   Key_Get_BoolPair(key, kMenuIcons, MenuIcons);
 

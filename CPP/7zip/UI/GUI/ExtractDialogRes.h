@@ -24,3 +24,4 @@
 
 #define IDX_PASSWORD_SHOW           3803
 #define IDG_PASSWORD                3807
+#define IDB_EXTRACT_ADVANCED        3450

@@ -32,6 +32,7 @@
 
 // #define IDB_COMPRESS_OPTIONS             140
 #define IDB_COMPRESS_OPTIONS             2100
+#define IDB_COMPRESS_ADVANCED            2101
 #define IDT_COMPRESS_OPTIONS             141
 // #define IDT_COMPRESS_PARAMS_INFO         142
 
