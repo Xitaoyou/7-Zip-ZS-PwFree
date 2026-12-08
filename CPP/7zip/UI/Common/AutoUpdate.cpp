@@ -14,9 +14,9 @@ namespace {
 
 const wchar_t * const kRegKeyPath = L"Software\\7-Zip-Zstandard\\UnlockZip";
 const unsigned kCurMajor = 3;
-const unsigned kCurMinor = 1;
-const unsigned kCurPatch = 2;
-const wchar_t * const kCurVersionStr = L"v3.1.2";
+const unsigned kCurMinor = 2;
+const unsigned kCurPatch = 0;
+const wchar_t * const kCurVersionStr = L"v3.2.0";
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4

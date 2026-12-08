@@ -34,6 +34,10 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
   const [assocMsg, setAssocMsg] = useState('')
   const [assocBusy, setAssocBusy] = useState(false)
 
+  // Community vault sync state
+  const [syncingComm, setSyncingComm] = useState(false)
+  const [commMsg, setCommMsg] = useState('')
+
   const reloadVault = () => {
     ipcCall<{ entries: VaultEntry[] }>('vault.list')
       .then((r) => setVault(r.entries || []))
@@ -539,6 +543,57 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
                           className="h-4 w-4 accent-blue-600 disabled:opacity-40"
                         />
                       </label>
+                    </div>
+
+                    <div className="space-y-3 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-semibold text-neutral-700 dark:text-neutral-200">
+                            UnlockZip 自有云端增量密码库（高级）
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-neutral-400">
+                            k-匿名 6 位前缀查询 · 游标增量同步（本地已缓存 {cfg.communityCachedWords ?? 0} 条）
+                          </div>
+                        </div>
+                        <button
+                          disabled={syncingComm}
+                          onClick={async () => {
+                            setSyncingComm(true)
+                            setCommMsg('')
+                            try {
+                              const r = await ipcCall<{ added: number; cursor: number; cachedWords: number }>('community.sync')
+                              setCfg((prev) => prev ? { ...prev, communityCursor: r.cursor, communityCachedWords: r.cachedWords } : prev)
+                              setCommMsg(r.added > 0 ? `已增量同步 ${r.added} 条新密码` : '已是最新增量密码库')
+                            } catch {
+                              setCommMsg('同步失败，请检查网络')
+                            } finally {
+                              setSyncingComm(false)
+                            }
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-black/10 px-2.5 py-1 text-[11px] font-medium hover:bg-black/5 disabled:opacity-50 dark:border-white/10 dark:hover:bg-white/5"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${syncingComm ? 'animate-spin' : ''}`} />
+                          立即同步
+                        </button>
+                      </div>
+                      {commMsg && <div className="text-[11px] text-blue-600 dark:text-blue-400">{commMsg}</div>}
+
+                      <div className="border-t border-black/[0.06] pt-3 dark:border-white/[0.08]">
+                        <label className="flex cursor-pointer items-start justify-between gap-3">
+                          <div>
+                            <div className="font-medium">自动增量上传压缩包密码（全局开关）</div>
+                            <div className="mt-0.5 text-[11px] leading-relaxed text-neutral-400">
+                              默认关闭。开启后，成功解压或新建加密压缩包时仅上传不可逆内容指纹与密码（绝不上传文件名/路径），单次操作可在高级选项中勾选「本次不贡献」。
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={cfg.communityUpload}
+                            onChange={(e) => save({ ...cfg, communityUpload: e.target.checked })}
+                            className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
+                          />
+                        </label>
+                      </div>
                     </div>
                   </div>
                 )}

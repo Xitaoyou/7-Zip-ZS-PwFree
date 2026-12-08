@@ -37,6 +37,7 @@
 
 #ifdef Z7_PWFREE
 #include "../Common/PwFree/PwFree.h"
+#include "../Common/PwFree/PwFreeCommunity.h"
 #include "../Common/PwFree/PwFreeSettings.h"
 #include "../Common/PwFree/PwFreeVault.h"
 #endif
@@ -1087,7 +1088,8 @@ struct CModernService::Impl
     return S_OK;
   }
 
-  void HandleOpenArchive(Int64 id, const UString &path, const UString &password, const UString &codepage, bool saveToVault)
+  void HandleOpenArchive(Int64 id, const UString &path, const UString &password,
+      const UString &codepage, bool saveToVault, bool skipContribute)
   {
     UString fmt, pass, pwSrc, errMsg, resolvedPath;
     bool enc = false, needPw = false;
@@ -1110,8 +1112,13 @@ struct CModernService::Impl
     }
 
     #ifdef Z7_PWFREE
-    if (saveToVault && !pass.IsEmpty() && pwSrc == L"User")
-      NPwFree::Vault_Add(pass, L"");
+    if (!pass.IsEmpty() && pwSrc == L"User")
+    {
+      if (saveToVault)
+        NPwFree::Vault_Add(pass, L"");
+      if (!skipContribute)
+        NPwFree::Community_ContributeAsync(us2fs(resolvedPath.IsEmpty() ? path : resolvedPath), pass);
+    }
     #endif
 
     ::EnterCriticalSection(&Cs);
@@ -1305,7 +1312,7 @@ struct CModernService::Impl
 
   void HandleExtract(const UString &taskId, UString outDir, bool toSubfolder,
       bool deleteAfter, bool openFolder, const UString &userPass, bool testOnly,
-      bool smartExtract, bool saveToVault)
+      bool smartExtract, bool saveToVault, bool skipContribute)
   {
     UString arcPath, arcPass, arcCp;
     ::EnterCriticalSection(&Cs);
@@ -1396,8 +1403,13 @@ struct CModernService::Impl
     if (ok && !testOnly)
     {
       #ifdef Z7_PWFREE
-      if (saveToVault && !userPass.IsEmpty())
-        NPwFree::Vault_Add(userPass, L"");
+      if (!userPass.IsEmpty())
+      {
+        if (saveToVault)
+          NPwFree::Vault_Add(userPass, L"");
+        if (!skipContribute)
+          NPwFree::Community_ContributeAsync(us2fs(arcPath), userPass);
+      }
       #endif
       if (deleteAfter)
         NDir::DeleteFileAlways(us2fs(arcPath));
@@ -1537,7 +1549,8 @@ struct CModernService::Impl
   void HandleCompress(const UString &taskId, const UStringVector &inputs,
       const UString &outPath, const UString &format, Int64 level,
       const UString &password, bool encryptNames, bool deleteAfter,
-      const UString &methodName, Int64 threads, const UString &solidMode, const UString &volumeSize)
+      const UString &methodName, Int64 threads, const UString &solidMode,
+      const UString &volumeSize, bool skipContribute)
   {
     NWildcard::CCensor censor;
     for (unsigned i = 0; i < inputs.Size(); i++)
@@ -1653,6 +1666,10 @@ struct CModernService::Impl
     }
 
     const bool ok = (hr == S_OK);
+    #ifdef Z7_PWFREE
+    if (ok && !password.IsEmpty() && !skipContribute)
+      NPwFree::Community_ContributeAsync(us2fs(outPath), password);
+    #endif
     UString ev = L"{\"taskId\":";
     NModernJson::AppendEscapedW(ev, taskId);
     ev += L",\"phase\":\"compress\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":";
@@ -1687,6 +1704,7 @@ struct CAsyncTaskArg
   bool Bool3;
   bool Bool4;
   bool Bool5;
+  bool Bool6;
   Int64 Int1;
   Int64 Int2;
 };
@@ -1695,16 +1713,34 @@ static THREAD_FUNC_DECL AsyncWorkerProc(void *p)
 {
   CAsyncTaskArg *a = (CAsyncTaskArg *)p;
   if (a->Method == L"archive.open")
-    a->Svc->HandleOpenArchive(a->Id, a->Str1, a->Str2, a->Str3, a->Bool1);
+    a->Svc->HandleOpenArchive(a->Id, a->Str1, a->Str2, a->Str3, a->Bool1, a->Bool2);
   else if (a->Method == L"archive.extract")
-    a->Svc->HandleExtract(a->Str1, a->Str2, a->Bool1, a->Bool2, a->Bool3, a->Str3, false, a->Bool4, a->Bool5);
+    a->Svc->HandleExtract(a->Str1, a->Str2, a->Bool1, a->Bool2, a->Bool3, a->Str3, false, a->Bool4, a->Bool5, a->Bool6);
   else if (a->Method == L"archive.test")
-    a->Svc->HandleExtract(a->Str1, L"", false, false, false, L"", true, false, false);
+    a->Svc->HandleExtract(a->Str1, L"", false, false, false, L"", true, false, false, true);
   else if (a->Method == L"archive.preview")
     a->Svc->HandlePreviewItem(a->Id, a->Str1);
   else if (a->Method == L"compress.start")
     a->Svc->HandleCompress(a->Str1, a->Vec1, a->Str2, a->Str3, a->Int1, a->Str4, a->Bool1, a->Bool2,
-        a->Str5, a->Int2, a->Str6, a->Str7);
+        a->Str5, a->Int2, a->Str6, a->Str7, a->Bool3);
+  else if (a->Method == L"community.sync")
+  {
+    unsigned added = 0;
+    UInt64 cursor = 0;
+    unsigned totalCached = 0;
+    #ifdef Z7_PWFREE
+    added = NPwFree::Community_SyncDelta(true, &cursor);
+    NPwFree::Community_GetLocalStats(cursor, totalCached);
+    #endif
+    UString res = L"{\"added\":";
+    res += NModernJson::UInt64ToW(added);
+    res += L",\"cursor\":";
+    res += NModernJson::UInt64ToW(cursor);
+    res += L",\"cachedWords\":";
+    res += NModernJson::UInt64ToW(totalCached);
+    res += L"}";
+    a->Svc->Sink->SendRpcReply(a->Id, true, res);
+  }
   else if (a->Method == L"update.check")
   {
     NAutoUpdate::CUpdateCheckInfo info;
@@ -1844,7 +1880,9 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     const bool defOpen = ReadRegBool(L"DefaultOpenFolder", true);
     const bool defDel = ReadRegBool(L"DefaultDeleteAfter", false);
 
-    bool pwEnabled = true, pwCloud = true, pwLocal = true, pwShowSrc = true;
+    bool pwEnabled = true, pwCloud = true, pwLocal = true, pwShowSrc = true, commUpload = false;
+    UInt64 commCursor = 0;
+    unsigned commCached = 0;
     #ifdef Z7_PWFREE
     NPwFree::CSettings pws;
     pws.Load();
@@ -1852,6 +1890,8 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     pwCloud = pws.UseCloud;
     pwLocal = pws.UseLocalDict;
     pwShowSrc = pws.ShowSource;
+    commUpload = pws.CommunityUpload;
+    NPwFree::Community_GetLocalStats(commCursor, commCached);
     #endif
 
     CContextMenuInfo cmi;
@@ -1879,11 +1919,17 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     res += pwLocal ? L"true" : L"false";
     res += L",\"pwFreeShowSource\":";
     res += pwShowSrc ? L"true" : L"false";
+    res += L",\"communityUpload\":";
+    res += commUpload ? L"true" : L"false";
+    res += L",\"communityCursor\":";
+    res += NModernJson::UInt64ToW(commCursor);
+    res += L",\"communityCachedWords\":";
+    res += NModernJson::UInt64ToW(commCached);
     res += L",\"contextMenuIcons\":";
     res += cmi.MenuIcons.Val ? L"true" : L"false";
     res += L",\"contextMenuCascaded\":";
     res += cmi.Cascaded.Val ? L"true" : L"false";
-    res += L",\"version\":\"v3.1.2\"}";
+    res += L",\"version\":\"v3.2.0\"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
   }
@@ -1913,7 +1959,8 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
       WriteRegBool(L"DefaultDeleteAfter", params.GetBool(L"defaultDeleteAfter", false));
 
     #ifdef Z7_PWFREE
-    if (params.Get(L"pwFreeEnabled") || params.Get(L"pwFreeCloud") || params.Get(L"pwFreeLocal") || params.Get(L"pwFreeShowSource"))
+    if (params.Get(L"pwFreeEnabled") || params.Get(L"pwFreeCloud") || params.Get(L"pwFreeLocal") ||
+        params.Get(L"pwFreeShowSource") || params.Get(L"communityUpload"))
     {
       NPwFree::CSettings pws;
       pws.Load();
@@ -1921,6 +1968,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
       if (params.Get(L"pwFreeCloud")) pws.UseCloud = params.GetBool(L"pwFreeCloud", true);
       if (params.Get(L"pwFreeLocal")) pws.UseLocalDict = params.GetBool(L"pwFreeLocal", true);
       if (params.Get(L"pwFreeShowSource")) pws.ShowSource = params.GetBool(L"pwFreeShowSource", true);
+      if (params.Get(L"communityUpload")) pws.CommunityUpload = params.GetBool(L"communityUpload", false);
       pws.Save();
     }
     #endif
@@ -2056,6 +2104,16 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     return;
   }
 
+  if (method == L"community.sync")
+  {
+    CAsyncTaskArg *arg = new CAsyncTaskArg();
+    arg->Svc = _impl;
+    arg->Id = id;
+    arg->Method = method;
+    LaunchAsync(arg);
+    return;
+  }
+
   if (method == L"archive.open")
   {
     CAsyncTaskArg *arg = new CAsyncTaskArg();
@@ -2066,6 +2124,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     arg->Str2 = params.GetStr(L"password");
     arg->Str3 = params.GetStr(L"codepage", L"auto");
     arg->Bool1 = params.GetBool(L"saveToVault", false);
+    arg->Bool2 = params.GetBool(L"skipContribute", false);
     LaunchAsync(arg);
     return;
   }
@@ -2085,6 +2144,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     arg->Bool3 = params.GetBool(L"openFolder", true);
     arg->Bool4 = params.GetBool(L"smartExtract", true);
     arg->Bool5 = params.GetBool(L"saveToVault", false);
+    arg->Bool6 = params.GetBool(L"skipContribute", false);
     _impl->Sink->SendRpcReply(id, true, L"{\"started\":true}");
     LaunchAsync(arg);
     return;
@@ -2132,6 +2192,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     arg->Int2 = params.GetInt(L"threads", 0);
     arg->Bool1 = params.GetBool(L"encryptNames", false);
     arg->Bool2 = params.GetBool(L"deleteAfter", false);
+    arg->Bool3 = params.GetBool(L"skipContribute", false);
     const NModernJson::CVal *arr = params.Get(L"inputs");
     if (arr && arr->Type == NModernJson::kArray)
     {

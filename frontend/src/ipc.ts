@@ -57,6 +57,9 @@ export interface AppSettings {
   pwFreeCloud: boolean;
   pwFreeLocal: boolean;
   pwFreeShowSource: boolean;
+  communityUpload: boolean;
+  communityCursor?: number;
+  communityCachedWords?: number;
   contextMenuIcons: boolean;
   contextMenuCascaded: boolean;
   version: string;

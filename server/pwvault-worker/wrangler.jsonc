@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "unlockzip-pwvault",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-01",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "unlockzip-pwvault-db",
+      "database_id": "142d77ed-6856-4354-86d1-8d56b168024d"
+    }
+  ]
+}

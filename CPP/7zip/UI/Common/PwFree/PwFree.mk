@@ -28,6 +28,7 @@ PWFREE_OBJS = $(PWFREE_OBJS) \
   $O\PwFreeCache.obj \
   $O\PwFreeChain.obj \
   $O\PwFreeCloud.obj \
+  $O\PwFreeCommunity.obj \
   $O\PwFreeCrypto.obj \
   $O\PwFreeDict.obj \
   $O\PwFreeHttp.obj \

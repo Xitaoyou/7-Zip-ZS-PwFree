@@ -496,7 +496,7 @@ public:
     }
     if (method == L"app.ping")
     {
-      PostRpcReply(id, true, L"{\"version\":\"v3.1.2\"}");
+      PostRpcReply(id, true, L"{\"version\":\"v3.2.0\"}");
       return;
     }
     if (method == L"app.takeInitialPath")

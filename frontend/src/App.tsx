@@ -71,6 +71,8 @@ export default function App() {
   const [extractPwPrompt, setExtractPwPrompt] = useState<{ pickDir: boolean } | null>(null)
   const [pwInput, setPwInput] = useState('')
   const [savePwToVault, setSavePwToVault] = useState(true)
+  const [communityUploadEnabled, setCommunityUploadEnabled] = useState(false)
+  const [skipContribute, setSkipContribute] = useState(false)
   const [vaultEntries, setVaultEntries] = useState<VaultEntry[]>([])
   const [arcCodepage, setArcCodepage] = useState<string>('auto')
   const [arcErr, setArcErr] = useState('')
@@ -121,6 +123,7 @@ export default function App() {
     setToSubfolder(s.defaultToSubfolder)
     setOpenFolder(s.defaultOpenFolder)
     setDeleteAfterExt(s.defaultDeleteAfter)
+    setCommunityUploadEnabled(!!s.communityUpload)
   }, [applyThemeClass])
 
   const loadVault = useCallback(() => {
@@ -129,7 +132,7 @@ export default function App() {
       .catch(() => {})
   }, [])
 
-  const openArchive = useCallback(async (path: string, password = '', codepage = 'auto', saveToVault = false) => {
+  const openArchive = useCallback(async (path: string, password = '', codepage = 'auto', saveToVault = false, optOutContrib = false) => {
     setArcErr('')
     setNeedPwPath(null)
     setExtractPwPrompt(null)
@@ -140,6 +143,7 @@ export default function App() {
         password,
         codepage,
         saveToVault,
+        skipContribute: optOutContrib,
       })
       if (res.needPassword) {
         setNeedPwPath(path)
@@ -279,6 +283,7 @@ export default function App() {
       openFolder,
       password: explicitPw !== undefined ? explicitPw : pwInput,
       saveToVault: explicitPw !== undefined ? savePwToVault : false,
+      skipContribute,
     })
   }
 
@@ -309,6 +314,7 @@ export default function App() {
       threads: compThreads,
       solid: compSolid,
       volumeSize: compVolumeSize.trim(),
+      skipContribute,
     })
   }
 
@@ -519,7 +525,7 @@ export default function App() {
                   autoFocus
                   value={pwInput}
                   onChange={(e) => setPwInput(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && openArchive(needPwPath, pwInput, arcCodepage, savePwToVault)}
+                  onKeyDown={(e) => e.key === 'Enter' && openArchive(needPwPath, pwInput, arcCodepage, savePwToVault, skipContribute)}
                   placeholder="密码..."
                   className="mt-3 w-full rounded-xl border border-black/[0.1] bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
                 />
@@ -529,7 +535,7 @@ export default function App() {
                       <button
                         key={v.password}
                         type="button"
-                        onClick={() => openArchive(needPwPath, v.password, arcCodepage, false)}
+                        onClick={() => openArchive(needPwPath, v.password, arcCodepage, false, skipContribute)}
                         className="rounded-lg bg-black/[0.05] px-2 py-0.5 text-[11px] text-neutral-600 hover:bg-blue-500/15 hover:text-blue-600 dark:bg-white/[0.07] dark:text-neutral-300"
                       >
                         {v.note || v.password}
@@ -537,10 +543,18 @@ export default function App() {
                     ))}
                   </div>
                 )}
-                <label className="mt-3 flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
-                  <input type="checkbox" checked={savePwToVault} onChange={(e) => setSavePwToVault(e.target.checked)} className="accent-blue-600" />
-                  记住到常用密码本
-                </label>
+                <div className="mt-3 space-y-1.5">
+                  <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
+                    <input type="checkbox" checked={savePwToVault} onChange={(e) => setSavePwToVault(e.target.checked)} className="accent-blue-600" />
+                    记住到常用密码本
+                  </label>
+                  {communityUploadEnabled && (
+                    <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
+                      <input type="checkbox" checked={skipContribute} onChange={(e) => setSkipContribute(e.target.checked)} className="accent-blue-600" />
+                      本次不贡献到云端密码本
+                    </label>
+                  )}
+                </div>
                 <div className="mt-4 flex justify-end gap-2">
                   <button
                     onClick={() => { setNeedPwPath(null); setView('home') }}
@@ -549,7 +563,7 @@ export default function App() {
                     取消
                   </button>
                   <button
-                    onClick={() => openArchive(needPwPath, pwInput, arcCodepage, savePwToVault)}
+                    onClick={() => openArchive(needPwPath, pwInput, arcCodepage, savePwToVault, skipContribute)}
                     className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
                   >
                     确定
@@ -621,7 +635,7 @@ export default function App() {
                       className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400"
                     >
                       <ShieldCheck className="h-3 w-3" />
-                      {arcInfo.pwSource === 'vault' ? '密码本解锁' : '已自动解锁'}
+                      {arcInfo.pwSource === 'vault' ? '密码本解锁' : arcInfo.pwSource === 'community' ? '自有云库解锁' : '已自动解锁'}
                     </span>
                   )}
                 </div>
@@ -832,6 +846,17 @@ export default function App() {
                     />
                     加密文件名（仅 7z）
                   </label>
+                  {communityUploadEnabled && (
+                    <label className="flex cursor-pointer items-center gap-2 text-neutral-600 dark:text-neutral-300">
+                      <input
+                        type="checkbox"
+                        checked={skipContribute}
+                        onChange={(e) => setSkipContribute(e.target.checked)}
+                        className="accent-blue-600"
+                      />
+                      本次不贡献到云端密码本
+                    </label>
+                  )}
                 </div>
               )}
 
@@ -892,10 +917,18 @@ export default function App() {
                 ))}
               </div>
             )}
-            <label className="mt-3 flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
-              <input type="checkbox" checked={savePwToVault} onChange={(e) => setSavePwToVault(e.target.checked)} className="accent-blue-600" />
-              记住到常用密码本
-            </label>
+            <div className="mt-3 space-y-1.5">
+              <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
+                <input type="checkbox" checked={savePwToVault} onChange={(e) => setSavePwToVault(e.target.checked)} className="accent-blue-600" />
+                记住到常用密码本
+              </label>
+              {communityUploadEnabled && (
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
+                  <input type="checkbox" checked={skipContribute} onChange={(e) => setSkipContribute(e.target.checked)} className="accent-blue-600" />
+                  本次不贡献到云端密码本
+                </label>
+              )}
+            </div>
             <div className="mt-4 flex justify-end gap-2">
               <button
                 onClick={() => setExtractPwPrompt(null)}

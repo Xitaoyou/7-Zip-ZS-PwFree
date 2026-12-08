@@ -4,6 +4,7 @@
 
 #include "PwFreeCache.h"
 #include "PwFreeCloud.h"
+#include "PwFreeCommunity.h"
 #include "PwFreeDict.h"
 #include "PwFreeSettings.h"
 #include "PwFreeVault.h"
@@ -186,6 +187,61 @@ static bool VerifyWithEncodingFallback(IVerify &verify, const UString &candidate
 #endif
   return false;
 }
+
+/* ---------------- UnlockZip community k-anonymity + delta vault ---------------- */
+
+class CCommunityProvider Z7_final: public IProvider
+{
+  FString _arcPath;
+  bool _useCloud;
+  bool _loaded;
+  CObjectVector<UString> _candidates;
+  unsigned _index;
+
+public:
+  CCommunityProvider(const CRequest &req, bool useCloud)
+    : _useCloud(useCloud), _loaded(false), _index(0)
+  {
+    if (req.ArcPath)
+      _arcPath = *req.ArcPath;
+  }
+
+  const char *Name() const { return "community"; }
+  UInt32 BudgetMs() const { return 4000; }
+
+  HRESULT Next(UString &password)
+  {
+    if (!_loaded)
+    {
+      _loaded = true;
+      if (_useCloud && !_arcPath.IsEmpty())
+      {
+        Community_LookupByPrefix(_arcPath, _candidates);
+        Community_SyncDelta(false, NULL);
+      }
+      CObjectVector<UString> deltaWords;
+      if (Community_LoadCachedDelta(deltaWords))
+      {
+        for (unsigned i = 0; i < deltaWords.Size(); i++)
+          _candidates.Add(deltaWords[i]);
+      }
+    }
+    while (_index < _candidates.Size())
+    {
+      password = _candidates[_index++];
+      if (!password.IsEmpty())
+        return S_OK;
+    }
+    return S_FALSE;
+  }
+
+  void Finish()
+  {
+    for (unsigned i = 0; i < _candidates.Size(); i++)
+      _candidates[i].Wipe_and_Empty();
+    _candidates.Clear();
+  }
+};
 
 /* ---------------- dictionary ---------------- */
 
@@ -620,6 +676,8 @@ HRESULT RunChain(const CRequest &req, const CSettings &st, IVerify &verify,
   providers.Add(CreateSeedProvider(req));
   providers.Add(CreateCacheProvider(req));
   providers.Add(new CVaultProvider());
+  if (st.UseCloud)
+    providers.Add(new CCommunityProvider(req, true));
   // Cloud lookup takes milliseconds-to-seconds and returns exact archive hits,
   // so it runs BEFORE the 120s dictionary scan.
   if (st.UseCloud && req.ArcPath)

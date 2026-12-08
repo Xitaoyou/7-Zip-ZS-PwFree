@@ -26,6 +26,9 @@ struct CSettings
   // Allow retrying HTTPS cloud requests over plain HTTP on TLS failure.
   // Off by default to avoid silent downgrade attacks.
   bool AllowHttpFallback;
+  // Opt-in incremental contribution to UnlockZip's own community password vault.
+  // Strictly OFF by default.
+  bool CommunityUpload;
 
   /*
     Per-provider budgets. A provider that runs out is skipped, not failed.
