@@ -6,6 +6,7 @@
 #include "PwFreeCloud.h"
 #include "PwFreeDict.h"
 #include "PwFreeSettings.h"
+#include "PwFreeVault.h"
 
 #include "../../../../Common/StringConvert.h"
 #include "../../../../Common/UTFConvert.h"
@@ -93,6 +94,98 @@ public:
     return S_OK;
   }
 };
+
+/* ---------------- personal vault ---------------- */
+
+class CVaultProvider Z7_final: public IProvider
+{
+  CObjectVector<CVaultEntry> _entries;
+  unsigned _index;
+
+public:
+  CVaultProvider(): _index(0)
+  {
+    Vault_List(_entries);
+  }
+
+  const char *Name() const { return "vault"; }
+  UInt32 BudgetMs() const { return 0; }
+
+  HRESULT Next(UString &password)
+  {
+    while (_index < _entries.Size())
+    {
+      password = _entries[_index++].Password;
+      if (!password.IsEmpty())
+        return S_OK;
+    }
+    return S_FALSE;
+  }
+
+  void Finish()
+  {
+    for (unsigned i = 0; i < _entries.Size(); i++)
+      _entries[i].Password.Wipe_and_Empty();
+    _entries.Clear();
+  }
+};
+
+static bool VerifyWithEncodingFallback(IVerify &verify, const UString &candidate, UString &outMatched)
+{
+  AString utf8;
+  ConvertUnicodeToUTF8(candidate, utf8);
+  if (verify.Check((const Byte *)(const char *)utf8, utf8.Len()))
+  {
+    outMatched = candidate;
+    return true;
+  }
+
+  // Try trimmed variant if candidate has leading/trailing whitespace
+  UString trimmed = candidate;
+  trimmed.Trim();
+  if (!trimmed.IsEmpty() && trimmed != candidate)
+  {
+    AString utf8Trim;
+    ConvertUnicodeToUTF8(trimmed, utf8Trim);
+    if (verify.Check((const Byte *)(const char *)utf8Trim, utf8Trim.Len()))
+    {
+      outMatched = trimmed;
+      return true;
+    }
+  }
+
+#ifdef _WIN32
+  // For non-ASCII passwords (e.g. Chinese GBK / Japanese Shift-JIS ZIP archives)
+  bool hasNonAscii = false;
+  for (unsigned i = 0; i < trimmed.Len(); i++)
+  {
+    if ((unsigned)trimmed[i] >= 0x80u)
+    {
+      hasNonAscii = true;
+      break;
+    }
+  }
+  if (hasNonAscii)
+  {
+    static const UINT kCodePages[] = { 936u, 932u, 950u };
+    for (unsigned c = 0; c < Z7_ARRAY_SIZE(kCodePages); c++)
+    {
+      const int need = ::WideCharToMultiByte(kCodePages[c], 0, trimmed, (int)trimmed.Len(), NULL, 0, NULL, NULL);
+      if (need > 0 && need < 512)
+      {
+        char buf[512];
+        const int wrote = ::WideCharToMultiByte(kCodePages[c], 0, trimmed, (int)trimmed.Len(), buf, need, NULL, NULL);
+        if (wrote > 0 && verify.Check((const Byte *)buf, (size_t)wrote))
+        {
+          outMatched = trimmed;
+          return true;
+        }
+      }
+    }
+  }
+#endif
+  return false;
+}
 
 /* ---------------- dictionary ---------------- */
 
@@ -526,6 +619,7 @@ HRESULT RunChain(const CRequest &req, const CSettings &st, IVerify &verify,
   CObjectVector<IProvider *> providers;
   providers.Add(CreateSeedProvider(req));
   providers.Add(CreateCacheProvider(req));
+  providers.Add(new CVaultProvider());
   // Cloud lookup takes milliseconds-to-seconds and returns exact archive hits,
   // so it runs BEFORE the 120s dictionary scan.
   if (st.UseCloud && req.ArcPath)
@@ -644,11 +738,10 @@ HRESULT RunChain(const CRequest &req, const CSettings &st, IVerify &verify,
       if (candidate.IsEmpty())
         continue;
 
-      AString utf8;
-      ConvertUnicodeToUTF8(candidate, utf8);
-      if (verify.Check((const Byte *)(const char *)utf8, utf8.Len()))
+      UString matched;
+      if (VerifyWithEncodingFallback(verify, candidate, matched))
       {
-        password = candidate;
+        password = matched;
         providerName = provName;
         result = S_OK;
         break;

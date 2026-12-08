@@ -38,6 +38,7 @@
 #ifdef Z7_PWFREE
 #include "../Common/PwFree/PwFree.h"
 #include "../Common/PwFree/PwFreeSettings.h"
+#include "../Common/PwFree/PwFreeVault.h"
 #endif
 
 #include "ModernService.h"
@@ -155,6 +156,139 @@ static void WriteRegBool(const wchar_t *name, bool v)
     const DWORD val = v ? 1u : 0u;
     ::RegSetValueExW(hKey, name, 0, REG_DWORD, (const BYTE *)&val, sizeof(val));
     ::RegCloseKey(hKey);
+  }
+}
+
+static bool IsAsciiDigits(const wchar_t *s, unsigned len)
+{
+  if (len == 0) return false;
+  for (unsigned i = 0; i < len; i++)
+    if (s[i] < L'0' || s[i] > L'9')
+      return false;
+  return true;
+}
+
+static void ResolveMultiVolume(UString &path, UString &outMissingErr)
+{
+  outMissingErr.Empty();
+  const int dot = path.ReverseFind_Dot();
+  if (dot <= 0)
+    return;
+  const UString ext = path.Ptr((unsigned)(dot + 1));
+  UString extLower = ext;
+  extLower.MakeLower_Ascii();
+
+  // Case 1: .z01 .. .z99 -> switch to main .zip
+  if (extLower.Len() == 3 && extLower[0] == L'z' && IsAsciiDigits(extLower.Ptr(1), 2))
+  {
+    UString mainZip = path.Left((unsigned)dot) + L".zip";
+    NFind::CFileInfo fi;
+    if (fi.Find(us2fs(mainZip)))
+      path = mainZip;
+    else
+      outMissingErr = L"Missing main volume: " + mainZip;
+    return;
+  }
+
+  // Case 2: .001 .. .999 split volumes
+  if (ext.Len() == 3 && IsAsciiDigits(ext, 3))
+  {
+    const UString stem = path.Left((unsigned)(dot + 1));
+    const UString firstVol = stem + L"001";
+    NFind::CFileInfo fi;
+    if (ext != L"001")
+    {
+      if (fi.Find(us2fs(firstVol)))
+        path = firstVol;
+      else
+      {
+        outMissingErr = L"Missing first volume: " + firstVol;
+        return;
+      }
+    }
+    // Probe up to 64 volumes to detect missing middle gaps (e.g. .001 & .003 exist, .002 missing)
+    unsigned maxFound = 1;
+    bool present[65];
+    for (unsigned k = 0; k <= 64; k++) present[k] = false;
+    present[1] = true;
+    for (unsigned k = 2; k <= 64; k++)
+    {
+      wchar_t num[8];
+      swprintf_s(num, 8, L"%03u", k);
+      UString cand = stem + num;
+      if (fi.Find(us2fs(cand)))
+      {
+        present[k] = true;
+        maxFound = k;
+      }
+    }
+    for (unsigned k = 2; k < maxFound; k++)
+    {
+      if (!present[k])
+      {
+        wchar_t num[8];
+        swprintf_s(num, 8, L"%03u", k);
+        outMissingErr = L"Missing volume: " + stem + num;
+        return;
+      }
+    }
+    return;
+  }
+
+  // Case 3: .partN.rar
+  if (extLower == L"rar")
+  {
+    UString beforeRar = path.Left((unsigned)dot);
+    const int dot2 = beforeRar.ReverseFind_Dot();
+    if (dot2 > 0)
+    {
+      UString partTok = beforeRar.Ptr((unsigned)(dot2 + 1));
+      UString partLower = partTok;
+      partLower.MakeLower_Ascii();
+      if (partLower.IsPrefixedBy(L"part") && IsAsciiDigits(partLower.Ptr(4), partLower.Len() - 4))
+      {
+        const unsigned digits = partLower.Len() - 4;
+        const UString stem = beforeRar.Left((unsigned)(dot2 + 1)) + L"part";
+        NFind::CFileInfo fi;
+        wchar_t fmt[16];
+        swprintf_s(fmt, 16, L"%%0%uu", digits);
+        wchar_t oneBuf[16];
+        swprintf_s(oneBuf, 16, fmt, 1u);
+        UString firstPart = stem + oneBuf + L".rar";
+        if (fi.Find(us2fs(firstPart)))
+          path = firstPart;
+        else
+        {
+          outMissingErr = L"Missing first volume: " + firstPart;
+          return;
+        }
+        unsigned maxFound = 1;
+        bool present[65];
+        for (unsigned k = 0; k <= 64; k++) present[k] = false;
+        present[1] = true;
+        for (unsigned k = 2; k <= 64; k++)
+        {
+          wchar_t nb[16];
+          swprintf_s(nb, 16, fmt, k);
+          UString cand = stem + nb + L".rar";
+          if (fi.Find(us2fs(cand)))
+          {
+            present[k] = true;
+            maxFound = k;
+          }
+        }
+        for (unsigned k = 2; k < maxFound; k++)
+        {
+          if (!present[k])
+          {
+            wchar_t nb[16];
+            swprintf_s(nb, 16, fmt, k);
+            outMissingErr = L"Missing volume: " + stem + nb + L".rar";
+            return;
+          }
+        }
+      }
+    }
   }
 }
 
@@ -527,6 +661,7 @@ struct CModernService::Impl
   UString ArcPath;
   UString ArcFormat;
   UString ArcPassword;
+  UString ArcCodepage;
   UString PwSource;
   bool ArcEncrypted;
   UInt64 TotalSize;
@@ -562,10 +697,11 @@ struct CModernService::Impl
     return false;
   }
 
-  HRESULT OpenArchiveCore(const UString &path, const UString &userPass,
+  HRESULT OpenArchiveCore(UString path, const UString &userPass, const UString &codepage,
       UString &outFormat, UString &outPass, UString &outPwSource,
       bool &outEncrypted, UInt64 &outTotalSize, UInt64 &outTotalPacked,
-      CObjectVector<CModernArcItem> &outItems, bool &outNeedPassword)
+      CObjectVector<CModernArcItem> &outItems, bool &outNeedPassword,
+      UString &outErrMsg, UString &outResolvedPath)
   {
     outItems.Clear();
     outFormat.Empty();
@@ -575,6 +711,16 @@ struct CModernService::Impl
     outTotalSize = 0;
     outTotalPacked = 0;
     outNeedPassword = false;
+    outErrMsg.Empty();
+
+    UString missingVolErr;
+    ResolveMultiVolume(path, missingVolErr);
+    outResolvedPath = path;
+    if (!missingVolErr.IsEmpty())
+    {
+      outErrMsg = missingVolErr;
+      return E_FAIL;
+    }
 
     RINOK(LoadGlobalCodecs());
     CArchiveLink arcLink;
@@ -588,16 +734,41 @@ struct CModernService::Impl
 
     CObjectVector<COpenType> emptyTypes;
     CIntVector emptyExcl;
+    CObjectVector<CProperty> openProps;
+    if (!codepage.IsEmpty() && codepage != L"auto")
+    {
+      CProperty cpProp;
+      cpProp.Name = L"cp";
+      cpProp.Value = (codepage == L"utf8") ? UString(L"65001") : codepage;
+      openProps.Add(cpProp);
+    }
+
     COpenOptions op;
     op.codecs = g_CodecsObj;
     op.types = &emptyTypes;
     op.excludedFormats = &emptyExcl;
     #ifndef Z7_SFX
-    op.props = NULL;
+    op.props = openProps.IsEmpty() ? NULL : &openProps;
     #endif
     op.filePath = path;
 
     HRESULT hr = arcLink.Open2(op, &openCb);
+
+    // Trim-whitespace fallback if user pasted a password with stray spaces/newlines
+    if (hr != S_OK && openCb.PasswordAsked && !userPass.IsEmpty())
+    {
+      UString trimmed = userPass;
+      trimmed.Trim();
+      if (!trimmed.IsEmpty() && trimmed != userPass)
+      {
+        openCb.Password = trimmed;
+        openCb.PasswordIsDefined = true;
+        openCb.PasswordAsked = false;
+        hr = arcLink.Open2(op, &openCb);
+        if (hr == S_OK)
+          outPass = trimmed;
+      }
+    }
 
     #ifdef Z7_PWFREE
     if (hr != S_OK && openCb.PasswordAsked && userPass.IsEmpty())
@@ -732,32 +903,38 @@ struct CModernService::Impl
     return S_OK;
   }
 
-  void HandleOpenArchive(Int64 id, const UString &path, const UString &password)
+  void HandleOpenArchive(Int64 id, const UString &path, const UString &password, const UString &codepage, bool saveToVault)
   {
-    UString fmt, pass, pwSrc;
+    UString fmt, pass, pwSrc, errMsg, resolvedPath;
     bool enc = false, needPw = false;
     UInt64 totSz = 0, totPk = 0;
     CObjectVector<CModernArcItem> items;
 
-    const HRESULT hr = OpenArchiveCore(path, password, fmt, pass, pwSrc, enc, totSz, totPk, items, needPw);
+    const HRESULT hr = OpenArchiveCore(path, password, codepage, fmt, pass, pwSrc, enc, totSz, totPk, items, needPw, errMsg, resolvedPath);
     if (needPw)
     {
       UString res = L"{\"needPassword\":true,\"path\":";
-      NModernJson::AppendEscapedW(res, path);
+      NModernJson::AppendEscapedW(res, resolvedPath.IsEmpty() ? path : resolvedPath);
       res += L"}";
       Sink->SendRpcReply(id, true, res);
       return;
     }
     if (hr != S_OK)
     {
-      Sink->SendRpcReply(id, false, L"Failed to open archive");
+      Sink->SendRpcReply(id, false, !errMsg.IsEmpty() ? errMsg : UString(L"Failed to open archive"));
       return;
     }
 
+    #ifdef Z7_PWFREE
+    if (saveToVault && !pass.IsEmpty() && pwSrc == L"User")
+      NPwFree::Vault_Add(pass, L"");
+    #endif
+
     ::EnterCriticalSection(&Cs);
-    ArcPath = path;
+    ArcPath = resolvedPath.IsEmpty() ? path : resolvedPath;
     ArcFormat = fmt;
     ArcPassword = pass;
+    ArcCodepage = codepage.IsEmpty() ? UString(L"auto") : codepage;
     PwSource = pwSrc;
     ArcEncrypted = enc;
     TotalSize = totSz;
@@ -766,9 +943,11 @@ struct CModernService::Impl
     ::LeaveCriticalSection(&Cs);
 
     UString res = L"{\"needPassword\":false,\"path\":";
-    NModernJson::AppendEscapedW(res, path);
+    NModernJson::AppendEscapedW(res, resolvedPath.IsEmpty() ? path : resolvedPath);
     res += L",\"format\":";
     NModernJson::AppendEscapedW(res, fmt);
+    res += L",\"codepage\":";
+    NModernJson::AppendEscapedW(res, codepage.IsEmpty() ? UString(L"auto") : codepage);
     res += L",\"totalEntries\":";
     res += NModernJson::UInt64ToW(items.Size());
     res += L",\"totalSize\":";
@@ -908,13 +1087,47 @@ struct CModernService::Impl
     Sink->SendRpcReply(id, true, res);
   }
 
-  void HandleExtract(const UString &taskId, UString outDir, bool toSubfolder,
-      bool deleteAfter, bool openFolder, const UString &userPass, bool testOnly)
+  bool ShouldCreateSubfolderSmart()
   {
-    UString arcPath, arcPass;
+    UString singleRoot;
+    bool rootIsDir = false;
+    ::EnterCriticalSection(&Cs);
+    for (unsigned i = 0; i < Items.Size(); i++)
+    {
+      const CModernArcItem &it = Items[i];
+      if (it.FullPath.IsEmpty()) continue;
+      const int slash = it.FullPath.Find(L'/');
+      UString top = (slash >= 0) ? it.FullPath.Left((unsigned)slash) : it.FullPath;
+      const bool thisIsDir = (slash >= 0) || it.IsDir;
+      if (singleRoot.IsEmpty())
+      {
+        singleRoot = top;
+        rootIsDir = thisIsDir;
+      }
+      else if (singleRoot != top)
+      {
+        ::LeaveCriticalSection(&Cs);
+        return true; // Multiple top-level entries -> wrap in subfolder
+      }
+      else if (thisIsDir)
+      {
+        rootIsDir = true;
+      }
+    }
+    ::LeaveCriticalSection(&Cs);
+    // Single root folder -> flatten (do NOT create foo/foo); single loose file -> wrap in subfolder
+    return !( !singleRoot.IsEmpty() && rootIsDir );
+  }
+
+  void HandleExtract(const UString &taskId, UString outDir, bool toSubfolder,
+      bool deleteAfter, bool openFolder, const UString &userPass, bool testOnly,
+      bool smartExtract, bool saveToVault)
+  {
+    UString arcPath, arcPass, arcCp;
     ::EnterCriticalSection(&Cs);
     arcPath = ArcPath;
     arcPass = !userPass.IsEmpty() ? userPass : ArcPassword;
+    arcCp = ArcCodepage;
     ::LeaveCriticalSection(&Cs);
 
     if (arcPath.IsEmpty())
@@ -926,7 +1139,8 @@ struct CModernService::Impl
       return;
     }
 
-    if (toSubfolder && !testOnly)
+    const bool effectiveSubfolder = smartExtract ? ShouldCreateSubfolderSmart() : toSubfolder;
+    if (effectiveSubfolder && !testOnly)
     {
       int slash = arcPath.ReverseFind_PathSepar();
       UString baseName = (slash >= 0) ? arcPath.Ptr((unsigned)(slash + 1)) : arcPath;
@@ -949,6 +1163,15 @@ struct CModernService::Impl
     eo.YesToAll = true;
     eo.ElimDup.Val = true;
     eo.ElimDup.Def = true;
+    #ifndef Z7_SFX
+    if (!arcCp.IsEmpty() && arcCp != L"auto")
+    {
+      CProperty cpProp;
+      cpProp.Name = L"cp";
+      cpProp.Value = (arcCp == L"utf8") ? UString(L"65001") : arcCp;
+      eo.Properties.Add(cpProp);
+    }
+    #endif
 
     CModernOpenCb openCb;
     CModernExtractCb *extCb = new CModernExtractCb(Sink, taskId);
@@ -988,6 +1211,10 @@ struct CModernService::Impl
     const bool ok = (hr == S_OK && extCb->LastError.IsEmpty());
     if (ok && !testOnly)
     {
+      #ifdef Z7_PWFREE
+      if (saveToVault && !userPass.IsEmpty())
+        NPwFree::Vault_Add(userPass, L"");
+      #endif
       if (deleteAfter)
         NDir::DeleteFileAlways(us2fs(arcPath));
       if (openFolder)
@@ -1013,10 +1240,11 @@ struct CModernService::Impl
 
   void HandlePreviewItem(Int64 id, const UString &fullPath)
   {
-    UString arcPath, arcPass;
+    UString arcPath, arcPass, arcCp;
     ::EnterCriticalSection(&Cs);
     arcPath = ArcPath;
     arcPass = ArcPassword;
+    arcCp = ArcCodepage;
     ::LeaveCriticalSection(&Cs);
 
     if (arcPath.IsEmpty() || fullPath.IsEmpty())
@@ -1042,6 +1270,15 @@ struct CModernService::Impl
     eo.YesToAll = true;
     eo.PathMode = NExtract::NPathMode::kNoPaths;
     eo.PathMode_Force = true;
+    #ifndef Z7_SFX
+    if (!arcCp.IsEmpty() && arcCp != L"auto")
+    {
+      CProperty cpProp;
+      cpProp.Name = L"cp";
+      cpProp.Value = (arcCp == L"utf8") ? UString(L"65001") : arcCp;
+      eo.Properties.Add(cpProp);
+    }
+    #endif
 
     CModernOpenCb openCb;
     CModernExtractCb *extCb = new CModernExtractCb(Sink, L"");
@@ -1264,6 +1501,8 @@ struct CAsyncTaskArg
   bool Bool1;
   bool Bool2;
   bool Bool3;
+  bool Bool4;
+  bool Bool5;
   Int64 Int1;
   Int64 Int2;
 };
@@ -1272,11 +1511,11 @@ static THREAD_FUNC_DECL AsyncWorkerProc(void *p)
 {
   CAsyncTaskArg *a = (CAsyncTaskArg *)p;
   if (a->Method == L"archive.open")
-    a->Svc->HandleOpenArchive(a->Id, a->Str1, a->Str2);
+    a->Svc->HandleOpenArchive(a->Id, a->Str1, a->Str2, a->Str3, a->Bool1);
   else if (a->Method == L"archive.extract")
-    a->Svc->HandleExtract(a->Str1, a->Str2, a->Bool1, a->Bool2, a->Bool3, a->Str3, false);
+    a->Svc->HandleExtract(a->Str1, a->Str2, a->Bool1, a->Bool2, a->Bool3, a->Str3, false, a->Bool4, a->Bool5);
   else if (a->Method == L"archive.test")
-    a->Svc->HandleExtract(a->Str1, L"", false, false, false, L"", true);
+    a->Svc->HandleExtract(a->Str1, L"", false, false, false, L"", true, false, false);
   else if (a->Method == L"archive.preview")
     a->Svc->HandlePreviewItem(a->Id, a->Str1);
   else if (a->Method == L"compress.start")
@@ -1303,6 +1542,12 @@ static THREAD_FUNC_DECL AsyncWorkerProc(void *p)
   {
     const bool ok = NAutoUpdate::DownloadAndRunUpdate(a->Str1);
     a->Svc->Sink->SendRpcReply(a->Id, true, ok ? L"{\"launched\":true}" : L"{\"launched\":false}");
+    if (ok)
+    {
+      HWND owner = a->Svc->Sink->GetOwnerHwnd();
+      if (owner)
+        ::PostMessageW(owner, WM_CLOSE, 0, 0);
+    }
   }
   ::InterlockedDecrement(&a->Svc->ActiveWorkers);
   delete a;
@@ -1410,6 +1655,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     ReadRegStr(L"Theme", theme, L"system");
     ReadRegStr(L"Lang", lang, L"zh-CN");
     const bool autoUpd = NAutoUpdate::IsAutoUpdateEnabled();
+    const bool defSmart = ReadRegBool(L"DefaultSmartExtract", true);
     const bool defSub = ReadRegBool(L"DefaultToSubfolder", true);
     const bool defOpen = ReadRegBool(L"DefaultOpenFolder", true);
     const bool defDel = ReadRegBool(L"DefaultDeleteAfter", false);
@@ -1433,6 +1679,8 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     NModernJson::AppendEscapedW(res, lang);
     res += L",\"autoUpdate\":";
     res += autoUpd ? L"true" : L"false";
+    res += L",\"defaultSmartExtract\":";
+    res += defSmart ? L"true" : L"false";
     res += L",\"defaultToSubfolder\":";
     res += defSub ? L"true" : L"false";
     res += L",\"defaultOpenFolder\":";
@@ -1451,7 +1699,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     res += cmi.MenuIcons.Val ? L"true" : L"false";
     res += L",\"contextMenuCascaded\":";
     res += cmi.Cascaded.Val ? L"true" : L"false";
-    res += L",\"version\":\"v3.0.3\"}";
+    res += L",\"version\":\"v3.1.0\"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
   }
@@ -1471,6 +1719,8 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
       WriteRegStr(L"Lang", params.GetStr(L"lang", L"zh-CN"));
     if (params.Get(L"autoUpdate"))
       NAutoUpdate::SetAutoUpdateEnabled(params.GetBool(L"autoUpdate", true));
+    if (params.Get(L"defaultSmartExtract"))
+      WriteRegBool(L"DefaultSmartExtract", params.GetBool(L"defaultSmartExtract", true));
     if (params.Get(L"defaultToSubfolder"))
       WriteRegBool(L"DefaultToSubfolder", params.GetBool(L"defaultToSubfolder", true));
     if (params.Get(L"defaultOpenFolder"))
@@ -1512,6 +1762,73 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     return;
   }
 
+  if (method == L"vault.list")
+  {
+    UString res = L"{\"entries\":[";
+    #ifdef Z7_PWFREE
+    CObjectVector<NPwFree::CVaultEntry> list;
+    NPwFree::Vault_List(list);
+    for (unsigned i = 0; i < list.Size(); i++)
+    {
+      if (i > 0) res += L",";
+      res += L"{\"password\":";
+      NModernJson::AppendEscapedW(res, list[i].Password);
+      res += L",\"note\":";
+      NModernJson::AppendEscapedW(res, list[i].Note);
+      res += L"}";
+    }
+    #endif
+    res += L"]}";
+    _impl->Sink->SendRpcReply(id, true, res);
+    return;
+  }
+
+  if (method == L"vault.add")
+  {
+    bool ok = false;
+    #ifdef Z7_PWFREE
+    ok = NPwFree::Vault_Add(params.GetStr(L"password"), params.GetStr(L"note"));
+    #endif
+    _impl->Sink->SendRpcReply(id, true, ok ? L"{\"ok\":true}" : L"{\"ok\":false}");
+    return;
+  }
+
+  if (method == L"vault.remove")
+  {
+    bool ok = false;
+    #ifdef Z7_PWFREE
+    ok = NPwFree::Vault_Remove(params.GetStr(L"password"));
+    #endif
+    _impl->Sink->SendRpcReply(id, true, ok ? L"{\"ok\":true}" : L"{\"ok\":false}");
+    return;
+  }
+
+  if (method == L"vault.import")
+  {
+    unsigned added = 0;
+    #ifdef Z7_PWFREE
+    added = NPwFree::Vault_ImportText(params.GetStr(L"text"));
+    #endif
+    UString res = L"{\"added\":";
+    res += NModernJson::UInt64ToW(added);
+    res += L"}";
+    _impl->Sink->SendRpcReply(id, true, res);
+    return;
+  }
+
+  if (method == L"vault.export")
+  {
+    UString text;
+    #ifdef Z7_PWFREE
+    NPwFree::Vault_ExportText(text);
+    #endif
+    UString res = L"{\"text\":";
+    NModernJson::AppendEscapedW(res, text);
+    res += L"}";
+    _impl->Sink->SendRpcReply(id, true, res);
+    return;
+  }
+
   if (method == L"archive.open")
   {
     CAsyncTaskArg *arg = new CAsyncTaskArg();
@@ -1520,6 +1837,8 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     arg->Method = method;
     arg->Str1 = params.GetStr(L"path");
     arg->Str2 = params.GetStr(L"password");
+    arg->Str3 = params.GetStr(L"codepage", L"auto");
+    arg->Bool1 = params.GetBool(L"saveToVault", false);
     LaunchAsync(arg);
     return;
   }
@@ -1537,6 +1856,8 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     arg->Bool1 = params.GetBool(L"toSubfolder", true);
     arg->Bool2 = params.GetBool(L"deleteAfter", false);
     arg->Bool3 = params.GetBool(L"openFolder", true);
+    arg->Bool4 = params.GetBool(L"smartExtract", true);
+    arg->Bool5 = params.GetBool(L"saveToVault", false);
     _impl->Sink->SendRpcReply(id, true, L"{\"started\":true}");
     LaunchAsync(arg);
     return;

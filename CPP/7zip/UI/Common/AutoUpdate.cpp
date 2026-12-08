@@ -14,9 +14,9 @@ namespace {
 
 const wchar_t * const kRegKeyPath = L"Software\\7-Zip-Zstandard\\UnlockZip";
 const unsigned kCurMajor = 3;
-const unsigned kCurMinor = 0;
-const unsigned kCurPatch = 3;
-const wchar_t * const kCurVersionStr = L"v3.0.3";
+const unsigned kCurMinor = 1;
+const unsigned kCurPatch = 0;
+const wchar_t * const kCurVersionStr = L"v3.1.0";
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
@@ -477,6 +477,35 @@ static void PerformUpdateCheckCore(bool &fetchOk, bool &hasUpdate, UString &late
   }
 }
 
+static bool LaunchSetupAfterExit(const UString &setupPath)
+{
+  // Wait ~2s via hidden cmd.exe so 7zFM.exe + WebView2 release all file handles
+  // before the installer overwrites C:\Program Files\7-Zip-Zstandard\7zFM.exe.
+  UString cmd = L"cmd.exe /c ping -n 3 127.0.0.1 >nul & start \"\" \"";
+  cmd += setupPath;
+  cmd += L"\"";
+  STARTUPINFOW si;
+  ZeroMemory(&si, sizeof(si));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi;
+  ZeroMemory(&pi, sizeof(pi));
+  wchar_t cmdBuf[MAX_PATH * 2];
+  if (cmd.Len() + 1 < Z7_ARRAY_SIZE(cmdBuf))
+  {
+    memcpy(cmdBuf, (const wchar_t *)cmd, (cmd.Len() + 1) * sizeof(wchar_t));
+    if (::CreateProcessW(NULL, cmdBuf, NULL, NULL, FALSE,
+        CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi))
+    {
+      ::CloseHandle(pi.hThread);
+      ::CloseHandle(pi.hProcess);
+      return true;
+    }
+  }
+  return (INT_PTR)::ShellExecuteW(NULL, L"open", setupPath, NULL, NULL, SW_SHOWNORMAL) > 32;
+}
+
 static bool DownloadAndRunCore(const UString &downloadUrl)
 {
   if (!downloadUrl.IsEmpty())
@@ -489,7 +518,7 @@ static bool DownloadAndRunCore(const UString &downloadUrl)
       CWinHttpApi api;
       if (api.Load() && HttpDownloadFile(api, downloadUrl, setupPath))
       {
-        if ((INT_PTR)::ShellExecuteW(NULL, L"open", setupPath, NULL, NULL, SW_SHOWNORMAL) > 32)
+        if (LaunchSetupAfterExit(setupPath))
           return true;
       }
     }

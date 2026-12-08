@@ -6,7 +6,7 @@ import {
 } from 'lucide-react'
 import {
   ipcCall, ipcOn,
-  type AppSettings, type ArchiveEntry, type OpenArchiveResult, type ProgressEvent
+  type AppSettings, type ArchiveEntry, type OpenArchiveResult, type ProgressEvent, type VaultEntry
 } from './ipc'
 import { VirtualArchiveList } from './VirtualList'
 import { SettingsModal } from './SettingsModal'
@@ -70,9 +70,13 @@ export default function App() {
   const [needPwPath, setNeedPwPath] = useState<string | null>(null)
   const [extractPwPrompt, setExtractPwPrompt] = useState<{ pickDir: boolean } | null>(null)
   const [pwInput, setPwInput] = useState('')
+  const [savePwToVault, setSavePwToVault] = useState(true)
+  const [vaultEntries, setVaultEntries] = useState<VaultEntry[]>([])
+  const [arcCodepage, setArcCodepage] = useState<string>('auto')
   const [arcErr, setArcErr] = useState('')
 
   // Extract options
+  const [smartExtract, setSmartExtract] = useState(true)
   const [toSubfolder, setToSubfolder] = useState(true)
   const [openFolder, setOpenFolder] = useState(true)
   const [deleteAfterExt, setDeleteAfterExt] = useState(false)
@@ -113,36 +117,50 @@ export default function App() {
 
   const applySettings = useCallback((s: AppSettings) => {
     applyThemeClass(s.theme)
+    setSmartExtract(s.defaultSmartExtract)
     setToSubfolder(s.defaultToSubfolder)
     setOpenFolder(s.defaultOpenFolder)
     setDeleteAfterExt(s.defaultDeleteAfter)
   }, [applyThemeClass])
 
-  const openArchive = useCallback(async (path: string, password = '') => {
+  const loadVault = useCallback(() => {
+    ipcCall<{ entries: VaultEntry[] }>('vault.list')
+      .then((r) => setVaultEntries(r.entries || []))
+      .catch(() => {})
+  }, [])
+
+  const openArchive = useCallback(async (path: string, password = '', codepage = 'auto', saveToVault = false) => {
     setArcErr('')
     setNeedPwPath(null)
     setExtractPwPrompt(null)
     if (!password) setPwInput('')
     try {
-      const res = await ipcCall<OpenArchiveResult & { needPassword?: boolean }>('archive.open', { path, password })
+      const res = await ipcCall<OpenArchiveResult & { needPassword?: boolean }>('archive.open', {
+        path,
+        password,
+        codepage,
+        saveToVault,
+      })
       if (res.needPassword) {
         setNeedPwPath(path)
         setView('archive')
+        loadVault()
         return
       }
       setArcInfo(res)
+      setArcCodepage(res.codepage || codepage || 'auto')
       setArcDir('')
       setSearch('')
       setView('archive')
       setRecentPaths((prev) => {
-        const next = [path, ...prev.filter((x) => x !== path)].slice(0, 4)
+        const next = [res.path || path, ...prev.filter((x) => x !== (res.path || path))].slice(0, 4)
         localStorage.setItem('unlockzip_recent', JSON.stringify(next))
         return next
       })
     } catch (e) {
       setArcErr(e instanceof Error ? e.message : '无法打开压缩包')
     }
-  }, [])
+  }, [loadVault])
 
   const startCompressFromPaths = useCallback((paths: string[]) => {
     if (!paths.length) return
@@ -153,7 +171,8 @@ export default function App() {
     const base = dot > slash ? first.slice(0, dot) : first
     setCompOutPath(`${base}.${compFormat}`)
     setView('compress')
-  }, [compFormat])
+    loadVault()
+  }, [compFormat, loadVault])
 
   const handleIncomingPaths = useCallback(async (paths: string[]) => {
     if (!paths?.length) return
@@ -254,10 +273,12 @@ export default function App() {
     await ipcCall('archive.extract', {
       taskId: 'ext',
       outDir,
+      smartExtract,
       toSubfolder,
       deleteAfter: deleteAfterExt,
       openFolder,
       password: explicitPw !== undefined ? explicitPw : pwInput,
+      saveToVault: explicitPw !== undefined ? savePwToVault : false,
     })
   }
 
@@ -265,6 +286,7 @@ export default function App() {
     if (!arcInfo) return
     // For encrypted non-header-encrypted archives (e.g. ZIP) where PwFree didn't unlock it, ask for password cleanly
     if (arcInfo.encrypted && !arcInfo.pwSource && !pwInput) {
+      loadVault()
       setExtractPwPrompt({ pickDir })
       return
     }
@@ -497,10 +519,28 @@ export default function App() {
                   autoFocus
                   value={pwInput}
                   onChange={(e) => setPwInput(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && openArchive(needPwPath, pwInput)}
+                  onKeyDown={(e) => e.key === 'Enter' && openArchive(needPwPath, pwInput, arcCodepage, savePwToVault)}
                   placeholder="密码..."
                   className="mt-3 w-full rounded-xl border border-black/[0.1] bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
                 />
+                {vaultEntries.length > 0 && (
+                  <div className="mt-2.5 flex flex-wrap gap-1.5">
+                    {vaultEntries.slice(0, 6).map((v) => (
+                      <button
+                        key={v.password}
+                        type="button"
+                        onClick={() => openArchive(needPwPath, v.password, arcCodepage, false)}
+                        className="rounded-lg bg-black/[0.05] px-2 py-0.5 text-[11px] text-neutral-600 hover:bg-blue-500/15 hover:text-blue-600 dark:bg-white/[0.07] dark:text-neutral-300"
+                      >
+                        {v.note || v.password}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <label className="mt-3 flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
+                  <input type="checkbox" checked={savePwToVault} onChange={(e) => setSavePwToVault(e.target.checked)} className="accent-blue-600" />
+                  记住到常用密码本
+                </label>
                 <div className="mt-4 flex justify-end gap-2">
                   <button
                     onClick={() => { setNeedPwPath(null); setView('home') }}
@@ -509,7 +549,7 @@ export default function App() {
                     取消
                   </button>
                   <button
-                    onClick={() => openArchive(needPwPath, pwInput)}
+                    onClick={() => openArchive(needPwPath, pwInput, arcCodepage, savePwToVault)}
                     className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
                   >
                     确定
@@ -544,10 +584,28 @@ export default function App() {
                   </button>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-3.5 text-xs text-neutral-500 dark:text-neutral-400">
-                  <label className="flex cursor-pointer items-center gap-1.5">
-                    <input type="checkbox" checked={toSubfolder} onChange={(e) => setToSubfolder(e.target.checked)} className="accent-blue-600" />
-                    同名文件夹
+                <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-500 dark:text-neutral-400">
+                  {arcInfo.format.toLowerCase() === 'zip' && (
+                    <select
+                      value={arcCodepage}
+                      onChange={(e) => {
+                        const cp = e.target.value
+                        setArcCodepage(cp)
+                        openArchive(arcInfo.path, pwInput, cp, false)
+                      }}
+                      title="ZIP 文件名编码纠偏"
+                      className="rounded-lg border border-black/[0.08] bg-transparent px-2 py-1 text-[11px] outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-900"
+                    >
+                      <option value="auto">自动编码</option>
+                      <option value="utf8">UTF-8</option>
+                      <option value="936">简体 GBK</option>
+                      <option value="932">日文 Shift-JIS</option>
+                      <option value="950">繁体 Big5</option>
+                    </select>
+                  )}
+                  <label className="flex cursor-pointer items-center gap-1.5" title="单目录直接展开，多文件自动建同名文件夹">
+                    <input type="checkbox" checked={smartExtract} onChange={(e) => setSmartExtract(e.target.checked)} className="accent-blue-600" />
+                    智能解压
                   </label>
                   <label className="flex cursor-pointer items-center gap-1.5">
                     <input type="checkbox" checked={openFolder} onChange={(e) => setOpenFolder(e.target.checked)} className="accent-blue-600" />
@@ -563,7 +621,7 @@ export default function App() {
                       className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400"
                     >
                       <ShieldCheck className="h-3 w-3" />
-                      已自动解锁
+                      {arcInfo.pwSource === 'vault' ? '密码本解锁' : '已自动解锁'}
                     </span>
                   )}
                 </div>
@@ -668,6 +726,20 @@ export default function App() {
                   placeholder="留空不加密"
                   className="w-full rounded-xl border border-black/[0.09] bg-transparent px-3 py-2 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1]"
                 />
+                {vaultEntries.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {vaultEntries.slice(0, 5).map((v) => (
+                      <button
+                        key={v.password}
+                        type="button"
+                        onClick={() => setCompPw(v.password)}
+                        className="rounded-lg bg-black/[0.045] px-2 py-0.5 text-[11px] text-neutral-500 hover:bg-blue-500/15 hover:text-blue-600 dark:bg-white/[0.06] dark:text-neutral-400"
+                      >
+                        {v.note || v.password}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="flex items-center justify-between pt-0.5 text-xs">
@@ -801,6 +873,29 @@ export default function App() {
               placeholder="输入密码..."
               className="mt-3 w-full rounded-xl border border-black/[0.1] bg-transparent px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-white/[0.12]"
             />
+            {vaultEntries.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {vaultEntries.slice(0, 6).map((v) => (
+                  <button
+                    key={v.password}
+                    type="button"
+                    onClick={() => {
+                      const pick = extractPwPrompt.pickDir
+                      setPwInput(v.password)
+                      setExtractPwPrompt(null)
+                      runExtractNow(pick, v.password)
+                    }}
+                    className="rounded-lg bg-black/[0.05] px-2 py-0.5 text-[11px] text-neutral-600 hover:bg-blue-500/15 hover:text-blue-600 dark:bg-white/[0.07] dark:text-neutral-300"
+                  >
+                    {v.note || v.password}
+                  </button>
+                ))}
+              </div>
+            )}
+            <label className="mt-3 flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
+              <input type="checkbox" checked={savePwToVault} onChange={(e) => setSavePwToVault(e.target.checked)} className="accent-blue-600" />
+              记住到常用密码本
+            </label>
             <div className="mt-4 flex justify-end gap-2">
               <button
                 onClick={() => setExtractPwPrompt(null)}

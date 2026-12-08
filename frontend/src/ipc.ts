@@ -13,12 +13,18 @@ export interface ArchiveEntry {
 export interface OpenArchiveResult {
   path: string;
   format: string;
+  codepage?: string;
   totalEntries: number;
   totalSize: number;
   totalPacked: number;
   encrypted: boolean;
   pwSource?: string;
   entries: ArchiveEntry[];
+}
+
+export interface VaultEntry {
+  password: string;
+  note: string;
 }
 
 export interface ProgressEvent {
@@ -36,6 +42,7 @@ export interface AppSettings {
   theme: 'system' | 'light' | 'dark';
   lang: 'zh-CN' | 'en-US';
   autoUpdate: boolean;
+  defaultSmartExtract: boolean;
   defaultToSubfolder: boolean;
   defaultOpenFolder: boolean;
   defaultDeleteAfter: boolean;

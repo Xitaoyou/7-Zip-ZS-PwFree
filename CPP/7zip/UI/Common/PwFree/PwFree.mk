@@ -33,6 +33,7 @@ PWFREE_OBJS = $(PWFREE_OBJS) \
   $O\PwFreeHttp.obj \
   $O\PwFreeInflate.obj \
   $O\PwFreeSettings.obj \
+  $O\PwFreeVault.obj \
   $O\PwFreeVerify.obj \
   $O\PwFreeZip.obj
 
