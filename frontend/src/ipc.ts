@@ -54,6 +54,7 @@ export interface AppSettings {
   defaultOpenFolder: boolean;
   defaultDeleteAfter: boolean;
   defaultMotw?: boolean;
+  clipboardAutoTry?: boolean;
   largePages?: boolean;
   tempDir?: string;
   pwFreeEnabled: boolean;

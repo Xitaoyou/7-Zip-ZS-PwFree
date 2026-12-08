@@ -16,6 +16,7 @@ public:
   virtual void SendEvent(const wchar_t *eventName, const UString &payloadJson) = 0;
   virtual HWND GetOwnerHwnd() const = 0;
   virtual void SetDarkMode(bool isDark) = 0;
+  virtual void StartDragOutFiles(const UStringVector &filePaths) = 0;
 };
 
 class CModernService

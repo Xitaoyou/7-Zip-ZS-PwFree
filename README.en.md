@@ -28,24 +28,52 @@
 
 ---
 
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="DOC/screenshot-home.png" alt="Minimal Drop Workbench" width="100%" /><br />
+      <sub>Drop Workbench · 1-Click Scenario Presets · Ctrl+K Command Palette</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="DOC/screenshot-archive.png" alt="Archive Explorer & Instant Preview" width="100%" /><br />
+      <sub>Instant Search · Built-in Image/Code Preview · Drag-Out Extract</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="DOC/format-icons.png" alt="34 Custom Format Icons" width="680" /><br />
+  <sub>34 Custom High-DPI Archive Format Icons (ZIP / 7Z / RAR / ZST / TAR / ISO, etc.)</sub>
+</p>
+
+---
+
 ## Key Features
 
-- **🔐 Automatic Password Recovery (PwFree)**  
-  Automatically checks the cloud password database and offline dictionary before prompting for a password. *(Only a one-way MD5 hash is queried — your files never leave your PC.)*
+- **🔐 Automatic Password Recovery & Clipboard Smart Unlock**  
+  Automatically tries **short clipboard passwords → local DPAPI personal vault → k-anonymous community vault → offline dictionary** before prompting.
 
-- **✨ Clean Win11 Mica Workbench**  
-  Drop files to compress, or drop an archive to browse and search inside immediately. Simple controls up front, advanced options tucked neatly away.
+- **✨ Modern Win11 Mica Workbench**  
+  Includes **multi-archive batch extract**, **built-in image/text preview drawer**, **native drag-out extract**, **`Ctrl+K` Command Palette**, and **1-click scenario presets** (Fast ZSTD / Compatible ZIP / Smallest 7Z).
 
-- **🖱️ Fast, Clutter-Free Context Menu**  
-  No nested submenus or email spam:
-  - Files/Folders: `Add to "name.zip"`, `Add to "name.7z"`, `Add to archive...`
-  - Archives: `Unlock with UnlockZip (Cloud)`, `Extract Here`, `Extract to "name\"`, `Extract to...`
+- **🖱️ Native Win11 Context Menu + Sub-2ms ZIP Preview**  
+  Supports Windows 11 top-level Explorer menu (Sparse Package) and previews the first 10 entries of `<50MB` ZIPs directly in the context menu in `<2ms`.
 
-- **📦 Archive Expander (Evihcra)**  
-  Built-in **Expand 2x / 3x / 5x / 10x / Max** presets that produce standard `.zip` files extractable by any normal archiver.
+- **🛠️ Built-in Power Tools**  
+  Graphical **Password Recovery** (numeric mask / dictionary), **Broken ZIP Repair**, **Windows Defender 1-Click Scan**, **File Hashing** (CRC32/SHA256/BLAKE2sp), **Archive Expander (Evihcra)**, and **Recycle Bin safe delete**.
 
 - **⚡ Wide Format Support**  
-  Supports `7z`, `zip`, `rar` (extract), `zstd`, `tar`, `gz`, `xz`, `iso`, and more, with auto-open destination folder on completion.
+  Supports `7z`, `zip`, `rar` (extract), `zstd`, `tar`, `gz`, `xz`, `iso`, and more, with Smart Extract and automatic CJK/UTF-8 filename encoding detection.
+
+---
+
+## Privacy & Security Promise
+
+- **Your files never leave your PC**: Cloud lookup only queries a 6-hex prefix of a one-way SHA-256 fingerprint (k-anonymity). Filenames and contents are never uploaded.
+- **Local DPAPI encryption**: Personal saved passwords are encrypted locally using Windows DPAPI tied to your user account.
+- **Safe defaults**: Community sharing is tucked inside Advanced settings; "Delete archive after extract" safely moves files to the **Recycle Bin**.
 
 ---
 
@@ -53,11 +81,11 @@
 
 | Feature | UnlockZip | Stock 7-Zip | Commercial Tools |
 | :--- | :---: | :---: | :---: |
-| **Auto Password Recovery** | ✅ Built-in | ❌ None | ❌ Paid / None |
-| **Modern Win11 Mica UI** | ✅ Clean & Minimal | ❌ Legacy UI | ✅ Modern UI |
-| **Clean Right-Click Menu** | ✅ Flat & Fast | ⚠️ Cluttered | ⚠️ Often Bloated |
+| **Auto Password Recovery + Clipboard** | ✅ Built-in | ❌ None | ❌ Paid / None |
+| **Instant Image/Code Preview & Drag-Out** | ✅ Built-in | ⚠️ External app | ✅ Often Paid |
+| **Win11 Top-Level Menu + ZIP Preview** | ✅ Native | ❌ Submenu only | ✅ Modern UI |
 | **Ad-Free & Open Source** | ✅ 100% Open Source | ✅ Open Source | ❌ Ads / Paywalls |
-| **Zstd & Archive Expander** | ✅ Built-in | ❌ None | ❌ None |
+| **Zstd / ZIP Repair / Archive Expander** | ✅ Built-in | ❌ None | ⚠️ Often Paid |
 
 ---
 
@@ -65,14 +93,22 @@
 
 Get the latest version from [**Releases**](https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases):
 
-- **`UnlockZip-x64-setup.exe`** *(Recommended)*: Installer with clean Explorer context menu & file associations.
+- **`UnlockZip-x64-setup.exe`** *(Recommended)*: Installer with clean Explorer context menu & 34 custom format icons.
 - **`UnlockZip-x64-portable.zip`**: Portable edition — extract and run anywhere.
 
-<details>
-<summary>Privacy & Build from Source</summary>
+**Package Managers (Scoop / Winget):**
 
-- **Privacy**: Only queries a one-way MD5 digest when cloud lookup is enabled; toggle anytime in Settings.
-- **Build**: Requires VS 2022 + Node.js 20+: build `frontend` (`npm ci && npm run build`), run `scripts/fetch-webview2.ps1`, then in `CPP` run `set SUBSYS=6.00 && build-it.cmd -all`.
+```powershell
+# Scoop (Portable)
+scoop install https://raw.githubusercontent.com/Xitaoyou/7-Zip-ZS-PwFree/master/bucket/unlockzip.json
+```
+
+> Winget manifest template is included at [`packaging/winget/Xitaoyou.UnlockZip.yaml`](packaging/winget/Xitaoyou.UnlockZip.yaml).
+
+<details>
+<summary>Build from Source</summary>
+
+Requires VS 2022 + Node.js 20+: build `frontend` (`npm ci && npm run build`), run `scripts/fetch-webview2.ps1`, then in `CPP` run `set SUBSYS=6.00 && build-it.cmd -all`.
 
 </details>
 

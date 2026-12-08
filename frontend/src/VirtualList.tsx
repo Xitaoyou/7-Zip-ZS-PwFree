@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Lock } from 'lucide-react'
+import { Eye, GripVertical, Lock } from 'lucide-react'
 import type { ArchiveEntry } from './ipc'
 
 function formatBytes(bytes: number, isDir: boolean): string {
@@ -10,20 +10,35 @@ function formatBytes(bytes: number, isDir: boolean): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
 }
 
+const PREVIEWABLE_EXTS = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico',
+  'txt', 'md', 'json', 'xml', 'csv', 'log', 'ini', 'yml', 'yaml',
+  'js', 'ts', 'tsx', 'jsx', 'py', 'c', 'cpp', 'h', 'hpp', 'cs', 'go', 'rs', 'java',
+  'css', 'html', 'sh', 'ps1', 'bat', 'sql', 'toml'
+])
+
+export function isPreviewableEntry(it: ArchiveEntry): boolean {
+  return !it.isDir && PREVIEWABLE_EXTS.has((it.ext || '').toLowerCase())
+}
+
 interface Props {
   items: ArchiveEntry[]
   canGoUp: boolean
   selected: Set<string>
+  activePreviewPath?: string | null
   onToggleSelect: (fullPath: string) => void
   onGoUp: () => void
   onOpenDir: (fullPath: string) => void
   onPreviewFile: (fullPath: string) => void
+  onQuickPreview: (item: ArchiveEntry) => void
+  onDragOut: (fullPath: string) => void
 }
 
 const ROW_H = 38
 
 export function VirtualArchiveList({
-  items, canGoUp, selected, onToggleSelect, onGoUp, onOpenDir, onPreviewFile
+  items, canGoUp, selected, activePreviewPath, onToggleSelect,
+  onGoUp, onOpenDir, onPreviewFile, onQuickPreview, onDragOut
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = useState(0)
@@ -94,6 +109,8 @@ export function VirtualArchiveList({
             }
             const it = row.item!
             const isSel = selected.has(it.fullPath)
+            const isPrev = activePreviewPath === it.fullPath
+            const canPrev = isPreviewableEntry(it)
             return (
               <div
                 key={row.key}
@@ -102,18 +119,20 @@ export function VirtualArchiveList({
                     onToggleSelect(it.fullPath)
                   } else if (it.isDir) {
                     onOpenDir(it.fullPath)
+                  } else if (canPrev) {
+                    onQuickPreview(it)
                   }
                 }}
                 onDoubleClick={() => { if (!it.isDir) onPreviewFile(it.fullPath) }}
-                title={it.isDir ? it.name : `${it.name}（双击预览 · Ctrl 多选）`}
+                title={it.isDir ? it.name : `${it.name}（单击内置预览 · 双击外部打开 · 拖手柄拖出解压）`}
                 style={{ top, height: ROW_H }}
                 className={`group absolute left-0 right-0 flex cursor-pointer items-center justify-between rounded-lg px-3 text-[13px] transition-colors ${
-                  isSel
+                  isSel || isPrev
                     ? 'bg-blue-500/[0.1] dark:bg-blue-500/[0.16]'
                     : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
                 }`}
               >
-                <div className="flex min-w-0 flex-1 items-center gap-2.5 pr-4">
+                <div className="flex min-w-0 flex-1 items-center gap-2 pr-3">
                   <input
                     type="checkbox"
                     checked={isSel}
@@ -131,8 +150,31 @@ export function VirtualArchiveList({
                   <span className="truncate">{it.name}</span>
                   {it.encrypted && <Lock className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
                 </div>
-                <div className="flex shrink-0 items-center gap-6 text-xs text-neutral-400 dark:text-neutral-500">
-                  <span className="w-24 text-right tabular-nums">{formatBytes(it.size, it.isDir)}</span>
+                <div className="flex shrink-0 items-center gap-2 text-xs text-neutral-400 dark:text-neutral-500">
+                  {!it.isDir && (
+                    <button
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.stopPropagation()
+                        onDragOut(it.fullPath)
+                      }}
+                      title="按住拖到桌面/文件夹直接解压"
+                      className="rounded p-1 opacity-0 transition hover:bg-black/[0.07] hover:text-blue-600 group-hover:opacity-100 dark:hover:bg-white/[0.1]"
+                    >
+                      <GripVertical className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  {canPrev && (
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); onQuickPreview(it) }}
+                      title="内置预览"
+                      className="rounded p-1 opacity-0 transition hover:bg-black/[0.07] hover:text-blue-600 group-hover:opacity-100 dark:hover:bg-white/[0.1]"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <span className="w-20 text-right tabular-nums">{formatBytes(it.size, it.isDir)}</span>
                   <span className="hidden w-32 text-right tabular-nums sm:inline">{it.mtime || '—'}</span>
                 </div>
               </div>

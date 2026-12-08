@@ -255,6 +255,8 @@ Z7_COMWF_B CZipContextMenu::Initialize(LPCITEMIDLIST pidlFolder, LPDATAOBJECT da
 /////////////////////////////
 // IContextMenu
 
+static bool PreviewZipEntriesFast(const FString &path, UInt64 fileSize, UStringVector &outNames, unsigned &outTotal);
+
 static LPCSTR const kMainVerb = "SevenZipZS";
 static LPCSTR const kOpenCascadedVerb = "SevenZipZS.OpenWithType.";
 static LPCSTR const kCheckSumCascadedVerb = "SevenZipZS.Checksum";
@@ -845,6 +847,43 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
           subMenu.Detach();
         }
       }
+
+      // Lightweight <2ms ZIP content preview submenu (Bandizip-style)
+      if (hMenu && !fi0.IsDir() && fi0.Size <= (50ULL << 20))
+      {
+        const UString f0 = _fileNames[0];
+        const int dotPos = f0.ReverseFind_Dot();
+        if (dotPos > 0 && UString(f0.Ptr((unsigned)(dotPos + 1))).IsEqualTo_NoCase(L"zip"))
+        {
+          UStringVector prevNames;
+          unsigned totalCnt = 0;
+          if (PreviewZipEntriesFast(us2fs(f0), fi0.Size, prevNames, totalCnt))
+          {
+            HMENU hPrev = ::CreatePopupMenu();
+            if (hPrev)
+            {
+              for (unsigned pi = 0; pi < prevNames.Size(); pi++)
+                ::AppendMenuW(hPrev, MF_STRING | MF_GRAYED, 0, prevNames[pi]);
+              if (totalCnt > prevNames.Size())
+              {
+                wchar_t moreBuf[64];
+                wsprintfW(moreBuf, L"... (%u items total)", totalCnt);
+                ::AppendMenuW(hPrev, MF_SEPARATOR, 0, NULL);
+                ::AppendMenuW(hPrev, MF_STRING | MF_GRAYED, 0, moreBuf);
+              }
+              wchar_t hdrBuf[64];
+              wsprintfW(hdrBuf, NUiLang::Tr(L"Preview (%u items)", L"\x9884\x89C8\x5185\x5BB9 (%u \x9879)"), totalCnt);
+              MENUITEMINFOW mii;
+              ZeroMemory(&mii, sizeof(mii));
+              mii.cbSize = sizeof(mii);
+              mii.fMask = MIIM_SUBMENU | MIIM_STRING;
+              mii.hSubMenu = hPrev;
+              mii.dwTypeData = hdrBuf;
+              ::InsertMenuItemW(popupMenu, subIndex++, TRUE, &mii);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -1204,6 +1243,104 @@ int CZipContextMenu::FindVerb(const UString &verb) const
     if (_commandMap[i].Verb == verb)
       return (int)i;
   return -1;
+}
+
+// Fast <2ms ZIP Central Directory preview for Explorer context menu (zero codec DLLs)
+static bool PreviewZipEntriesFast(const FString &path, UInt64 fileSize, UStringVector &outNames, unsigned &outTotal)
+{
+  outNames.Clear();
+  outTotal = 0;
+  if (fileSize < 22 || fileSize > (50ULL << 20))
+    return false;
+  HANDLE h = ::CreateFileW(fs2us(path), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE)
+    return false;
+
+  const DWORD tailSz = (fileSize < 65557ULL) ? (DWORD)fileSize : 65557u;
+  LARGE_INTEGER li;
+  li.QuadPart = (LONGLONG)(fileSize - tailSz);
+  bool ok = false;
+  if (::SetFilePointerEx(h, li, NULL, FILE_BEGIN))
+  {
+    CByteBuffer tail(tailSz);
+    DWORD got = 0;
+    if (::ReadFile(h, (void *)tail, tailSz, &got, NULL) && got >= 22)
+    {
+      const Byte *p = (const Byte *)tail;
+      int eocd = -1;
+      for (int i = (int)got - 22; i >= 0; i--)
+      {
+        if (p[i] == 0x50 && p[i + 1] == 0x4B && p[i + 2] == 0x05 && p[i + 3] == 0x06)
+        {
+          eocd = i;
+          break;
+        }
+      }
+      if (eocd >= 0)
+      {
+        const UInt16 totalEntries = (UInt16)(p[eocd + 10] | ((UInt16)p[eocd + 11] << 8));
+        const UInt32 cdSize = (UInt32)p[eocd + 12] | ((UInt32)p[eocd + 13] << 8) |
+            ((UInt32)p[eocd + 14] << 16) | ((UInt32)p[eocd + 15] << 24);
+        const UInt32 cdOff = (UInt32)p[eocd + 16] | ((UInt32)p[eocd + 17] << 8) |
+            ((UInt32)p[eocd + 18] << 16) | ((UInt32)p[eocd + 19] << 24);
+        outTotal = totalEntries;
+        if (totalEntries > 0 && cdOff < fileSize && cdSize > 0)
+        {
+          const DWORD readCd = (cdSize < 16384u) ? cdSize : 16384u;
+          LARGE_INTEGER liCd;
+          liCd.QuadPart = (LONGLONG)cdOff;
+          if (::SetFilePointerEx(h, liCd, NULL, FILE_BEGIN))
+          {
+            CByteBuffer cdBuf(readCd);
+            DWORD cdGot = 0;
+            if (::ReadFile(h, (void *)cdBuf, readCd, &cdGot, NULL) && cdGot >= 46)
+            {
+              const Byte *c = (const Byte *)cdBuf;
+              DWORD pos = 0;
+              while (pos + 46 <= cdGot && outNames.Size() < 10)
+              {
+                if (!(c[pos] == 0x50 && c[pos + 1] == 0x4B && c[pos + 2] == 0x01 && c[pos + 3] == 0x02))
+                  break;
+                const UInt16 flags = (UInt16)(c[pos + 8] | ((UInt16)c[pos + 9] << 8));
+                const UInt16 nameLen = (UInt16)(c[pos + 28] | ((UInt16)c[pos + 29] << 8));
+                const UInt16 extraLen = (UInt16)(c[pos + 30] | ((UInt16)c[pos + 31] << 8));
+                const UInt16 cmtLen = (UInt16)(c[pos + 32] | ((UInt16)c[pos + 33] << 8));
+                if (pos + 46 + nameLen > cdGot)
+                  break;
+                UString uName;
+                {
+                  const UINT cp = ((flags & 0x0800u) != 0) ? CP_UTF8 : CP_ACP;
+                  const int need = ::MultiByteToWideChar(cp, 0, (const char *)(c + pos + 46), (int)nameLen, NULL, 0);
+                  if (need > 0 && need < 260)
+                  {
+                    wchar_t wbuf[264];
+                    const int wrote = ::MultiByteToWideChar(cp, 0, (const char *)(c + pos + 46), (int)nameLen, wbuf, need);
+                    if (wrote > 0)
+                    {
+                      wbuf[wrote] = 0;
+                      uName = wbuf;
+                    }
+                  }
+                }
+                if (uName.Len() > 48)
+                {
+                  uName.DeleteFrom(45);
+                  uName += L"...";
+                }
+                if (!uName.IsEmpty())
+                  outNames.Add(uName);
+                pos += 46u + nameLen + extraLen + cmtLen;
+              }
+              ok = !outNames.IsEmpty();
+            }
+          }
+        }
+      }
+    }
+  }
+  ::CloseHandle(h);
+  return ok;
 }
 
 static UString Get7zFmPath()

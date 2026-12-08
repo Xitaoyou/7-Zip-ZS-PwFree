@@ -41,6 +41,7 @@
 #include "../Common/PwFree/PwFreeCommunity.h"
 #include "../Common/PwFree/PwFreeSettings.h"
 #include "../Common/PwFree/PwFreeVault.h"
+#include "../Common/PwFree/PwFreeVerify.h"
 #endif
 
 #include "ModernService.h"
@@ -343,6 +344,83 @@ static void ApplyFileAssociations(const UStringVector &selectedExts)
   }
 
   ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+}
+
+static bool MoveToRecycleBin(const UString &filePath)
+{
+  if (filePath.IsEmpty()) return false;
+  CByteBuffer buf((filePath.Len() + 2) * sizeof(wchar_t));
+  wchar_t *p = (wchar_t *)(void *)buf;
+  memcpy(p, (const wchar_t *)filePath, filePath.Len() * sizeof(wchar_t));
+  p[filePath.Len()] = 0;
+  p[filePath.Len() + 1] = 0;
+  SHFILEOPSTRUCTW op;
+  ZeroMemory(&op, sizeof(op));
+  op.wFunc = FO_DELETE;
+  op.pFrom = p;
+  op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+  return ::SHFileOperationW(&op) == 0;
+}
+
+static bool ReadClipboardShortPassword(UString &outText)
+{
+  outText.Empty();
+  if (!::IsClipboardFormatAvailable(CF_UNICODETEXT))
+    return false;
+  if (!::OpenClipboard(NULL))
+    return false;
+  bool ok = false;
+  HANDLE hData = ::GetClipboardData(CF_UNICODETEXT);
+  if (hData)
+  {
+    const wchar_t *w = (const wchar_t *)::GlobalLock(hData);
+    if (w)
+    {
+      UString s(w);
+      ::GlobalUnlock(hData);
+      s.Trim();
+      if (s.Len() >= 1 && s.Len() <= 32 && s.Find(L'\n') < 0 && s.Find(L'\r') < 0)
+      {
+        outText = s;
+        ok = true;
+      }
+    }
+  }
+  ::CloseClipboard();
+  return ok;
+}
+
+static void Base64Encode(const Byte *src, size_t len, UString &dst)
+{
+  static const wchar_t kTbl[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  dst.Empty();
+  size_t i = 0;
+  while (i + 3 <= len)
+  {
+    const UInt32 v = ((UInt32)src[i] << 16) | ((UInt32)src[i + 1] << 8) | (UInt32)src[i + 2];
+    dst += kTbl[(v >> 18) & 63u];
+    dst += kTbl[(v >> 12) & 63u];
+    dst += kTbl[(v >> 6) & 63u];
+    dst += kTbl[v & 63u];
+    i += 3;
+  }
+  const size_t rem = len - i;
+  if (rem == 1)
+  {
+    const UInt32 v = (UInt32)src[i] << 16;
+    dst += kTbl[(v >> 18) & 63u];
+    dst += kTbl[(v >> 12) & 63u];
+    dst += L'=';
+    dst += L'=';
+  }
+  else if (rem == 2)
+  {
+    const UInt32 v = ((UInt32)src[i] << 16) | ((UInt32)src[i + 1] << 8);
+    dst += kTbl[(v >> 18) & 63u];
+    dst += kTbl[(v >> 12) & 63u];
+    dst += kTbl[(v >> 6) & 63u];
+    dst += L'=';
+  }
 }
 
 static bool IsWin11SparseRegistered()
@@ -1003,6 +1081,29 @@ struct CModernService::Impl
 
     HRESULT hr = arcLink.Open2(op, &openCb);
 
+    // Clipboard Intelligence: if header-encrypted and no userPass given, try short clipboard text once
+    if (hr != S_OK && openCb.PasswordAsked && userPass.IsEmpty() && ReadRegBool(L"ClipboardAutoTry", true))
+    {
+      UString clipPw;
+      if (ReadClipboardShortPassword(clipPw))
+      {
+        openCb.Password = clipPw;
+        openCb.PasswordIsDefined = true;
+        openCb.PasswordAsked = false;
+        hr = arcLink.Open2(op, &openCb);
+        if (hr == S_OK)
+        {
+          outPass = clipPw;
+          outPwSource = L"clipboard";
+        }
+        else
+        {
+          openCb.Password.Empty();
+          openCb.PasswordIsDefined = false;
+        }
+      }
+    }
+
     // Trim-whitespace fallback if user pasted a password with stray spaces/newlines
     if (hr != S_OK && openCb.PasswordAsked && !userPass.IsEmpty())
     {
@@ -1518,7 +1619,7 @@ struct CModernService::Impl
       }
       #endif
       if (deleteAfter)
-        NDir::DeleteFileAlways(us2fs(arcPath));
+        MoveToRecycleBin(arcPath);
       if (openFolder)
         ::ShellExecuteW(NULL, L"open", outDir, NULL, NULL, SW_SHOWNORMAL);
     }
@@ -2107,6 +2208,686 @@ struct CModernService::Impl
     res += L"}";
     Sink->SendRpcReply(id, true, res);
   }
+
+  void HandleBatchExtract(const UString &taskId, const UStringVector &arcList, UString outDir,
+      bool toSubfolder, bool deleteAfter, bool openFolder, bool motw)
+  {
+    if (arcList.IsEmpty())
+    {
+      UString ev = L"{\"taskId\":";
+      NModernJson::AppendEscapedW(ev, taskId);
+      ev += L",\"phase\":\"extract\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":false,\"error\":\"No archives\"}";
+      Sink->SendEvent(L"task.progress", ev);
+      return;
+    }
+    LoadGlobalCodecs();
+    unsigned okCount = 0;
+    UString lastOutDir = outDir;
+    for (unsigned idx = 0; idx < arcList.Size(); idx++)
+    {
+      const UString &arcPath = arcList[idx];
+      UString curOut = outDir;
+      if (curOut.IsEmpty())
+      {
+        const int sl = arcPath.ReverseFind_PathSepar();
+        curOut = (sl >= 0) ? arcPath.Left((unsigned)(sl + 1)) : UString(L".\\");
+      }
+      if (toSubfolder)
+      {
+        const int sl = arcPath.ReverseFind_PathSepar();
+        UString base = (sl >= 0) ? arcPath.Ptr((unsigned)(sl + 1)) : arcPath;
+        const int dot = base.ReverseFind_Dot();
+        if (dot > 0) base.DeleteFrom((unsigned)dot);
+        NName::NormalizeDirPathPrefix(curOut);
+        curOut += base;
+      }
+      NName::NormalizeDirPathPrefix(curOut);
+      NDir::CreateComplexDir(us2fs(curOut));
+      lastOutDir = curOut;
+
+      const int pct = (int)((idx * 100) / arcList.Size());
+      {
+        UString ev = L"{\"taskId\":";
+        NModernJson::AppendEscapedW(ev, taskId);
+        ev += L",\"phase\":\"extract\",\"percent\":";
+        ev += NModernJson::Int64ToW(pct);
+        ev += L",\"currentFile\":";
+        NModernJson::AppendEscapedW(ev, arcPath);
+        ev += L",\"done\":false}";
+        Sink->SendEvent(L"task.progress", ev);
+      }
+
+      UString autoPass;
+      #ifdef Z7_PWFREE
+      {
+        NFind::CFileInfo fi;
+        UInt64 fsize = 0, fmtime = 0;
+        if (fi.Find(us2fs(arcPath)))
+        {
+          fsize = fi.Size;
+          fmtime = ((UInt64)fi.MTime.dwHighDateTime << 32) | fi.MTime.dwLowDateTime;
+        }
+        NPwFree::CRequest req;
+        FString fp = us2fs(arcPath);
+        req.ArcPath = &fp;
+        req.Size = fsize;
+        req.MTime = fmtime;
+        req.FormatIndex = (UInt32)(Int32)-1;
+        req.HeadersEncrypted = false;
+        NPwFree::CAnswer ans;
+        if (NPwFree::Resolve(req, ans) == S_OK && !ans.Password.IsEmpty())
+          autoPass = ans.Password;
+      }
+      #endif
+
+      CExtractOptions eo;
+      eo.OutputDir = us2fs(curOut);
+      eo.OverwriteMode = NExtract::NOverwriteMode::kOverwrite;
+      eo.OverwriteMode_Force = true;
+      eo.ZoneMode = motw ? NExtract::NZoneIdMode::kAll : NExtract::NZoneIdMode::kNone;
+      eo.YesToAll = true;
+      eo.ElimDup.Val = true;
+      eo.ElimDup.Def = true;
+
+      CModernOpenCb openCb;
+      CModernExtractCb *extCb = new CModernExtractCb(Sink, L"");
+      CMyComPtr<IFolderArchiveExtractCallback> extCbRef(extCb);
+      if (!autoPass.IsEmpty())
+      {
+        openCb.Password = autoPass;
+        openCb.PasswordIsDefined = true;
+        extCb->Password = autoPass;
+        extCb->PasswordIsDefined = true;
+      }
+
+      UStringVector ap, apf;
+      ap.Add(arcPath);
+      apf.Add(arcPath);
+      NWildcard::CCensorNode censorRoot;
+      censorRoot.Add_Wildcard();
+      UString errMsg;
+      CDecompressStat st;
+      const HRESULT hr = Extract(g_CodecsObj, CObjectVector<COpenType>(), CIntVector(),
+          ap, apf, censorRoot, eo, &openCb, extCb, extCb, NULL, errMsg, st);
+      if (hr == S_OK && extCb->LastError.IsEmpty())
+      {
+        okCount++;
+        if (deleteAfter)
+          MoveToRecycleBin(arcPath);
+      }
+    }
+    if (openFolder && !lastOutDir.IsEmpty() && okCount > 0)
+      ::ShellExecuteW(NULL, L"open", lastOutDir, NULL, NULL, SW_SHOWNORMAL);
+
+    UString ev = L"{\"taskId\":";
+    NModernJson::AppendEscapedW(ev, taskId);
+    ev += L",\"phase\":\"extract\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":";
+    ev += (okCount > 0) ? L"true" : L"false";
+    ev += L",\"outPath\":";
+    NModernJson::AppendEscapedW(ev, lastOutDir);
+    if (okCount < arcList.Size())
+    {
+      wchar_t mbuf[128];
+      swprintf_s(mbuf, 128, L"Completed %u / %u archives", okCount, arcList.Size());
+      ev += L",\"error\":";
+      NModernJson::AppendEscapedW(ev, mbuf);
+    }
+    ev += L"}";
+    Sink->SendEvent(L"task.progress", ev);
+  }
+
+  void HandleReadEntryBytes(Int64 id, const UString &fullPath)
+  {
+    UString arcPath, arcPass, arcCp;
+    ::EnterCriticalSection(&Cs);
+    arcPath = ArcPath;
+    arcPass = ArcPassword;
+    arcCp = ArcCodepage;
+    ::LeaveCriticalSection(&Cs);
+    if (arcPath.IsEmpty() || fullPath.IsEmpty())
+    {
+      Sink->SendRpcReply(id, false, L"No file selected");
+      return;
+    }
+
+    const int dot = fullPath.ReverseFind_Dot();
+    UString ext = (dot > 0) ? fullPath.Ptr((unsigned)(dot + 1)) : UString();
+    ext.MakeLower_Ascii();
+    const wchar_t *imgMime = NULL;
+    if (ext == L"png") imgMime = L"image/png";
+    else if (ext == L"jpg" || ext == L"jpeg") imgMime = L"image/jpeg";
+    else if (ext == L"gif") imgMime = L"image/gif";
+    else if (ext == L"webp") imgMime = L"image/webp";
+    else if (ext == L"bmp") imgMime = L"image/bmp";
+    else if (ext == L"svg") imgMime = L"image/svg+xml";
+    else if (ext == L"ico") imgMime = L"image/x-icon";
+
+    wchar_t tmpBuf[MAX_PATH];
+    if (::GetTempPathW(MAX_PATH, tmpBuf) == 0)
+    {
+      Sink->SendRpcReply(id, false, L"Temp dir unavailable");
+      return;
+    }
+    UString outDir(tmpBuf);
+    outDir += L"UnlockZipPreview\\inline\\";
+    NDir::CreateComplexDir(us2fs(outDir));
+
+    CExtractOptions eo;
+    eo.OutputDir = us2fs(outDir);
+    eo.OverwriteMode = NExtract::NOverwriteMode::kOverwrite;
+    eo.OverwriteMode_Force = true;
+    eo.YesToAll = true;
+    eo.PathMode = NExtract::NPathMode::kNoPaths;
+    eo.PathMode_Force = true;
+    #ifndef Z7_SFX
+    if (!arcCp.IsEmpty() && arcCp != L"auto")
+    {
+      CProperty cpProp;
+      cpProp.Name = L"cp";
+      cpProp.Value = (arcCp == L"utf8") ? UString(L"65001") : arcCp;
+      eo.Properties.Add(cpProp);
+    }
+    #endif
+
+    CModernOpenCb openCb;
+    CModernExtractCb *extCb = new CModernExtractCb(Sink, L"");
+    CMyComPtr<IFolderArchiveExtractCallback> extCbRef(extCb);
+    if (!arcPass.IsEmpty())
+    {
+      openCb.Password = arcPass;
+      openCb.PasswordIsDefined = true;
+      extCb->Password = arcPass;
+      extCb->PasswordIsDefined = true;
+    }
+
+    UString norm = fullPath;
+    norm.Replace(L'/', L'\\');
+    NWildcard::CCensorNode censorRoot;
+    NWildcard::CItem item;
+    int start = 0;
+    for (;;)
+    {
+      const int sep = norm.Find(L'\\', (unsigned)start);
+      if (sep < 0) { item.PathParts.Add(norm.Ptr((unsigned)start)); break; }
+      item.PathParts.Add(norm.Mid((unsigned)start, (unsigned)(sep - start)));
+      start = sep + 1;
+    }
+    item.Recursive = false;
+    item.ForFile = true;
+    item.ForDir = false;
+    item.WildcardMatching = false;
+    censorRoot.AddItem(true, item);
+
+    UStringVector ap, apf;
+    ap.Add(arcPath);
+    apf.Add(arcPath);
+    UString errMsg;
+    CDecompressStat st;
+    LoadGlobalCodecs();
+    const HRESULT hr = Extract(g_CodecsObj, CObjectVector<COpenType>(), CIntVector(),
+        ap, apf, censorRoot, eo, &openCb, extCb, extCb, NULL, errMsg, st);
+    if (hr != S_OK || !extCb->LastError.IsEmpty())
+    {
+      Sink->SendRpcReply(id, false, !extCb->LastError.IsEmpty() ? extCb->LastError : L"Preview extraction failed");
+      return;
+    }
+
+    const int sl = fullPath.ReverseFind(L'/');
+    const UString leaf = (sl >= 0) ? fullPath.Ptr((unsigned)(sl + 1)) : fullPath;
+    const UString target = outDir + leaf;
+
+    NFile::NIO::CInFile f;
+    if (!f.Open(us2fs(target)))
+    {
+      Sink->SendRpcReply(id, false, L"Cannot read extracted preview");
+      return;
+    }
+    UInt64 fsz = 0;
+    f.GetLength(fsz);
+    if (imgMime)
+    {
+      if (fsz > (10ULL << 20))
+      {
+        Sink->SendRpcReply(id, false, L"Image larger than 10MB");
+        return;
+      }
+      CByteBuffer buf((size_t)fsz);
+      size_t got = 0;
+      f.ReadFull((void *)buf, (size_t)fsz, got);
+      UString b64;
+      Base64Encode((const Byte *)buf, got, b64);
+      UString res = L"{\"kind\":\"image\",\"mime\":";
+      NModernJson::AppendEscapedW(res, imgMime);
+      res += L",\"size\":";
+      res += NModernJson::UInt64ToW(fsz);
+      res += L",\"base64\":";
+      NModernJson::AppendEscapedW(res, b64);
+      res += L"}";
+      Sink->SendRpcReply(id, true, res);
+    }
+    else
+    {
+      const size_t cap = (fsz > 262144ULL) ? 262144u : (size_t)fsz;
+      const bool truncated = (fsz > 262144ULL);
+      CByteBuffer buf(cap);
+      size_t got = 0;
+      f.ReadFull((void *)buf, cap, got);
+      AString raw;
+      raw.SetFrom_CalcLen((const char *)(const Byte *)buf, (unsigned)got);
+      UString txt;
+      if (!ConvertUTF8ToUnicode(raw, txt))
+        MultiByteToUnicodeString2(txt, raw);
+      UString res = L"{\"kind\":\"text\",\"size\":";
+      res += NModernJson::UInt64ToW(fsz);
+      res += L",\"truncated\":";
+      res += truncated ? L"true" : L"false";
+      res += L",\"text\":";
+      NModernJson::AppendEscapedW(res, txt);
+      res += L"}";
+      Sink->SendRpcReply(id, true, res);
+    }
+  }
+
+  void HandleDragOut(Int64 id, const UStringVector &paths)
+  {
+    UString arcPath, arcPass, arcCp;
+    UInt64 estSize = 0;
+    ::EnterCriticalSection(&Cs);
+    arcPath = ArcPath;
+    arcPass = ArcPassword;
+    arcCp = ArcCodepage;
+    for (unsigned i = 0; i < paths.Size(); i++)
+    {
+      for (unsigned j = 0; j < Items.Size(); j++)
+      {
+        if (Items[j].FullPath == paths[i] || Items[j].FullPath.IsPrefixedBy(paths[i] + L"/"))
+          estSize += Items[j].Size;
+      }
+    }
+    ::LeaveCriticalSection(&Cs);
+
+    if (arcPath.IsEmpty() || paths.IsEmpty())
+    {
+      Sink->SendRpcReply(id, false, L"Nothing to drag");
+      return;
+    }
+    if (estSize > (200ULL << 20))
+    {
+      Sink->SendRpcReply(id, false, L"Selection exceeds 200MB drag-out limit, please use Extract button");
+      return;
+    }
+
+    wchar_t tmpBuf[MAX_PATH];
+    if (::GetTempPathW(MAX_PATH, tmpBuf) == 0)
+    {
+      Sink->SendRpcReply(id, false, L"Temp dir unavailable");
+      return;
+    }
+    UString outDir(tmpBuf);
+    outDir += L"UnlockZipDrag\\";
+    outDir += NModernJson::UInt64ToW(::GetTickCount());
+    outDir += L"\\";
+    NDir::CreateComplexDir(us2fs(outDir));
+
+    CExtractOptions eo;
+    eo.OutputDir = us2fs(outDir);
+    eo.OverwriteMode = NExtract::NOverwriteMode::kOverwrite;
+    eo.OverwriteMode_Force = true;
+    eo.YesToAll = true;
+    eo.PathMode = NExtract::NPathMode::kNoPaths;
+    eo.PathMode_Force = true;
+    #ifndef Z7_SFX
+    if (!arcCp.IsEmpty() && arcCp != L"auto")
+    {
+      CProperty cpProp;
+      cpProp.Name = L"cp";
+      cpProp.Value = (arcCp == L"utf8") ? UString(L"65001") : arcCp;
+      eo.Properties.Add(cpProp);
+    }
+    #endif
+
+    CModernOpenCb openCb;
+    CModernExtractCb *extCb = new CModernExtractCb(Sink, L"");
+    CMyComPtr<IFolderArchiveExtractCallback> extCbRef(extCb);
+    if (!arcPass.IsEmpty())
+    {
+      openCb.Password = arcPass;
+      openCb.PasswordIsDefined = true;
+      extCb->Password = arcPass;
+      extCb->PasswordIsDefined = true;
+    }
+
+    NWildcard::CCensorNode censorRoot;
+    UStringVector extractedFiles;
+    for (unsigned i = 0; i < paths.Size(); i++)
+    {
+      UString norm = paths[i];
+      norm.Replace(L'/', L'\\');
+      NWildcard::CItem item;
+      int start = 0;
+      for (;;)
+      {
+        const int sep = norm.Find(L'\\', (unsigned)start);
+        if (sep < 0) { item.PathParts.Add(norm.Ptr((unsigned)start)); break; }
+        item.PathParts.Add(norm.Mid((unsigned)start, (unsigned)(sep - start)));
+        start = sep + 1;
+      }
+      item.Recursive = true;
+      item.ForFile = true;
+      item.ForDir = true;
+      item.WildcardMatching = false;
+      censorRoot.AddItem(true, item);
+
+      const int sl = paths[i].ReverseFind(L'/');
+      const UString leaf = (sl >= 0) ? paths[i].Ptr((unsigned)(sl + 1)) : paths[i];
+      extractedFiles.Add(outDir + leaf);
+    }
+
+    UStringVector ap, apf;
+    ap.Add(arcPath);
+    apf.Add(arcPath);
+    UString errMsg;
+    CDecompressStat st;
+    LoadGlobalCodecs();
+    const HRESULT hr = Extract(g_CodecsObj, CObjectVector<COpenType>(), CIntVector(),
+        ap, apf, censorRoot, eo, &openCb, extCb, extCb, NULL, errMsg, st);
+    if (hr == S_OK && extCb->LastError.IsEmpty())
+    {
+      Sink->StartDragOutFiles(extractedFiles);
+      Sink->SendRpcReply(id, true, L"{\"started\":true}");
+    }
+    else
+    {
+      Sink->SendRpcReply(id, false, !extCb->LastError.IsEmpty() ? extCb->LastError : L"Drag-out extract failed");
+    }
+  }
+
+  void HandleRecoverPassword(Int64 id, const UString &arcPath, const UString &mode,
+      Int64 minLen, Int64 maxLen, const UString &dictText, Int64 timeoutSec)
+  {
+    #ifndef Z7_PWFREE
+    UNUSED_VAR(arcPath); UNUSED_VAR(mode); UNUSED_VAR(minLen); UNUSED_VAR(maxLen); UNUSED_VAR(dictText); UNUSED_VAR(timeoutSec);
+    Sink->SendRpcReply(id, false, L"PwFree not enabled");
+    return;
+    #else
+    if (arcPath.IsEmpty())
+    {
+      Sink->SendRpcReply(id, false, L"No archive selected");
+      return;
+    }
+    NPwFree::IVerify *v = NPwFree::CreateVerifier(us2fs(arcPath), (UInt32)(Int32)-1);
+    if (!v)
+    {
+      Sink->SendRpcReply(id, false, L"Archive is not encrypted or format unsupported for fast recovery");
+      return;
+    }
+
+    const DWORD tStart = ::GetTickCount();
+    const DWORD budgetMs = (DWORD)((timeoutSec > 0 && timeoutSec <= 120) ? timeoutSec : 15) * 1000u;
+    UInt64 tested = 0;
+    bool found = false;
+    UString foundPw;
+
+    // 1. Dictionary mode
+    if (mode == L"dict" || !dictText.IsEmpty())
+    {
+      unsigned pos = 0;
+      const unsigned len = dictText.Len();
+      while (pos < len && !found && (::GetTickCount() - tStart) < budgetMs)
+      {
+        const int nl = dictText.Find(L'\n', pos);
+        const unsigned end = (nl >= 0) ? (unsigned)nl : len;
+        UString line = dictText.Mid(pos, end - pos);
+        line.Trim();
+        pos = end + 1;
+        if (line.IsEmpty()) continue;
+        AString utf8;
+        ConvertUnicodeToUTF8(line, utf8);
+        tested++;
+        if (v->Check((const Byte *)(const char *)utf8, utf8.Len()))
+        {
+          found = true;
+          foundPw = line;
+          break;
+        }
+      }
+    }
+
+    // 2. Numeric mask walk
+    if (!found && mode == L"digits")
+    {
+      const unsigned lo = (minLen >= 1 && minLen <= 8) ? (unsigned)minLen : 1u;
+      const unsigned hi = (maxLen >= (Int64)lo && maxLen <= 8) ? (unsigned)maxLen : 6u;
+      for (unsigned digits = lo; digits <= hi && !found; digits++)
+      {
+        UInt64 limit = 1;
+        for (unsigned k = 0; k < digits; k++) limit *= 10;
+        char fmt[16];
+        sprintf_s(fmt, 16, "%%0%ullu", digits);
+        for (UInt64 n = 0; n < limit; n++)
+        {
+          if ((tested & 0x3FFu) == 0 && (::GetTickCount() - tStart) >= budgetMs)
+            break;
+          char buf[16];
+          const int blen = sprintf_s(buf, 16, fmt, n);
+          tested++;
+          if (blen > 0 && v->Check((const Byte *)buf, (size_t)blen))
+          {
+            found = true;
+            for (int c = 0; c < blen; c++) foundPw += (wchar_t)buf[c];
+            break;
+          }
+        }
+      }
+    }
+
+    delete v;
+    const DWORD elapsed = ::GetTickCount() - tStart;
+    if (found && !foundPw.IsEmpty())
+      NPwFree::Vault_Add(foundPw, L"Recovered");
+
+    UString res = L"{\"found\":";
+    res += found ? L"true" : L"false";
+    res += L",\"password\":";
+    NModernJson::AppendEscapedW(res, foundPw);
+    res += L",\"tested\":";
+    res += NModernJson::UInt64ToW(tested);
+    res += L",\"elapsedMs\":";
+    res += NModernJson::UInt64ToW(elapsed);
+    res += L"}";
+    Sink->SendRpcReply(id, true, res);
+    #endif
+  }
+
+  void HandleRepairZip(Int64 id, const UString &zipPath)
+  {
+    NFile::NIO::CInFile inf;
+    if (!inf.Open(us2fs(zipPath)))
+    {
+      Sink->SendRpcReply(id, false, L"Cannot open ZIP file");
+      return;
+    }
+    UInt64 fsz = 0;
+    if (!inf.GetLength(fsz) || fsz < 30 || fsz > (256ULL << 20))
+    {
+      Sink->SendRpcReply(id, false, L"ZIP file empty or exceeds 256MB repair limit");
+      return;
+    }
+    CByteBuffer raw((size_t)fsz);
+    size_t got = 0;
+    if (!inf.ReadFull((void *)raw, (size_t)fsz, got) || got < 30)
+    {
+      Sink->SendRpcReply(id, false, L"Failed to read ZIP file");
+      return;
+    }
+
+    const int dot = zipPath.ReverseFind_Dot();
+    UString outPath = (dot > 0) ? (zipPath.Left((unsigned)dot) + L"_repaired.zip") : (zipPath + L"_repaired.zip");
+    NFile::NIO::COutFile outf;
+    if (!outf.Create_ALWAYS(us2fs(outPath)))
+    {
+      Sink->SendRpcReply(id, false, L"Cannot create output repaired ZIP");
+      return;
+    }
+
+    const Byte *p = (const Byte *)raw;
+    CByteBuffer cdBuf;
+    CObjectVector<CByteBuffer> cdRecords;
+    UInt32 outOffset = 0;
+    unsigned recovered = 0;
+    size_t pos = 0;
+    while (pos + 30 <= got)
+    {
+      if (p[pos] == 0x50 && p[pos + 1] == 0x4B && p[pos + 2] == 0x03 && p[pos + 3] == 0x04)
+      {
+        const UInt16 ver = (UInt16)(p[pos + 4] | ((UInt16)p[pos + 5] << 8));
+        const UInt16 flags = (UInt16)(p[pos + 6] | ((UInt16)p[pos + 7] << 8));
+        const UInt16 method = (UInt16)(p[pos + 8] | ((UInt16)p[pos + 9] << 8));
+        const UInt16 mtime = (UInt16)(p[pos + 10] | ((UInt16)p[pos + 11] << 8));
+        const UInt16 mdate = (UInt16)(p[pos + 12] | ((UInt16)p[pos + 13] << 8));
+        const UInt32 crc = (UInt32)p[pos + 14] | ((UInt32)p[pos + 15] << 8) | ((UInt32)p[pos + 16] << 16) | ((UInt32)p[pos + 17] << 24);
+        const UInt32 compSz = (UInt32)p[pos + 18] | ((UInt32)p[pos + 19] << 8) | ((UInt32)p[pos + 20] << 16) | ((UInt32)p[pos + 21] << 24);
+        const UInt32 uncompSz = (UInt32)p[pos + 22] | ((UInt32)p[pos + 23] << 8) | ((UInt32)p[pos + 24] << 16) | ((UInt32)p[pos + 25] << 24);
+        const UInt16 nameLen = (UInt16)(p[pos + 26] | ((UInt16)p[pos + 27] << 8));
+        const UInt16 extraLen = (UInt16)(p[pos + 28] | ((UInt16)p[pos + 29] << 8));
+        const size_t totalEntry = 30u + nameLen + extraLen + compSz;
+        if (nameLen > 0 && pos + totalEntry <= got)
+        {
+          outf.WriteFull(p + pos, totalEntry);
+          CByteBuffer &cd = cdRecords.AddNew();
+          cd.Alloc(46u + nameLen);
+          Byte *d = (Byte *)cd;
+          ZeroMemory(d, 46u + nameLen);
+          d[0] = 0x50; d[1] = 0x4B; d[2] = 0x01; d[3] = 0x02;
+          d[4] = (Byte)(ver & 0xFF); d[5] = (Byte)(ver >> 8);
+          d[6] = (Byte)(ver & 0xFF); d[7] = (Byte)(ver >> 8);
+          d[8] = (Byte)(flags & 0xFF); d[9] = (Byte)(flags >> 8);
+          d[10] = (Byte)(method & 0xFF); d[11] = (Byte)(method >> 8);
+          d[12] = (Byte)(mtime & 0xFF); d[13] = (Byte)(mtime >> 8);
+          d[14] = (Byte)(mdate & 0xFF); d[15] = (Byte)(mdate >> 8);
+          memcpy(d + 16, &crc, 4);
+          memcpy(d + 20, &compSz, 4);
+          memcpy(d + 24, &uncompSz, 4);
+          memcpy(d + 28, &nameLen, 2);
+          memcpy(d + 42, &outOffset, 4);
+          memcpy(d + 46, p + pos + 30, nameLen);
+          outOffset += (UInt32)totalEntry;
+          recovered++;
+          pos += totalEntry;
+          continue;
+        }
+      }
+      pos++;
+    }
+
+    UInt32 cdSize = 0;
+    for (unsigned i = 0; i < cdRecords.Size(); i++)
+    {
+      outf.WriteFull((const Byte *)cdRecords[i], cdRecords[i].Size());
+      cdSize += (UInt32)cdRecords[i].Size();
+    }
+    Byte eocd[22];
+    ZeroMemory(eocd, sizeof(eocd));
+    eocd[0] = 0x50; eocd[1] = 0x4B; eocd[2] = 0x05; eocd[3] = 0x06;
+    const UInt16 cnt16 = (recovered > 0xFFFFu) ? 0xFFFFu : (UInt16)recovered;
+    memcpy(eocd + 8, &cnt16, 2);
+    memcpy(eocd + 10, &cnt16, 2);
+    memcpy(eocd + 12, &cdSize, 4);
+    memcpy(eocd + 16, &outOffset, 4);
+    outf.WriteFull(eocd, 22);
+
+    UString res = L"{\"ok\":";
+    res += (recovered > 0) ? L"true" : L"false";
+    res += L",\"recoveredFiles\":";
+    res += NModernJson::UInt64ToW(recovered);
+    res += L",\"outPath\":";
+    NModernJson::AppendEscapedW(res, outPath);
+    res += L"}";
+    Sink->SendRpcReply(id, true, res);
+  }
+
+  void HandleDefenderScan(Int64 id, const UString &targetPath)
+  {
+    const UString pathToScan = !targetPath.IsEmpty() ? targetPath : ArcPath;
+    if (pathToScan.IsEmpty())
+    {
+      Sink->SendRpcReply(id, false, L"No file to scan");
+      return;
+    }
+    wchar_t pf[MAX_PATH];
+    pf[0] = 0;
+    ::GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
+    UString mpExe(pf);
+    mpExe += L"\\Windows Defender\\MpCmdRun.exe";
+    if (::GetFileAttributesW(mpExe) == INVALID_FILE_ATTRIBUTES)
+    {
+      Sink->SendRpcReply(id, false, L"Windows Defender (MpCmdRun.exe) not found");
+      return;
+    }
+
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sa, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hRead = NULL, hWrite = NULL;
+    if (!::CreatePipe(&hRead, &hWrite, &sa, 0))
+    {
+      Sink->SendRpcReply(id, false, L"Pipe failed");
+      return;
+    }
+    ::SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+
+    UString cmd = L"\"";
+    cmd += mpExe;
+    cmd += L"\" -Scan -ScanType 3 -File \"";
+    cmd += pathToScan;
+    cmd += L"\"";
+    wchar_t cmdBuf[MAX_PATH * 3];
+    memcpy(cmdBuf, (const wchar_t *)cmd, (cmd.Len() + 1) * sizeof(wchar_t));
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    AString outA;
+    DWORD exitCode = 1;
+    bool ok = false;
+    if (::CreateProcessW(NULL, cmdBuf, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+    {
+      ::CloseHandle(hWrite);
+      hWrite = NULL;
+      char chunk[1024];
+      DWORD got = 0;
+      while (::ReadFile(hRead, chunk, sizeof(chunk), &got, NULL) && got > 0)
+        outA.AddFrom(chunk, got);
+      ::WaitForSingleObject(pi.hProcess, 30000);
+      ::GetExitCodeProcess(pi.hProcess, &exitCode);
+      ::CloseHandle(pi.hThread);
+      ::CloseHandle(pi.hProcess);
+      ok = true;
+    }
+    if (hWrite) ::CloseHandle(hWrite);
+    ::CloseHandle(hRead);
+
+    UString outU;
+    MultiByteToUnicodeString2(outU, outA);
+    UString res = L"{\"ok\":";
+    res += ok ? L"true" : L"false";
+    res += L",\"clean\":";
+    res += (exitCode == 0) ? L"true" : L"false";
+    res += L",\"exitCode\":";
+    res += NModernJson::UInt64ToW(exitCode);
+    res += L",\"output\":";
+    NModernJson::AppendEscapedW(res, outU);
+    res += L"}";
+    Sink->SendRpcReply(id, true, res);
+  }
 };
 
 struct CAsyncTaskArg
@@ -2163,6 +2944,18 @@ static THREAD_FUNC_DECL AsyncWorkerProc(void *p)
     a->Svc->HandleToolsHash(a->Id, a->Str1);
   else if (a->Method == L"tools.benchmark")
     a->Svc->HandleToolsBenchmark(a->Id);
+  else if (a->Method == L"archive.batchExtract")
+    a->Svc->HandleBatchExtract(a->Str1, a->Vec1, a->Str2, a->Bool1, a->Bool2, a->Bool3, a->Bool4);
+  else if (a->Method == L"archive.readEntryBytes")
+    a->Svc->HandleReadEntryBytes(a->Id, a->Str1);
+  else if (a->Method == L"archive.dragOut")
+    a->Svc->HandleDragOut(a->Id, a->Vec1);
+  else if (a->Method == L"tools.recoverPassword")
+    a->Svc->HandleRecoverPassword(a->Id, a->Str1, a->Str2, a->Int1, a->Int2, a->Str3, a->Bool1 ? 30 : 15);
+  else if (a->Method == L"tools.repairZip")
+    a->Svc->HandleRepairZip(a->Id, a->Str1);
+  else if (a->Method == L"tools.defenderScan")
+    a->Svc->HandleDefenderScan(a->Id, a->Str1);
   else if (a->Method == L"community.sync")
   {
     unsigned added = 0;
@@ -2270,18 +3063,47 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
   {
     const NModernJson::CVal *arr = params.Get(L"paths");
     bool singleArc = false;
+    bool allArcs = false;
+    unsigned arcCount = 0;
     UString firstPath;
-    if (arr && arr->Type == NModernJson::kArray && arr->Arr.Size() == 1 && arr->Arr[0].Type == NModernJson::kString)
+    if (arr && arr->Type == NModernJson::kArray && arr->Arr.Size() > 0)
     {
-      firstPath = arr->Arr[0].StrVal;
-      NFind::CFileInfo fi;
-      if (fi.Find(us2fs(firstPath)) && !fi.IsDir() && Impl::IsKnownArchiveExt(firstPath))
-        singleArc = true;
+      allArcs = true;
+      for (unsigned i = 0; i < arr->Arr.Size(); i++)
+      {
+        if (arr->Arr[i].Type != NModernJson::kString) { allArcs = false; continue; }
+        const UString &p = arr->Arr[i].StrVal;
+        if (i == 0) firstPath = p;
+        NFind::CFileInfo fi;
+        if (fi.Find(us2fs(p)) && !fi.IsDir() && Impl::IsKnownArchiveExt(p))
+          arcCount++;
+        else
+          allArcs = false;
+      }
+      singleArc = (arr->Arr.Size() == 1 && arcCount == 1);
     }
     UString res = L"{\"isArchive\":";
     res += singleArc ? L"true" : L"false";
+    res += L",\"allArchives\":";
+    res += (allArcs && arcCount > 1) ? L"true" : L"false";
+    res += L",\"archiveCount\":";
+    res += NModernJson::UInt64ToW(arcCount);
     res += L",\"firstPath\":";
     NModernJson::AppendEscapedW(res, firstPath);
+    res += L"}";
+    _impl->Sink->SendRpcReply(id, true, res);
+    return;
+  }
+
+  if (method == L"shell.getClipboardShortText")
+  {
+    UString clip;
+    const bool ok = ReadClipboardShortPassword(clip);
+    UString res = L"{\"text\":";
+    if (ok)
+      NModernJson::AppendEscapedW(res, clip);
+    else
+      res += L"null";
     res += L"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
@@ -2320,6 +3142,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     const bool defOpen = ReadRegBool(L"DefaultOpenFolder", true);
     const bool defDel = ReadRegBool(L"DefaultDeleteAfter", false);
     const bool defMotw = ReadRegBool(L"DefaultMotw", true);
+    const bool clipAuto = ReadRegBool(L"ClipboardAutoTry", true);
     const bool largePages = ReadLockMemoryEnable();
     UString tempDir;
     ReadRegStr(L"TempDir", tempDir, L"");
@@ -2357,6 +3180,8 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     res += defDel ? L"true" : L"false";
     res += L",\"defaultMotw\":";
     res += defMotw ? L"true" : L"false";
+    res += L",\"clipboardAutoTry\":";
+    res += clipAuto ? L"true" : L"false";
     res += L",\"largePages\":";
     res += largePages ? L"true" : L"false";
     res += L",\"tempDir\":";
@@ -2379,7 +3204,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     res += cmi.MenuIcons.Val ? L"true" : L"false";
     res += L",\"contextMenuCascaded\":";
     res += cmi.Cascaded.Val ? L"true" : L"false";
-    res += L",\"version\":\"v3.3.0\"}";
+    res += L",\"version\":\"v3.5.0\"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
   }
@@ -2409,6 +3234,8 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
       WriteRegBool(L"DefaultDeleteAfter", params.GetBool(L"defaultDeleteAfter", false));
     if (params.Get(L"defaultMotw"))
       WriteRegBool(L"DefaultMotw", params.GetBool(L"defaultMotw", true));
+    if (params.Get(L"clipboardAutoTry"))
+      WriteRegBool(L"ClipboardAutoTry", params.GetBool(L"clipboardAutoTry", true));
     if (params.Get(L"largePages"))
       SaveLockMemoryEnable(params.GetBool(L"largePages", false));
     if (params.Get(L"tempDir"))
@@ -2593,6 +3420,96 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
         L"powershell.exe", args, dir, SW_HIDE);
     const bool ok = ((INT_PTR)r > 32);
     _impl->Sink->SendRpcReply(id, ok, ok ? L"{\"launched\":true}" : L"Failed to launch registration");
+    return;
+  }
+
+  if (method == L"archive.batchExtract")
+  {
+    CAsyncTaskArg *arg = new CAsyncTaskArg();
+    arg->Svc = _impl;
+    arg->Id = id;
+    arg->Method = method;
+    arg->Str1 = params.GetStr(L"taskId", L"batch-1");
+    arg->Str2 = params.GetStr(L"outDir");
+    arg->Bool1 = params.GetBool(L"toSubfolder", true);
+    arg->Bool2 = params.GetBool(L"deleteAfter", false);
+    arg->Bool3 = params.GetBool(L"openFolder", true);
+    arg->Bool4 = params.GetBool(L"motw", true);
+    const NModernJson::CVal *arr = params.Get(L"paths");
+    if (arr && arr->Type == NModernJson::kArray)
+    {
+      for (unsigned i = 0; i < arr->Arr.Size(); i++)
+        if (arr->Arr[i].Type == NModernJson::kString)
+          arg->Vec1.Add(arr->Arr[i].StrVal);
+    }
+    _impl->Sink->SendRpcReply(id, true, L"{\"started\":true}");
+    LaunchAsync(arg);
+    return;
+  }
+
+  if (method == L"archive.readEntryBytes")
+  {
+    CAsyncTaskArg *arg = new CAsyncTaskArg();
+    arg->Svc = _impl;
+    arg->Id = id;
+    arg->Method = method;
+    arg->Str1 = params.GetStr(L"fullPath");
+    LaunchAsync(arg);
+    return;
+  }
+
+  if (method == L"archive.dragOut")
+  {
+    CAsyncTaskArg *arg = new CAsyncTaskArg();
+    arg->Svc = _impl;
+    arg->Id = id;
+    arg->Method = method;
+    const NModernJson::CVal *arr = params.Get(L"paths");
+    if (arr && arr->Type == NModernJson::kArray)
+    {
+      for (unsigned i = 0; i < arr->Arr.Size(); i++)
+        if (arr->Arr[i].Type == NModernJson::kString)
+          arg->Vec1.Add(arr->Arr[i].StrVal);
+    }
+    LaunchAsync(arg);
+    return;
+  }
+
+  if (method == L"tools.recoverPassword")
+  {
+    CAsyncTaskArg *arg = new CAsyncTaskArg();
+    arg->Svc = _impl;
+    arg->Id = id;
+    arg->Method = method;
+    arg->Str1 = params.GetStr(L"path");
+    arg->Str2 = params.GetStr(L"mode", L"digits");
+    arg->Str3 = params.GetStr(L"dictText");
+    arg->Int1 = params.GetInt(L"minLen", 1);
+    arg->Int2 = params.GetInt(L"maxLen", 6);
+    arg->Bool1 = (params.GetInt(L"timeoutSec", 15) >= 30);
+    LaunchAsync(arg);
+    return;
+  }
+
+  if (method == L"tools.repairZip")
+  {
+    CAsyncTaskArg *arg = new CAsyncTaskArg();
+    arg->Svc = _impl;
+    arg->Id = id;
+    arg->Method = method;
+    arg->Str1 = params.GetStr(L"path");
+    LaunchAsync(arg);
+    return;
+  }
+
+  if (method == L"tools.defenderScan")
+  {
+    CAsyncTaskArg *arg = new CAsyncTaskArg();
+    arg->Svc = _impl;
+    arg->Id = id;
+    arg->Method = method;
+    arg->Str1 = params.GetStr(L"path");
+    LaunchAsync(arg);
     return;
   }
 

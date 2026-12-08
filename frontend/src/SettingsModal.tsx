@@ -6,15 +6,18 @@ import {
 } from 'lucide-react'
 import { ipcCall, type AppSettings, type AssocFormat, type VaultEntry } from './ipc'
 
+export type SettingsTabKey = 'general' | 'assoc' | 'vault' | 'context' | 'pwfree' | 'tools' | 'about'
+
 interface Props {
+  initialTab?: SettingsTabKey
   onClose: () => void
   onSettingsChanged: (cfg: AppSettings) => void
 }
 
-type TabKey = 'general' | 'assoc' | 'vault' | 'context' | 'pwfree' | 'tools' | 'about'
+type TabKey = SettingsTabKey
 
-export function SettingsModal({ onClose, onSettingsChanged }: Props) {
-  const [tab, setTab] = useState<TabKey>('general')
+export function SettingsModal({ initialTab = 'general', onClose, onSettingsChanged }: Props) {
+  const [tab, setTab] = useState<TabKey>(initialTab)
   const [cfg, setCfg] = useState<AppSettings | null>(null)
   const [updStatus, setUpdStatus] = useState<string>('')
   const [downloadUrl, setDownloadUrl] = useState<string>('')
@@ -44,12 +47,21 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
   const [win11Status, setWin11Status] = useState<{ registered: boolean; available: boolean } | null>(null)
   const [win11Msg, setWin11Msg] = useState('')
 
-  // Tools state (Hash + Benchmark)
+  // Tools state (Hash + Benchmark + Recovery + Repair)
   const [hashRes, setHashRes] = useState<{ path: string; size: number; hashes: { name: string; value: string }[] } | null>(null)
   const [hashBusy, setHashBusy] = useState(false)
   const [hashCompare, setHashCompare] = useState('')
   const [benchOut, setBenchOut] = useState('')
   const [benchBusy, setBenchBusy] = useState(false)
+  const [recPath, setRecPath] = useState('')
+  const [recMode, setRecMode] = useState<'digits' | 'dict'>('digits')
+  const [recMin, setRecMin] = useState(1)
+  const [recMax, setRecMax] = useState(6)
+  const [recDict, setRecDict] = useState('')
+  const [recBusy, setRecBusy] = useState(false)
+  const [recResult, setRecResult] = useState<string>('')
+  const [repairBusy, setRepairBusy] = useState(false)
+  const [repairMsg, setRepairMsg] = useState('')
 
   const reloadVault = () => {
     ipcCall<{ entries: VaultEntry[] }>('vault.list')
@@ -283,12 +295,15 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
                         />
                       </label>
                       <label className="flex cursor-pointer items-center justify-between gap-3">
-                        <span>解压成功后删除原压缩包</span>
+                        <div>
+                          <div>解压成功后将原包移入回收站</div>
+                          <div className="text-[11px] text-neutral-400">安全移入 Windows 回收站，随时可撤销还原</div>
+                        </div>
                         <input
                           type="checkbox"
                           checked={cfg.defaultDeleteAfter}
                           onChange={(e) => save({ ...cfg, defaultDeleteAfter: e.target.checked })}
-                          className="h-4 w-4 accent-blue-600"
+                          className="h-4 w-4 shrink-0 accent-blue-600"
                         />
                       </label>
                     </div>
@@ -665,7 +680,21 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
                           </div>
                           {commMsg && <div className="text-[11px] text-blue-600 dark:text-blue-400">{commMsg}</div>}
 
-                          <div className="border-t border-black/[0.06] pt-3 dark:border-white/[0.08]">
+                          <div className="border-t border-black/[0.06] pt-3 space-y-3 dark:border-white/[0.08]">
+                            <label className="flex cursor-pointer items-start justify-between gap-3">
+                              <div>
+                                <div className="font-medium">剪贴板密码智能感知</div>
+                                <div className="mt-0.5 text-[11px] leading-relaxed text-neutral-400">
+                                  仅在打开加密压缩包需要密码时，自动尝试剪贴板中的短密码（1~32 字符），永不上传未验证的剪贴板内容。
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={cfg.clipboardAutoTry !== false}
+                                onChange={(e) => save({ ...cfg, clipboardAutoTry: e.target.checked })}
+                                className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
+                              />
+                            </label>
                             <label className="flex cursor-pointer items-start justify-between gap-3">
                               <div>
                                 <div className="font-medium">自动增量上传压缩包密码（全局开关）</div>
@@ -754,6 +783,122 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
                           </div>
                         </div>
                       )}
+                    </div>
+
+                    {/* Password Recovery Tool */}
+                    <div className="space-y-2.5 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold">
+                          <KeyRound className="h-3.5 w-3.5 text-amber-500" />
+                          加密压缩包密码恢复（多线程 SHA-NI）
+                        </div>
+                        <button
+                          onClick={async () => {
+                            const r = await ipcCall<{ path: string | null }>('dialog.openArchive')
+                            if (r.path) { setRecPath(r.path); setRecResult('') }
+                          }}
+                          className="rounded-lg border border-black/10 px-2.5 py-1 text-[11px] hover:bg-black/5 dark:border-white/10 dark:hover:bg-white/5"
+                        >
+                          选择压缩包
+                        </button>
+                      </div>
+                      {recPath && (
+                        <div className="truncate text-[11px] text-neutral-500">{recPath.split(/[\\/]/).pop()}</div>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <select
+                          value={recMode}
+                          onChange={(e) => setRecMode(e.target.value as 'digits' | 'dict')}
+                          className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/10 dark:bg-neutral-900"
+                        >
+                          <option value="digits">纯数字掩码 (0-9)</option>
+                          <option value="dict">自定义候选字典</option>
+                        </select>
+                        {recMode === 'digits' && (
+                          <div className="flex items-center gap-1 text-[11px] text-neutral-500">
+                            <span>长度</span>
+                            <input type="number" min={1} max={8} value={recMin} onChange={(e) => setRecMin(Number(e.target.value))} className="w-12 rounded border border-black/10 bg-white px-1.5 py-0.5 text-center dark:border-white/10 dark:bg-neutral-900" />
+                            <span>~</span>
+                            <input type="number" min={1} max={8} value={recMax} onChange={(e) => setRecMax(Number(e.target.value))} className="w-12 rounded border border-black/10 bg-white px-1.5 py-0.5 text-center dark:border-white/10 dark:bg-neutral-900" />
+                          </div>
+                        )}
+                        <button
+                          disabled={recBusy || !recPath}
+                          onClick={async () => {
+                            setRecBusy(true)
+                            setRecResult('正在高速恢复密码（最多 15 秒）...')
+                            try {
+                              const r = await ipcCall<{ found: boolean; password: string; tested: number; elapsedMs: number }>('tools.recoverPassword', {
+                                path: recPath,
+                                mode: recMode,
+                                minLen: recMin,
+                                maxLen: recMax,
+                                dictText: recDict,
+                                timeoutSec: 15,
+                              })
+                              if (r.found) {
+                                setRecResult(`恢复成功！密码：${r.password}（已自动存入密码本，耗时 ${r.elapsedMs}ms，尝试 ${r.tested} 次）`)
+                                reloadVault()
+                              } else {
+                                setRecResult(`未找到匹配密码（已高速尝试 ${r.tested} 次，耗时 ${r.elapsedMs}ms）`)
+                              }
+                            } catch (e) {
+                              setRecResult(e instanceof Error ? e.message : '恢复失败')
+                            } finally {
+                              setRecBusy(false)
+                            }
+                          }}
+                          className="ml-auto rounded-lg bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
+                        >
+                          {recBusy ? '恢复中...' : '开始恢复'}
+                        </button>
+                      </div>
+                      {recMode === 'dict' && (
+                        <textarea
+                          rows={3}
+                          value={recDict}
+                          onChange={(e) => setRecDict(e.target.value)}
+                          placeholder="每行输入一个候选密码..."
+                          className="w-full rounded-lg border border-black/10 bg-white p-2 text-xs outline-none focus:border-blue-500 dark:border-white/10 dark:bg-neutral-900"
+                        />
+                      )}
+                      {recResult && <div className="rounded-lg bg-black/[0.04] px-2.5 py-1.5 text-xs dark:bg-white/[0.06]">{recResult}</div>}
+                    </div>
+
+                    {/* Broken ZIP Repair Tool */}
+                    <div className="space-y-2 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="text-xs font-semibold">损坏 ZIP 抢救修复</div>
+                          <div className="text-[11px] text-neutral-400">扫描重构损坏/下载中断的 ZIP 中央目录并导出新包</div>
+                        </div>
+                        <button
+                          disabled={repairBusy}
+                          onClick={async () => {
+                            const pick = await ipcCall<{ path: string | null }>('dialog.openArchive')
+                            if (!pick.path) return
+                            setRepairBusy(true)
+                            setRepairMsg('正在扫描重构 ZIP 结构...')
+                            try {
+                              const r = await ipcCall<{ ok: boolean; recoveredFiles: number; outPath: string }>('tools.repairZip', { path: pick.path })
+                              if (r.ok) {
+                                setRepairMsg(`抢救成功！共恢复 ${r.recoveredFiles} 个条目 → ${r.outPath}`)
+                                ipcCall('shell.openPath', { path: r.outPath }).catch(() => {})
+                              } else {
+                                setRepairMsg('未找到可抢救的完整 ZIP 条目')
+                              }
+                            } catch (e) {
+                              setRepairMsg(e instanceof Error ? e.message : '修复失败')
+                            } finally {
+                              setRepairBusy(false)
+                            }
+                          }}
+                          className="rounded-lg bg-black/[0.06] px-3 py-1 text-xs font-medium hover:bg-black/[0.1] disabled:opacity-50 dark:bg-white/[0.08] dark:hover:bg-white/[0.14]"
+                        >
+                          {repairBusy ? '修复中...' : '选择损坏 ZIP'}
+                        </button>
+                      </div>
+                      {repairMsg && <div className="text-xs text-blue-600 dark:text-blue-400">{repairMsg}</div>}
                     </div>
 
                     {/* CPU Benchmark */}
@@ -854,6 +999,20 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
                           )}
                         </div>
                       )}
+                    </div>
+
+                    {/* Privacy-First Trust Signal */}
+                    <div className="space-y-2 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.05] p-3.5 text-xs">
+                      <div className="flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-400">
+                        <Shield className="h-3.5 w-3.5" />
+                        隐私与安全承诺
+                      </div>
+                      <ul className="space-y-1 text-[11px] leading-relaxed text-neutral-600 dark:text-neutral-400">
+                        <li>• 100% 开源可审计，零广告、零后台遥测、零捆绑推广。</li>
+                        <li>• 个人常用密码本通过 Windows DPAPI 当前用户密钥加密存储于本地。</li>
+                        <li>• 云端密码库查询采用 k-匿名 6 位前缀，服务端无法获知完整文件指纹。</li>
+                        <li>• 社区密码贡献开关默认关闭，绝不上传文件名、路径或设备信息。</li>
+                      </ul>
                     </div>
                   </div>
                 )}

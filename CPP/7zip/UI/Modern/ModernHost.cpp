@@ -46,7 +46,126 @@ const wchar_t * const kWndClass = L"UnlockZip_Modern_Host_Wnd";
 const wchar_t * const kAppOrigin = L"https://app.unlockzip.local/";
 const wchar_t * const kIconOrigin = L"https://icon.unlockzip.local/";
 const UINT WM_APP_POST_JSON = WM_APP + 101;
+const UINT WM_APP_DO_DRAG_DROP = WM_APP + 102;
 const ULONG_PTR kCopyDataOpenPath = 0x555A4950; // 'UZIP'
+
+class CSimpleDropSource Z7_final : public IDropSource
+{
+  LONG _ref;
+public:
+  CSimpleDropSource(): _ref(1) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) Z7_override
+  {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_IDropSource)
+    {
+      *ppv = static_cast<IDropSource *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() Z7_override { return (ULONG)::InterlockedIncrement(&_ref); }
+  ULONG STDMETHODCALLTYPE Release() Z7_override
+  {
+    const LONG r = ::InterlockedDecrement(&_ref);
+    if (r == 0) delete this;
+    return (ULONG)r;
+  }
+  HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL fEscapePressed, DWORD grfKeyState) Z7_override
+  {
+    if (fEscapePressed) return DRAGDROP_S_CANCEL;
+    if ((grfKeyState & MK_LBUTTON) == 0) return DRAGDROP_S_DROP;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) Z7_override
+  {
+    return DRAGDROP_S_USEDEFAULTCURSORS;
+  }
+};
+
+class CDropFilesDataObject Z7_final : public IDataObject
+{
+  LONG _ref;
+  UStringVector _paths;
+
+  HGLOBAL BuildHDrop() const
+  {
+    size_t chars = 1; // double-NUL terminator
+    for (unsigned i = 0; i < _paths.Size(); i++)
+      chars += _paths[i].Len() + 1;
+    const size_t totalBytes = sizeof(DROPFILES) + chars * sizeof(wchar_t);
+    HGLOBAL hMem = ::GlobalAlloc(GHND | GMEM_SHARE, totalBytes);
+    if (!hMem) return NULL;
+    void *ptr = ::GlobalLock(hMem);
+    if (ptr)
+    {
+      DROPFILES *df = (DROPFILES *)ptr;
+      df->pFiles = sizeof(DROPFILES);
+      df->fWide = TRUE;
+      wchar_t *dst = (wchar_t *)((Byte *)ptr + sizeof(DROPFILES));
+      for (unsigned i = 0; i < _paths.Size(); i++)
+      {
+        const size_t n = _paths[i].Len() + 1;
+        memcpy(dst, (const wchar_t *)_paths[i], n * sizeof(wchar_t));
+        dst += n;
+      }
+      *dst = 0;
+      ::GlobalUnlock(hMem);
+    }
+    return hMem;
+  }
+public:
+  explicit CDropFilesDataObject(const UStringVector &paths): _ref(1), _paths(paths) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) Z7_override
+  {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_IDataObject)
+    {
+      *ppv = static_cast<IDataObject *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() Z7_override { return (ULONG)::InterlockedIncrement(&_ref); }
+  ULONG STDMETHODCALLTYPE Release() Z7_override
+  {
+    const LONG r = ::InterlockedDecrement(&_ref);
+    if (r == 0) delete this;
+    return (ULONG)r;
+  }
+  HRESULT STDMETHODCALLTYPE GetData(FORMATETC *fmt, STGMEDIUM *med) Z7_override
+  {
+    if (!fmt || !med) return E_INVALIDARG;
+    if (fmt->cfFormat != CF_HDROP || (fmt->tymed & TYMED_HGLOBAL) == 0)
+      return DV_E_FORMATETC;
+    HGLOBAL h = BuildHDrop();
+    if (!h) return E_OUTOFMEMORY;
+    med->tymed = TYMED_HGLOBAL;
+    med->hGlobal = h;
+    med->pUnkForRelease = NULL;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC *, STGMEDIUM *) Z7_override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC *fmt) Z7_override
+  {
+    if (!fmt) return E_INVALIDARG;
+    return (fmt->cfFormat == CF_HDROP && (fmt->tymed & TYMED_HGLOBAL) != 0) ? S_OK : DV_E_FORMATETC;
+  }
+  HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC *, FORMATETC *out) Z7_override
+  {
+    if (out) out->ptd = NULL;
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetData(FORMATETC *, STGMEDIUM *, BOOL) Z7_override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD, IEnumFORMATETC **) Z7_override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC *, DWORD, IAdviseSink *, DWORD *) Z7_override { return OLE_E_ADVISENOTSUPPORTED; }
+  HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) Z7_override { return OLE_E_ADVISENOTSUPPORTED; }
+  HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA **) Z7_override { return OLE_E_ADVISENOTSUPPORTED; }
+};
 
 struct CIconCacheItem
 {
@@ -288,6 +407,14 @@ public:
       ApplyMicaAndDarkMode(Hwnd, isDark);
   }
 
+  void StartDragOutFiles(const UStringVector &filePaths) Z7_override
+  {
+    if (!Hwnd || filePaths.IsEmpty()) return;
+    UStringVector *copy = new UStringVector(filePaths);
+    if (!::PostMessageW(Hwnd, WM_APP_DO_DRAG_DROP, 0, (LPARAM)copy))
+      delete copy;
+  }
+
   void PostJsonToJs(const UString &json)
   {
     if (!Hwnd) return;
@@ -496,7 +623,7 @@ public:
     }
     if (method == L"app.ping")
     {
-      PostRpcReply(id, true, L"{\"version\":\"v3.3.0\"}");
+      PostRpcReply(id, true, L"{\"version\":\"v3.5.0\"}");
       return;
     }
     if (method == L"app.takeInitialPath")
@@ -890,6 +1017,24 @@ public:
           if (WebView)
             WebView->PostWebMessageAsJson(*json);
           delete json;
+        }
+        return 0;
+      }
+      case WM_APP_DO_DRAG_DROP:
+      {
+        UStringVector *paths = (UStringVector *)lParam;
+        if (paths)
+        {
+          if (!paths->IsEmpty())
+          {
+            IDataObject *dataObj = new CDropFilesDataObject(*paths);
+            IDropSource *dropSrc = new CSimpleDropSource();
+            DWORD effect = DROPEFFECT_NONE;
+            ::DoDragDrop(dataObj, dropSrc, DROPEFFECT_COPY, &effect);
+            dropSrc->Release();
+            dataObj->Release();
+          }
+          delete paths;
         }
         return 0;
       }

@@ -2,16 +2,16 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   Archive, ArrowLeft, CheckCircle2, ChevronDown, ChevronRight, ChevronUp,
   FolderOpen, KeyRound, Minus, Moon, PackagePlus, Plus, Search, Settings,
-  ShieldCheck, Square, Sun, Trash2, X
+  ShieldAlert, ShieldCheck, Square, Sun, Trash2, X
 } from 'lucide-react'
 import {
   ipcCall, ipcOn,
   type AppSettings, type ArchiveEntry, type OpenArchiveResult, type ProgressEvent, type VaultEntry
 } from './ipc'
-import { VirtualArchiveList } from './VirtualList'
-import { SettingsModal } from './SettingsModal'
+import { VirtualArchiveList, isPreviewableEntry } from './VirtualList'
+import { SettingsModal, type SettingsTabKey } from './SettingsModal'
 
-type ViewMode = 'home' | 'archive' | 'compress'
+type ViewMode = 'home' | 'archive' | 'compress' | 'batch'
 
 const EXPAND_LEVELS = [
   { label: '仅存储', value: 0 },
@@ -58,9 +58,18 @@ function BrandIcon({ size = 20 }: { size?: number }) {
 export default function App() {
   const [view, setView] = useState<ViewMode>('home')
   const [showSettings, setShowSettings] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<SettingsTabKey>('general')
   const [theme, setTheme] = useState<'system' | 'light' | 'dark'>('system')
   const [isDark, setIsDark] = useState(false)
   const [dragActive, setDragActive] = useState(false)
+
+  // Command Palette (Ctrl+K) & First-Run Onboarding (FTUE)
+  const [showCmdPalette, setShowCmdPalette] = useState(false)
+  const [cmdQuery, setCmdQuery] = useState('')
+  const [showFtue, setShowFtue] = useState(false)
+  const [ftueStep, setFtueStep] = useState(0)
+  const [ftueMsg, setFtueMsg] = useState('')
+  const [clipSuggestion, setClipSuggestion] = useState<string | null>(null)
 
   // Archive Explorer state
   const [arcInfo, setArcInfo] = useState<OpenArchiveResult | null>(null)
@@ -78,6 +87,17 @@ export default function App() {
   const [arcCodepage, setArcCodepage] = useState<string>('auto')
   const [arcErr, setArcErr] = useState('')
   const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set())
+
+  // Built-in preview drawer & Defender scan state
+  const [previewItem, setPreviewItem] = useState<ArchiveEntry | null>(null)
+  const [previewData, setPreviewData] = useState<{ kind: 'image' | 'text'; mime?: string; base64?: string; text?: string; size?: number; truncated?: boolean } | null>(null)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewErr, setPreviewErr] = useState('')
+  const [scanMsg, setScanMsg] = useState<{ clean: boolean; text: string } | null>(null)
+  const [scanning, setScanning] = useState(false)
+
+  // Batch multi-archive extract state
+  const [batchArchives, setBatchArchives] = useState<string[]>([])
 
   // Extract options
   const [smartExtract, setSmartExtract] = useState(true)
@@ -162,6 +182,9 @@ export default function App() {
         setNeedPwPath(path)
         setView('archive')
         loadVault()
+        ipcCall<{ text: string | null }>('shell.getClipboardShortText')
+          .then((c) => setClipSuggestion(c.text || null))
+          .catch(() => {})
         return
       }
       setArcInfo(res)
@@ -169,6 +192,9 @@ export default function App() {
       setArcDir('')
       setSearch('')
       setSelectedItems(new Set())
+      setPreviewItem(null)
+      setPreviewData(null)
+      setScanMsg(null)
       setView('archive')
       setRecentPaths((prev) => {
         const next = [res.path || path, ...prev.filter((x) => x !== (res.path || path))].slice(0, 4)
@@ -195,9 +221,12 @@ export default function App() {
   const handleIncomingPaths = useCallback(async (paths: string[]) => {
     if (!paths?.length) return
     try {
-      const info = await ipcCall<{ isArchive: boolean; firstPath: string }>('shell.inspectPaths', { paths })
+      const info = await ipcCall<{ isArchive: boolean; allArchives?: boolean; firstPath: string }>('shell.inspectPaths', { paths })
       if (info.isArchive && info.firstPath) {
         await openArchive(info.firstPath)
+      } else if (info.allArchives && paths.length > 1) {
+        setBatchArchives(paths)
+        setView('batch')
       } else {
         startCompressFromPaths(paths)
       }
@@ -219,7 +248,15 @@ export default function App() {
     })
     ipcCall<{ path: string | null }>('app.takeInitialPath')
       .then((r) => {
-        if (r?.path) handleIncomingPaths([r.path])
+        if (r?.path) {
+          handleIncomingPaths([r.path])
+        } else {
+          try {
+            if (localStorage.getItem('unlockzip_ftue_done') !== '1') {
+              setShowFtue(true)
+            }
+          } catch {}
+        }
       })
       .catch(() => {})
     return () => {
@@ -237,12 +274,19 @@ export default function App() {
     return () => mq.removeEventListener('change', onChange)
   }, [theme, applyThemeClass])
 
-  // Global keyboard shortcuts (Esc closes overlays, Backspace goes up a folder)
+  // Global keyboard shortcuts (Ctrl+K command palette, Esc closes overlays, Backspace goes up a folder)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setCmdQuery('')
+        setShowCmdPalette((prev) => !prev)
+        return
+      }
       const tag = (e.target as HTMLElement | null)?.tagName
       if (e.key === 'Escape') {
-        if (showSettings) setShowSettings(false)
+        if (showCmdPalette) setShowCmdPalette(false)
+        else if (showSettings) setShowSettings(false)
         else if (extractPwPrompt) setExtractPwPrompt(null)
         else if (progress?.done) setProgress(null)
       } else if (e.key === 'Backspace' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
@@ -256,7 +300,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [showSettings, extractPwPrompt, progress, view, search, arcDir])
+  }, [showCmdPalette, showSettings, extractPwPrompt, progress, view, search, arcDir])
 
   useEffect(() => {
     if (view !== 'archive' || !arcInfo) return
@@ -310,6 +354,9 @@ export default function App() {
     if (arcInfo.encrypted && !arcInfo.pwSource && !pwInput) {
       loadVault()
       setShowPwModalAdv(false)
+      ipcCall<{ text: string | null }>('shell.getClipboardShortText')
+        .then((c) => setClipSuggestion(c.text || null))
+        .catch(() => {})
       setExtractPwPrompt({ pickDir })
       return
     }
@@ -351,6 +398,41 @@ export default function App() {
       else next.add(fullPath)
       return next
     })
+  }
+
+  const openQuickPreview = useCallback(async (item: ArchiveEntry) => {
+    setPreviewItem(item)
+    setPreviewData(null)
+    setPreviewErr('')
+    setPreviewLoading(true)
+    try {
+      const res = await ipcCall<{ kind: 'image' | 'text'; mime?: string; base64?: string; text?: string; size?: number; truncated?: boolean }>(
+        'archive.readEntryBytes',
+        { fullPath: item.fullPath }
+      )
+      setPreviewData(res)
+    } catch (e) {
+      setPreviewErr(e instanceof Error ? e.message : '无法预览此文件')
+    } finally {
+      setPreviewLoading(false)
+    }
+  }, [])
+
+  const runDefenderScan = async () => {
+    if (!arcInfo || scanning) return
+    setScanning(true)
+    setScanMsg(null)
+    try {
+      const r = await ipcCall<{ ok: boolean; clean: boolean; output: string }>('tools.defenderScan', { path: arcInfo.path })
+      setScanMsg({
+        clean: r.clean,
+        text: r.clean ? 'Windows Defender 扫描安全，未发现威胁' : 'Windows Defender 检测到潜在威胁，请谨慎解压！',
+      })
+    } catch (e) {
+      setScanMsg({ clean: false, text: e instanceof Error ? e.message : '安全扫描调用失败' })
+    } finally {
+      setScanning(false)
+    }
   }
 
   const crumbs = arcDir ? arcDir.split('/').filter(Boolean) : []
@@ -450,7 +532,7 @@ export default function App() {
             {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
           </button>
           <button
-            onClick={() => setShowSettings(true)}
+            onClick={() => { setSettingsTab('general'); setShowSettings(true) }}
             title="设置中心"
             className="flex h-7 w-7 items-center justify-center rounded-lg text-neutral-500 transition hover:bg-black/[0.05] dark:text-neutral-400 dark:hover:bg-white/[0.08]"
           >
@@ -564,6 +646,15 @@ export default function App() {
                   placeholder="密码..."
                   className="mt-3 w-full rounded-xl border border-black/[0.1] bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
                 />
+                {clipSuggestion && (
+                  <button
+                    type="button"
+                    onClick={() => openArchive(needPwPath, clipSuggestion, arcCodepage, savePwToVault, skipContribute)}
+                    className="mt-2 inline-flex max-w-full items-center gap-1.5 rounded-lg bg-blue-500/12 px-2.5 py-1 text-[11px] font-medium text-blue-600 hover:bg-blue-500/20 dark:text-blue-400"
+                  >
+                    <span className="truncate">粘贴剪贴板「{clipSuggestion}」</span>
+                  </button>
+                )}
                 {vaultEntries.length > 0 && (
                   <div className="mt-2.5 flex flex-wrap gap-1.5">
                     {vaultEntries.slice(0, 6).map((v) => (
@@ -686,9 +777,9 @@ export default function App() {
                     <input type="checkbox" checked={openFolder} onChange={(e) => setOpenFolder(e.target.checked)} className="accent-blue-600" />
                     打开目录
                   </label>
-                  <label className="flex cursor-pointer items-center gap-1.5">
+                  <label className="flex cursor-pointer items-center gap-1.5" title="解压成功后将原包安全移入 Windows 回收站，随时可还原">
                     <input type="checkbox" checked={deleteAfterExt} onChange={(e) => setDeleteAfterExt(e.target.checked)} className="accent-blue-600" />
-                    删除原包
+                    移入回收站
                   </label>
                   <button
                     onClick={() => setExtAdvanced(!extAdvanced)}
@@ -703,7 +794,7 @@ export default function App() {
                       className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400"
                     >
                       <ShieldCheck className="h-3 w-3" />
-                      {arcInfo.pwSource === 'vault' ? '密码本解锁' : arcInfo.pwSource === 'community' ? '自有云库解锁' : '已自动解锁'}
+                      {arcInfo.pwSource === 'vault' ? '密码本解锁' : arcInfo.pwSource === 'community' ? '自有云库解锁' : arcInfo.pwSource === 'clipboard' ? '剪贴板自动解锁' : '已自动解锁'}
                     </span>
                   )}
                 </div>
@@ -772,25 +863,130 @@ export default function App() {
                     <input type="checkbox" checked={extMotw} onChange={(e) => setExtMotw(e.target.checked)} className="accent-blue-600" />
                     传递下载安全标记 (MOTW)
                   </label>
+                  <button
+                    disabled={scanning}
+                    onClick={runDefenderScan}
+                    className="ml-auto inline-flex items-center gap-1 rounded-md border border-black/10 bg-white px-2.5 py-0.5 text-[11px] font-medium hover:border-blue-500 hover:text-blue-600 disabled:opacity-50 dark:border-white/10 dark:bg-neutral-800"
+                  >
+                    <ShieldAlert className="h-3 w-3" />
+                    {scanning ? '扫描中...' : 'Defender 安全扫描'}
+                  </button>
                 </div>
               )}
 
-              <VirtualArchiveList
-                items={entries}
-                canGoUp={!search && arcDir !== ''}
-                selected={selectedItems}
-                onToggleSelect={toggleSelectItem}
-                onGoUp={() => {
-                  const parts = arcDir.split('/').filter(Boolean)
-                  parts.pop()
-                  setArcDir(parts.join('/'))
-                  setSelectedItems(new Set())
-                }}
-                onOpenDir={(p) => { setSearch(''); setArcDir(p); setSelectedItems(new Set()) }}
-                onPreviewFile={(fullPath) => {
-                  ipcCall('archive.preview', { fullPath }).catch(() => {})
-                }}
-              />
+              {scanMsg && (
+                <div className={`flex items-center justify-between border-b px-5 py-1.5 text-xs ${
+                  scanMsg.clean
+                    ? 'border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-red-500/20 bg-red-500/10 text-red-600 dark:text-red-400'
+                }`}>
+                  <span>{scanMsg.text}</span>
+                  <button onClick={() => setScanMsg(null)} className="opacity-70 hover:opacity-100"><X className="h-3.5 w-3.5" /></button>
+                </div>
+              )}
+
+              <div className="flex min-h-0 flex-1">
+                {entries.length === 0 && search ? (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-2 text-xs text-neutral-400">
+                    <span>未找到包含 “{search}” 的文件</span>
+                    <button
+                      onClick={() => setSearch('')}
+                      className="rounded-lg bg-black/[0.05] px-3 py-1 text-neutral-600 hover:bg-black/[0.09] dark:bg-white/[0.08] dark:text-neutral-300"
+                    >
+                      清空搜索
+                    </button>
+                  </div>
+                ) : (
+                <VirtualArchiveList
+                  items={entries}
+                  canGoUp={!search && arcDir !== ''}
+                  selected={selectedItems}
+                  activePreviewPath={previewItem?.fullPath}
+                  onToggleSelect={toggleSelectItem}
+                  onGoUp={() => {
+                    const parts = arcDir.split('/').filter(Boolean)
+                    parts.pop()
+                    setArcDir(parts.join('/'))
+                    setSelectedItems(new Set())
+                    setPreviewItem(null)
+                  }}
+                  onOpenDir={(p) => { setSearch(''); setArcDir(p); setSelectedItems(new Set()); setPreviewItem(null) }}
+                  onPreviewFile={(fullPath) => {
+                    ipcCall('archive.preview', { fullPath }).catch(() => {})
+                  }}
+                  onQuickPreview={openQuickPreview}
+                  onDragOut={(fullPath) => {
+                    const dragPaths = selectedItems.has(fullPath) && selectedItems.size > 1
+                      ? Array.from(selectedItems)
+                      : [fullPath]
+                    ipcCall('archive.dragOut', { paths: dragPaths }).catch((e) => {
+                      setArcErr(e instanceof Error ? e.message : '拖出失败')
+                    })
+                  }}
+                />
+                )}
+
+                {/* Built-in Fast Preview Drawer */}
+                {previewItem && (
+                  <aside className="flex w-72 shrink-0 flex-col border-l border-black/[0.06] bg-[#FAFAFC] sm:w-88 dark:border-white/[0.08] dark:bg-[#16161A]">
+                    <div className="flex h-9 shrink-0 items-center justify-between border-b border-black/[0.06] px-3 text-xs dark:border-white/[0.07]">
+                      <span className="truncate font-medium">{previewItem.name}</span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {(() => {
+                          const prevList = entries.filter(isPreviewableEntry)
+                          const idx = prevList.findIndex((x) => x.fullPath === previewItem.fullPath)
+                          return prevList.length > 1 ? (
+                            <>
+                              <button
+                                disabled={idx <= 0}
+                                onClick={() => idx > 0 && openQuickPreview(prevList[idx - 1])}
+                                className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5 disabled:opacity-30 dark:hover:bg-white/10"
+                                title="上一个"
+                              >
+                                ↑
+                              </button>
+                              <button
+                                disabled={idx < 0 || idx >= prevList.length - 1}
+                                onClick={() => idx >= 0 && idx < prevList.length - 1 && openQuickPreview(prevList[idx + 1])}
+                                className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5 disabled:opacity-30 dark:hover:bg-white/10"
+                                title="下一个"
+                              >
+                                ↓
+                              </button>
+                            </>
+                          ) : null
+                        })()}
+                        <button
+                          onClick={() => { setPreviewItem(null); setPreviewData(null) }}
+                          className="rounded p-1 text-neutral-400 hover:bg-black/5 hover:text-neutral-700 dark:hover:bg-white/10"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex-1 overflow-auto p-3">
+                      {previewLoading ? (
+                        <div className="py-12 text-center text-xs text-neutral-400">正在加载预览...</div>
+                      ) : previewErr ? (
+                        <div className="py-8 text-center text-xs text-red-500">{previewErr}</div>
+                      ) : previewData?.kind === 'image' && previewData.base64 ? (
+                        <div className="flex flex-col items-center justify-center">
+                          <img
+                            src={`data:${previewData.mime || 'image/png'};base64,${previewData.base64}`}
+                            alt={previewItem.name}
+                            className="max-h-[65vh] max-w-full rounded-lg object-contain shadow-xs"
+                          />
+                        </div>
+                      ) : previewData?.kind === 'text' ? (
+                        <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-neutral-700 dark:text-neutral-300">
+                          {previewData.text}
+                          {previewData.truncated ? '\n\n... (已截断，双击文件使用外部编辑器查看全文)' : ''}
+                        </pre>
+                      ) : null}
+                    </div>
+                  </aside>
+                )}
+              </div>
 
               <footer className="flex h-7 shrink-0 items-center justify-between border-t border-black/[0.05] px-5 text-[11px] text-neutral-400 dark:border-white/[0.06] dark:text-neutral-500">
                 <span>
@@ -803,6 +999,66 @@ export default function App() {
         </main>
       )}
 
+      {/* BATCH MULTI-ARCHIVE EXTRACT VIEW */}
+      {view === 'batch' && (
+        <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-6">
+          <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-[0_2px_12px_rgba(0,0,0,0.03)] ring-1 ring-black/[0.06] dark:bg-[#1B1B20] dark:shadow-none dark:ring-white/[0.08]">
+            <h2 className="text-[15px] font-semibold">批量解压 · {batchArchives.length} 个压缩包</h2>
+            <p className="mt-1 text-xs text-neutral-400">将自动调用 PwFree 解密并分别解压到各自同名文件夹</p>
+
+            <div className="mt-4 max-h-48 space-y-1.5 overflow-y-auto rounded-xl bg-black/[0.025] p-2.5 dark:bg-white/[0.03]">
+              {batchArchives.map((p) => (
+                <div key={p} className="flex items-center gap-2 truncate text-xs text-neutral-700 dark:text-neutral-300">
+                  <Archive className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                  <span className="truncate">{p.split(/[\\/]/).pop()}</span>
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center gap-4 text-xs text-neutral-500 dark:text-neutral-400">
+              <label className="flex cursor-pointer items-center gap-1.5">
+                <input type="checkbox" checked={toSubfolder} onChange={(e) => setToSubfolder(e.target.checked)} className="accent-blue-600" />
+                分别建同名文件夹
+              </label>
+              <label className="flex cursor-pointer items-center gap-1.5">
+                <input type="checkbox" checked={openFolder} onChange={(e) => setOpenFolder(e.target.checked)} className="accent-blue-600" />
+                完成后打开目录
+              </label>
+              <label className="flex cursor-pointer items-center gap-1.5" title="安全移入 Windows 回收站，随时可还原">
+                <input type="checkbox" checked={deleteAfterExt} onChange={(e) => setDeleteAfterExt(e.target.checked)} className="accent-blue-600" />
+                解压后移入回收站
+              </label>
+            </div>
+
+            <div className="mt-5 flex gap-2.5">
+              <button
+                onClick={async () => {
+                  setProgress({ taskId: 'bat', phase: 'extract', percent: 0, currentFile: '正在批量解压...', done: false })
+                  await ipcCall('archive.batchExtract', {
+                    taskId: 'bat',
+                    paths: batchArchives,
+                    outDir: '',
+                    toSubfolder,
+                    deleteAfter: deleteAfterExt,
+                    openFolder,
+                    motw: extMotw,
+                  })
+                }}
+                className="flex-1 rounded-xl bg-blue-600 py-2.5 text-[13px] font-medium text-white transition hover:bg-blue-700"
+              >
+                一键批量解压全部
+              </button>
+              <button
+                onClick={() => startCompressFromPaths(batchArchives)}
+                className="rounded-xl bg-black/[0.05] px-4 py-2.5 text-xs font-medium text-neutral-600 hover:bg-black/[0.09] dark:bg-white/[0.07] dark:text-neutral-300"
+              >
+                改为打包
+              </button>
+            </div>
+          </div>
+        </main>
+      )}
+
       {/* CLEAN COMPRESS WORKBENCH WITH FULL ADVANCED OPTIONS */}
       {view === 'compress' && (
         <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-6">
@@ -812,6 +1068,35 @@ export default function App() {
               <span className="max-w-64 truncate rounded-full bg-black/[0.04] px-2.5 py-0.5 text-[11px] text-neutral-500 dark:bg-white/[0.06] dark:text-neutral-400">
                 {compInputs.length === 1 ? firstInputName : `${firstInputName} 等 ${compInputs.length} 项`}
               </span>
+            </div>
+
+            {/* Scenario-based 1-click compression presets */}
+            <div className="mt-3.5 grid grid-cols-3 gap-2">
+              {[
+                { id: 'fast', label: '极速打包', sub: 'ZSTD · 极快', fmt: 'zst', lv: 1, method: 'ZSTD', solid: 'auto' as const },
+                { id: 'compat', label: '通用兼容', sub: 'ZIP · 标准', fmt: 'zip', lv: 5, method: 'Deflate', solid: 'auto' as const },
+                { id: 'ultra', label: '最小体积', sub: '7Z · 极限', fmt: '7z', lv: 9, method: 'LZMA2', solid: 'on' as const },
+              ].map((pr) => (
+                <button
+                  key={pr.id}
+                  type="button"
+                  onClick={() => {
+                    setCompFormat(pr.fmt)
+                    setCompLevel(pr.lv)
+                    setCompMethod(pr.method)
+                    setCompSolid(pr.solid)
+                    setCompOutPath((prev) => prev.replace(/\.(zip|7z|tar|zst|lz4|lz5|br|xz|gz|bz2|wim|exe)$/i, `.${pr.fmt}`))
+                  }}
+                  className={`rounded-xl border px-2.5 py-1.5 text-left transition ${
+                    compFormat === pr.fmt && compLevel === pr.lv
+                      ? 'border-blue-500/60 bg-blue-500/[0.08]'
+                      : 'border-black/[0.07] hover:bg-black/[0.03] dark:border-white/[0.08] dark:hover:bg-white/[0.04]'
+                  }`}
+                >
+                  <div className="text-xs font-medium">{pr.label}</div>
+                  <div className="text-[10px] text-neutral-400">{pr.sub}</div>
+                </button>
+              ))}
             </div>
 
             <div className="mt-5 space-y-4">
@@ -1155,6 +1440,20 @@ export default function App() {
               placeholder="输入密码..."
               className="mt-3 w-full rounded-xl border border-black/[0.1] bg-transparent px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-white/[0.12]"
             />
+            {clipSuggestion && (
+              <button
+                type="button"
+                onClick={() => {
+                  const pick = extractPwPrompt.pickDir
+                  setPwInput(clipSuggestion)
+                  setExtractPwPrompt(null)
+                  runExtractNow(pick, clipSuggestion)
+                }}
+                className="mt-2 inline-flex max-w-full items-center gap-1.5 rounded-lg bg-blue-500/12 px-2.5 py-1 text-[11px] font-medium text-blue-600 hover:bg-blue-500/20 dark:text-blue-400"
+              >
+                <span className="truncate">粘贴剪贴板「{clipSuggestion}」</span>
+              </button>
+            )}
             {vaultEntries.length > 0 && (
               <div className="mt-2.5 flex flex-wrap gap-1.5">
                 {vaultEntries.slice(0, 6).map((v) => (
@@ -1268,8 +1567,137 @@ export default function App() {
         </div>
       )}
 
+      {/* COMMAND PALETTE (Ctrl+K) */}
+      {showCmdPalette && (() => {
+        const actions = [
+          { label: '打开压缩包...', kw: 'open archive', run: async () => { const r = await ipcCall<{ path: string | null }>('dialog.openArchive'); if (r.path) openArchive(r.path) } },
+          { label: '新建压缩包...', kw: 'new compress', run: async () => { const r = await ipcCall<{ paths: string[] }>('dialog.openFiles'); if (r.paths?.length) startCompressFromPaths(r.paths) } },
+          { label: isDark ? '切换到浅色主题' : '切换到深色主题', kw: 'theme dark light', run: () => toggleLightDark() },
+          { label: '文件关联与彩色分格式图标', kw: 'assoc default icon', run: () => { setSettingsTab('assoc'); setShowSettings(true) } },
+          { label: '管理常用密码本', kw: 'vault password', run: () => { setSettingsTab('vault'); setShowSettings(true) } },
+          { label: 'Win11 一级右键菜单设置', kw: 'win11 context menu', run: () => { setSettingsTab('context'); setShowSettings(true) } },
+          { label: '计算文件校验和 / 密码恢复 / 损坏 ZIP 修复', kw: 'hash checksum recover repair benchmark', run: () => { setSettingsTab('tools'); setShowSettings(true) } },
+          { label: '打开设置中心', kw: 'settings', run: () => { setSettingsTab('general'); setShowSettings(true) } },
+          ...recentPaths.map((p) => ({
+            label: `最近：${p.split(/[\\/]/).pop()}`,
+            kw: p.toLowerCase(),
+            run: () => openArchive(p),
+          })),
+        ]
+        const q = cmdQuery.trim().toLowerCase()
+        const filtered = q ? actions.filter((a) => a.label.toLowerCase().includes(q) || a.kw.includes(q)) : actions
+        return (
+          <div
+            onClick={(e) => { if (e.target === e.currentTarget) setShowCmdPalette(false) }}
+            className="fixed inset-0 z-50 flex items-start justify-center bg-black/30 px-4 pt-20 backdrop-blur-xs"
+          >
+            <div className="w-full max-w-md overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-black/10 dark:bg-neutral-900 dark:ring-white/10">
+              <div className="flex items-center gap-2 border-b border-black/[0.06] px-4 py-3 dark:border-white/[0.08]">
+                <Search className="h-4 w-4 text-neutral-400" />
+                <input
+                  autoFocus
+                  value={cmdQuery}
+                  onChange={(e) => setCmdQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && filtered[0]) {
+                      setShowCmdPalette(false)
+                      filtered[0].run()
+                    }
+                  }}
+                  placeholder="输入命令或搜索最近压缩包... (Esc 关闭)"
+                  className="w-full bg-transparent text-sm outline-none"
+                />
+              </div>
+              <div className="max-h-72 overflow-y-auto p-1.5">
+                {filtered.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-neutral-400">没有匹配的命令</div>
+                ) : (
+                  filtered.map((a, idx) => (
+                    <button
+                      key={idx}
+                      onClick={() => { setShowCmdPalette(false); a.run() }}
+                      className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs text-neutral-700 transition hover:bg-blue-600 hover:text-white dark:text-neutral-200"
+                    >
+                      <span className="truncate">{a.label}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )
+      })()}
+
+      {/* FIRST-RUN ONBOARDING (FTUE - 2 quick steps, skippable) */}
+      {showFtue && view === 'home' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-2xl ring-1 ring-black/10 dark:bg-neutral-900 dark:ring-white/10">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <BrandIcon size={24} />
+                <span className="text-sm font-semibold">欢迎使用 UnlockZip</span>
+              </div>
+              <button
+                onClick={() => { localStorage.setItem('unlockzip_ftue_done', '1'); setShowFtue(false) }}
+                className="text-xs text-neutral-400 hover:text-neutral-600"
+              >
+                跳过
+              </button>
+            </div>
+
+            {ftueStep === 0 && (
+              <div className="mt-4 space-y-3">
+                <div className="text-xs font-medium">步骤 1 / 2 · 设为默认解压与彩色分格式图标</div>
+                <p className="text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+                  一键关联 ZIP / 7Z / RAR / ZST 等 12 种常用格式，并自动换上 34 套现代彩色专属图标。
+                </p>
+                <button
+                  onClick={async () => {
+                    await ipcCall('assoc.set', { extensions: ['zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'xz', 'bz2', 'zst', 'lz4', 'iso', '001'] }).catch(() => {})
+                    setFtueMsg('已关联常用格式并刷新图标')
+                    setFtueStep(1)
+                  }}
+                  className="w-full rounded-xl bg-blue-600 py-2 text-xs font-medium text-white hover:bg-blue-700"
+                >
+                  一键设为默认解压（推荐）
+                </button>
+                <button onClick={() => setFtueStep(1)} className="w-full py-1 text-xs text-neutral-400 hover:text-neutral-600">
+                  稍后再说 →
+                </button>
+              </div>
+            )}
+
+            {ftueStep === 1 && (
+              <div className="mt-4 space-y-3">
+                <div className="text-xs font-medium">步骤 2 / 2 · 启用 Win11 现代一级右键菜单</div>
+                {ftueMsg && <div className="text-[11px] text-emerald-600 dark:text-emerald-400">✓ {ftueMsg}</div>}
+                <p className="text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
+                  注册后无需点击“显示更多选项”，直接在 Win11 右键一级菜单中使用 UnlockZip（随时可在设置中卸载）。
+                </p>
+                <button
+                  onClick={async () => {
+                    await ipcCall('win11menu.register').catch(() => {})
+                    localStorage.setItem('unlockzip_ftue_done', '1')
+                    setShowFtue(false)
+                  }}
+                  className="w-full rounded-xl bg-blue-600 py-2 text-xs font-medium text-white hover:bg-blue-700"
+                >
+                  启用 Win11 一级右键菜单
+                </button>
+                <button
+                  onClick={() => { localStorage.setItem('unlockzip_ftue_done', '1'); setShowFtue(false) }}
+                  className="w-full py-1 text-xs text-neutral-400 hover:text-neutral-600"
+                >
+                  完成并开始使用（按 Ctrl+K 随时呼出命令面板）
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {showSettings && (
-        <SettingsModal onClose={() => setShowSettings(false)} onSettingsChanged={applySettings} />
+        <SettingsModal initialTab={settingsTab} onClose={() => setShowSettings(false)} onSettingsChanged={applySettings} />
       )}
     </div>
   )
