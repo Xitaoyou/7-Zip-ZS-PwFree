@@ -25,6 +25,13 @@ const EXPAND_LEVELS = [
   { label: '极限膨胀 (~210x)', value: 1999 },
 ]
 
+function formatTotalBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
 function BrandIcon({ size = 20 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 64 64" fill="none" className="shrink-0">
@@ -61,6 +68,7 @@ export default function App() {
   const [search, setSearch] = useState('')
   const [entries, setEntries] = useState<ArchiveEntry[]>([])
   const [needPwPath, setNeedPwPath] = useState<string | null>(null)
+  const [extractPwPrompt, setExtractPwPrompt] = useState<{ pickDir: boolean } | null>(null)
   const [pwInput, setPwInput] = useState('')
   const [arcErr, setArcErr] = useState('')
 
@@ -113,6 +121,8 @@ export default function App() {
   const openArchive = useCallback(async (path: string, password = '') => {
     setArcErr('')
     setNeedPwPath(null)
+    setExtractPwPrompt(null)
+    if (!password) setPwInput('')
     try {
       const res = await ipcCall<OpenArchiveResult & { needPassword?: boolean }>('archive.open', { path, password })
       if (res.needPassword) {
@@ -170,7 +180,6 @@ export default function App() {
     const offProg = ipcOn<ProgressEvent>('task.progress', (ev) => {
       setProgress(ev)
     })
-    // Pull any command-line / right-click launch path deterministically after mount
     ipcCall<{ path: string | null }>('app.takeInitialPath')
       .then((r) => {
         if (r?.path) handleIncomingPaths([r.path])
@@ -191,6 +200,27 @@ export default function App() {
     return () => mq.removeEventListener('change', onChange)
   }, [theme, applyThemeClass])
 
+  // Global keyboard shortcuts (Esc closes overlays, Backspace goes up a folder)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName
+      if (e.key === 'Escape') {
+        if (showSettings) setShowSettings(false)
+        else if (extractPwPrompt) setExtractPwPrompt(null)
+        else if (progress?.done) setProgress(null)
+      } else if (e.key === 'Backspace' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+        if (view === 'archive' && !search && arcDir) {
+          e.preventDefault()
+          const parts = arcDir.split('/').filter(Boolean)
+          parts.pop()
+          setArcDir(parts.join('/'))
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [showSettings, extractPwPrompt, progress, view, search, arcDir])
+
   useEffect(() => {
     if (view !== 'archive' || !arcInfo) return
     ipcCall<{ items: ArchiveEntry[] }>('archive.query', {
@@ -209,7 +239,7 @@ export default function App() {
     ipcCall('settings.set', { theme: next }).catch(() => {})
   }
 
-  const triggerExtract = async (pickDir: boolean) => {
+  const runExtractNow = async (pickDir: boolean, explicitPw?: string) => {
     if (!arcInfo) return
     let outDir = ''
     if (pickDir) {
@@ -227,8 +257,18 @@ export default function App() {
       toSubfolder,
       deleteAfter: deleteAfterExt,
       openFolder,
-      password: pwInput,
+      password: explicitPw !== undefined ? explicitPw : pwInput,
     })
+  }
+
+  const triggerExtract = async (pickDir: boolean) => {
+    if (!arcInfo) return
+    // For encrypted non-header-encrypted archives (e.g. ZIP) where PwFree didn't unlock it, ask for password cleanly
+    if (arcInfo.encrypted && !arcInfo.pwSource && !pwInput) {
+      setExtractPwPrompt({ pickDir })
+      return
+    }
+    await runExtractNow(pickDir)
   }
 
   const triggerCompress = async () => {
@@ -251,13 +291,14 @@ export default function App() {
   }
 
   const crumbs = arcDir ? arcDir.split('/').filter(Boolean) : []
+  const firstInputName = compInputs[0]?.split(/[\\/]/).pop() || ''
 
   return (
     <div
       onDragOver={(e) => { e.preventDefault(); setDragActive(true) }}
       onDragLeave={() => setDragActive(false)}
       onDrop={(e) => { e.preventDefault(); setDragActive(false) }}
-      className="flex h-full w-full flex-col overflow-hidden bg-[#FAFAFA] text-neutral-900 dark:bg-[#18181B] dark:text-neutral-100"
+      className="flex h-full w-full flex-col overflow-hidden bg-[#F7F8FA] text-neutral-900 dark:bg-[#141417] dark:text-neutral-100"
     >
       {/* Ultra-minimal 44px Titlebar */}
       <header
@@ -274,9 +315,15 @@ export default function App() {
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
           {view !== 'home' ? (
             <button
-              onClick={() => { setView('home'); setArcInfo(null); setNeedPwPath(null) }}
+              onClick={() => {
+                setView('home')
+                setArcInfo(null)
+                setNeedPwPath(null)
+                setExtractPwPrompt(null)
+                setPwInput('')
+              }}
               className="flex h-7 w-7 items-center justify-center rounded-lg text-neutral-500 transition hover:bg-black/[0.05] hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/[0.08] dark:hover:text-white"
-              title="返回"
+              title="返回首页"
             >
               <ArrowLeft className="h-4 w-4" />
             </button>
@@ -312,14 +359,22 @@ export default function App() {
         </div>
 
         {view === 'archive' && arcInfo && (
-          <div className="relative hidden w-56 sm:block">
+          <div className="relative w-40 sm:w-56">
             <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-neutral-400" />
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索..."
-              className="w-full rounded-lg border border-black/[0.07] bg-white py-1 pl-8 pr-2.5 text-xs outline-none transition focus:border-blue-500 dark:border-white/[0.08] dark:bg-neutral-900"
+              placeholder="搜索文件..."
+              className="w-full rounded-lg border border-black/[0.07] bg-white py-1 pl-8 pr-6 text-xs outline-none transition focus:border-blue-500 dark:border-white/[0.08] dark:bg-neutral-900"
             />
+            {search && (
+              <button
+                onClick={() => setSearch('')}
+                className="absolute right-1.5 top-1.5 rounded p-0.5 text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
           </div>
         )}
 
@@ -341,18 +396,21 @@ export default function App() {
           <div className="mx-1 h-3.5 w-px bg-black/[0.08] dark:bg-white/[0.1]" />
           <button
             onClick={() => ipcCall('window.minimize').catch(() => {})}
+            title="最小化"
             className="flex h-7 w-8 items-center justify-center rounded-lg text-neutral-500 transition hover:bg-black/[0.05] dark:text-neutral-400 dark:hover:bg-white/[0.08]"
           >
             <Minus className="h-3.5 w-3.5" />
           </button>
           <button
             onClick={() => ipcCall('window.maximize').catch(() => {})}
+            title="最大化 / 还原"
             className="flex h-7 w-8 items-center justify-center rounded-lg text-neutral-500 transition hover:bg-black/[0.05] dark:text-neutral-400 dark:hover:bg-white/[0.08]"
           >
             <Square className="h-3 w-3" />
           </button>
           <button
             onClick={() => ipcCall('window.close').catch(() => {})}
+            title="关闭"
             className="flex h-7 w-8 items-center justify-center rounded-lg text-neutral-500 transition hover:bg-red-500 hover:text-white dark:text-neutral-400"
           >
             <X className="h-3.5 w-3.5" />
@@ -364,17 +422,23 @@ export default function App() {
       {view === 'home' && (
         <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-6 sm:px-10">
           <div
-            className={`flex w-full max-w-2xl flex-1 max-h-[420px] min-h-[250px] flex-col items-center justify-center rounded-3xl px-8 py-10 text-center transition-all ${
+            className={`relative flex w-full max-w-2xl flex-1 max-h-[420px] min-h-[260px] flex-col items-center justify-center overflow-hidden rounded-3xl px-8 py-10 text-center transition-all ${
               dragActive
                 ? 'scale-[1.01] bg-blue-500/[0.07] ring-2 ring-blue-500/50'
-                : 'bg-white shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-black/[0.05] dark:bg-neutral-900/70 dark:ring-white/[0.07]'
+                : 'bg-white shadow-[0_2px_12px_rgba(0,0,0,0.03)] ring-1 ring-black/[0.06] dark:bg-[#1B1B20] dark:shadow-none dark:ring-white/[0.07]'
             }`}
           >
-            <BrandIcon size={56} />
-            <h1 className="mt-5 text-base font-semibold tracking-tight sm:text-lg">
+            {/* Subtle ambient glow */}
+            <div className="pointer-events-none absolute -top-24 h-48 w-72 rounded-full bg-blue-500/[0.07] blur-3xl dark:bg-blue-500/[0.12]" />
+
+            <BrandIcon size={58} />
+            <h1 className="mt-5 text-[17px] font-semibold tracking-tight sm:text-[19px]">
               拖入文件压缩，或拖入压缩包打开
             </h1>
-            {arcErr && <p className="mt-2 text-xs text-red-500">{arcErr}</p>}
+            <p className="mt-1.5 text-xs text-neutral-400 dark:text-neutral-500">
+              ZIP · 7Z · RAR · TAR · ZSTD · 自动解密 · 膨胀压缩
+            </p>
+            {arcErr && <p className="mt-2.5 text-xs font-medium text-red-500">{arcErr}</p>}
 
             <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
               <button
@@ -392,7 +456,7 @@ export default function App() {
                   const res = await ipcCall<{ paths: string[] }>('dialog.openFiles')
                   if (res.paths?.length) startCompressFromPaths(res.paths)
                 }}
-                className="inline-flex items-center gap-2 rounded-xl bg-black/[0.04] px-5 py-2.5 text-[13px] font-medium text-neutral-700 transition hover:bg-black/[0.07] active:scale-[0.98] dark:bg-white/[0.07] dark:text-neutral-200 dark:hover:bg-white/[0.11]"
+                className="inline-flex items-center gap-2 rounded-xl bg-black/[0.045] px-5 py-2.5 text-[13px] font-medium text-neutral-700 transition hover:bg-black/[0.08] active:scale-[0.98] dark:bg-white/[0.07] dark:text-neutral-200 dark:hover:bg-white/[0.12]"
               >
                 <PackagePlus className="h-4 w-4" />
                 新建压缩包
@@ -406,7 +470,8 @@ export default function App() {
                 <button
                   key={p}
                   onClick={() => openArchive(p)}
-                  className="inline-flex max-w-56 items-center gap-1.5 rounded-full bg-white px-3 py-1 text-xs text-neutral-600 ring-1 ring-black/[0.06] transition hover:text-blue-600 hover:ring-blue-500/30 dark:bg-neutral-900 dark:text-neutral-400 dark:ring-white/[0.08] dark:hover:text-blue-400"
+                  title={p}
+                  className="inline-flex max-w-56 items-center gap-1.5 rounded-full bg-white px-3 py-1.5 text-xs text-neutral-600 ring-1 ring-black/[0.06] transition hover:text-blue-600 hover:ring-blue-500/35 dark:bg-[#1B1B20] dark:text-neutral-400 dark:ring-white/[0.08] dark:hover:text-blue-400"
                 >
                   <Archive className="h-3 w-3 shrink-0 opacity-60" />
                   <span className="truncate">{p.split(/[\\/]/).pop()}</span>
@@ -419,10 +484,10 @@ export default function App() {
 
       {/* ARCHIVE EXPLORER */}
       {view === 'archive' && (
-        <main className="flex min-h-0 flex-1 flex-col border-t border-black/[0.05] bg-white dark:border-white/[0.06] dark:bg-[#1C1C20]">
+        <main className="flex min-h-0 flex-1 flex-col border-t border-black/[0.05] bg-white dark:border-white/[0.06] dark:bg-[#1A1A1F]">
           {needPwPath ? (
             <div className="flex flex-1 flex-col items-center justify-center p-6">
-              <div className="w-full max-w-xs rounded-2xl bg-[#FAFAFA] p-6 ring-1 ring-black/[0.07] dark:bg-neutral-900 dark:ring-white/[0.08]">
+              <div className="w-full max-w-xs rounded-2xl bg-[#F7F8FA] p-6 ring-1 ring-black/[0.07] dark:bg-neutral-900 dark:ring-white/[0.08]">
                 <div className="flex items-center gap-2 text-sm font-medium">
                   <KeyRound className="h-4 w-4 text-amber-500" />
                   输入解压密码
@@ -458,13 +523,13 @@ export default function App() {
                 <div className="flex items-center gap-2">
                   <button
                     onClick={() => triggerExtract(false)}
-                    className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700"
+                    className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 active:scale-[0.98]"
                   >
                     一键解压
                   </button>
                   <button
                     onClick={() => triggerExtract(true)}
-                    className="rounded-lg bg-black/[0.04] px-3 py-1.5 text-xs font-medium text-neutral-700 transition hover:bg-black/[0.08] dark:bg-white/[0.07] dark:text-neutral-200 dark:hover:bg-white/[0.12]"
+                    className="rounded-lg bg-black/[0.045] px-3 py-1.5 text-xs font-medium text-neutral-700 transition hover:bg-black/[0.08] dark:bg-white/[0.07] dark:text-neutral-200 dark:hover:bg-white/[0.12]"
                   >
                     解压到...
                   </button>
@@ -493,7 +558,10 @@ export default function App() {
                     删除原包
                   </label>
                   {arcInfo.pwSource && (
-                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                    <span
+                      title={`密码来源: ${arcInfo.pwSource}`}
+                      className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400"
+                    >
                       <ShieldCheck className="h-3 w-3" />
                       已自动解锁
                     </span>
@@ -516,7 +584,9 @@ export default function App() {
               />
 
               <footer className="flex h-7 shrink-0 items-center justify-between border-t border-black/[0.05] px-5 text-[11px] text-neutral-400 dark:border-white/[0.06] dark:text-neutral-500">
-                <span>{arcInfo.totalEntries} 项 · {arcInfo.format || 'Archive'}</span>
+                <span>
+                  {arcInfo.totalEntries} 项 · {arcInfo.format || 'Archive'} · {formatTotalBytes(arcInfo.totalSize)}
+                </span>
                 <span>{entries.length} 项显示 · 双击文件预览</span>
               </footer>
             </>
@@ -527,8 +597,13 @@ export default function App() {
       {/* CLEAN COMPRESS WORKBENCH WITH FULL ADVANCED OPTIONS */}
       {view === 'compress' && (
         <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-6">
-          <div className="w-full max-w-xl rounded-2xl bg-white p-6 shadow-[0_1px_4px_rgba(0,0,0,0.04)] ring-1 ring-black/[0.06] dark:bg-neutral-900 dark:ring-white/[0.08]">
-            <h2 className="text-[15px] font-semibold">新建压缩包 · {compInputs.length} 项</h2>
+          <div className="w-full max-w-xl rounded-2xl bg-white p-6 shadow-[0_2px_12px_rgba(0,0,0,0.03)] ring-1 ring-black/[0.06] dark:bg-[#1B1B20] dark:shadow-none dark:ring-white/[0.08]">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-[15px] font-semibold">新建压缩包</h2>
+              <span className="max-w-64 truncate rounded-full bg-black/[0.04] px-2.5 py-0.5 text-[11px] text-neutral-500 dark:bg-white/[0.06] dark:text-neutral-400">
+                {compInputs.length === 1 ? firstInputName : `${firstInputName} 等 ${compInputs.length} 项`}
+              </span>
+            </div>
 
             <div className="mt-5 space-y-4">
               <div>
@@ -699,6 +774,55 @@ export default function App() {
         </main>
       )}
 
+      {/* PASSWORD MODAL FOR ENCRYPTED NON-HEADER ARCHIVES (E.G. ZIP) */}
+      {extractPwPrompt && (
+        <div
+          onClick={(e) => { if (e.target === e.currentTarget) setExtractPwPrompt(null) }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-xs rounded-2xl bg-white p-5 shadow-2xl ring-1 ring-black/[0.08] dark:bg-neutral-900 dark:ring-white/[0.1]">
+            <div className="flex items-center gap-2 text-sm font-semibold">
+              <KeyRound className="h-4 w-4 text-amber-500" />
+              此压缩包已加密
+            </div>
+            <p className="mt-1 text-xs text-neutral-400">请输入解压密码以继续</p>
+            <input
+              type="password"
+              autoFocus
+              value={pwInput}
+              onChange={(e) => setPwInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  const pick = extractPwPrompt.pickDir
+                  setExtractPwPrompt(null)
+                  runExtractNow(pick, pwInput)
+                }
+              }}
+              placeholder="输入密码..."
+              className="mt-3 w-full rounded-xl border border-black/[0.1] bg-transparent px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-white/[0.12]"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setExtractPwPrompt(null)}
+                className="rounded-lg px-3 py-1.5 text-xs text-neutral-500 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+              >
+                取消
+              </button>
+              <button
+                onClick={() => {
+                  const pick = extractPwPrompt.pickDir
+                  setExtractPwPrompt(null)
+                  runExtractNow(pick, pwInput)
+                }}
+                className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+              >
+                开始解压
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* CLEAN PROGRESS MODAL */}
       {progress && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/25 p-4 backdrop-blur-xs">
@@ -728,7 +852,7 @@ export default function App() {
                     className="inline-flex items-center gap-1 rounded-lg bg-black/[0.04] px-3 py-1.5 text-xs font-medium hover:bg-black/[0.08] dark:bg-white/[0.08]"
                   >
                     <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-                    打开目录
+                    打开位置
                   </button>
                 )}
                 <button

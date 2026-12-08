@@ -34,6 +34,9 @@
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0
 #endif
+#ifndef SM_CXPADDEDBORDER
+#define SM_CXPADDEDBORDER 92
+#endif
 
 namespace NModernApp {
 
@@ -65,6 +68,34 @@ static bool IsSystemDarkMode()
       return val == 0;
   }
   return false;
+}
+
+static UString ReadInitialThemeMode()
+{
+  HKEY hKey = NULL;
+  if (::RegOpenKeyExW(HKEY_CURRENT_USER,
+      L"Software\\7-Zip-Zstandard\\UnlockZip",
+      0, KEY_READ, &hKey) == ERROR_SUCCESS)
+  {
+    wchar_t buf[64];
+    DWORD sz = sizeof(buf);
+    DWORD type = 0;
+    const LONG rc = ::RegQueryValueExW(hKey, L"Theme", NULL, &type, (LPBYTE)buf, &sz);
+    ::RegCloseKey(hKey);
+    if (rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ))
+    {
+      buf[63] = 0;
+      return UString(buf);
+    }
+  }
+  return UString(L"system");
+}
+
+static bool ResolveDarkMode(const UString &themeMode)
+{
+  if (themeMode == L"dark") return true;
+  if (themeMode == L"light") return false;
+  return IsSystemDarkMode();
 }
 
 static void ApplyMicaAndDarkMode(HWND hwnd, bool isDark)
@@ -214,6 +245,7 @@ public:
   HWND Hwnd;
   HINSTANCE HInst;
   UString InitialPath;
+  UString ThemeMode;
   ICoreWebView2Controller *Controller;
   ICoreWebView2 *WebView;
   CRITICAL_SECTION IconCs;
@@ -222,7 +254,7 @@ public:
   bool NavReady;
 
   CModernHostWindow(HINSTANCE hInst, const UString &initPath)
-    : Hwnd(NULL), HInst(hInst), InitialPath(initPath),
+    : Hwnd(NULL), HInst(hInst), InitialPath(initPath), ThemeMode(ReadInitialThemeMode()),
       Controller(NULL), WebView(NULL), Service(NULL), NavReady(false)
   {
     ::InitializeCriticalSection(&IconCs);
@@ -457,15 +489,14 @@ public:
     if (method == L"window.setTheme")
     {
       const NModernJson::CVal *params = root.Get(L"params");
-      const UString t = params ? params->GetStr(L"theme", L"system") : UString(L"system");
-      const bool dark = (t == L"dark") ? true : ((t == L"light") ? false : IsSystemDarkMode());
-      ApplyMicaAndDarkMode(Hwnd, dark);
+      ThemeMode = params ? params->GetStr(L"theme", L"system") : UString(L"system");
+      ApplyMicaAndDarkMode(Hwnd, ResolveDarkMode(ThemeMode));
       if (id) PostRpcReply(id, true, L"{}");
       return;
     }
     if (method == L"app.ping")
     {
-      PostRpcReply(id, true, L"{\"version\":\"v3.0.2\"}");
+      PostRpcReply(id, true, L"{\"version\":\"v3.0.3\"}");
       return;
     }
     if (method == L"app.takeInitialPath")
@@ -492,7 +523,7 @@ public:
       ofn.lpstrFilter = L"Archives (*.zip;*.7z;*.rar;*.tar;*.gz;*.xz;*.zst)\0*.zip;*.7z;*.rar;*.tar;*.gz;*.xz;*.zst;*.bz2;*.iso;*.cab\0All Files (*.*)\0*.*\0";
       ofn.lpstrFile = buf;
       ofn.nMaxFile = Z7_ARRAY_SIZE(buf);
-      ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+      ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
       if (::GetOpenFileNameW(&ofn))
       {
         UString res = L"{\"path\":";
@@ -545,7 +576,7 @@ public:
       ofn.lpstrFilter = L"All Files (*.*)\0*.*\0";
       ofn.lpstrFile = wbuf;
       ofn.nMaxFile = 32768;
-      ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
+      ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_NOCHANGEDIR;
       if (::GetOpenFileNameW(&ofn))
       {
         UString res = L"{\"paths\":[";
@@ -732,6 +763,17 @@ public:
             if (::GetMonitorInfoW(hMon, &mi))
               ncp->rgrc[0] = mi.rcWork;
           }
+          else
+          {
+            // Keep invisible Win10/11 outer resize handles on left/right/bottom
+            // while removing the top caption bar completely (0px top frame).
+            const int pad = ::GetSystemMetrics(SM_CXPADDEDBORDER);
+            const int fx = ::GetSystemMetrics(SM_CXSIZEFRAME) + pad;
+            const int fy = ::GetSystemMetrics(SM_CYSIZEFRAME) + pad;
+            ncp->rgrc[0].left   += fx;
+            ncp->rgrc[0].right  -= fx;
+            ncp->rgrc[0].bottom -= fy;
+          }
           return 0;
         }
         break;
@@ -822,10 +864,17 @@ public:
         if (cds && cds->dwData == kCopyDataOpenPath && cds->lpData && cds->cbData >= sizeof(wchar_t))
         {
           const wchar_t *p = (const wchar_t *)cds->lpData;
-          UString payload = L"{\"paths\":[";
-          NModernJson::AppendEscapedW(payload, p);
-          payload += L"]}";
-          PostEvent(L"app.filesDropped", payload);
+          if (!NavReady)
+          {
+            InitialPath = p;
+          }
+          else
+          {
+            UString payload = L"{\"paths\":[";
+            NModernJson::AppendEscapedW(payload, p);
+            payload += L"]}";
+            PostEvent(L"app.filesDropped", payload);
+          }
           if (::IsIconic(Hwnd))
             ::ShowWindow(Hwnd, SW_RESTORE);
           ::SetForegroundWindow(Hwnd);
@@ -846,11 +895,13 @@ public:
       }
       case WM_SETTINGCHANGE:
       {
-        ApplyMicaAndDarkMode(Hwnd, IsSystemDarkMode());
+        if (ThemeMode == L"system")
+          ApplyMicaAndDarkMode(Hwnd, IsSystemDarkMode());
         break;
       }
       case WM_DESTROY:
       {
+        Hwnd = NULL;
         ::PostQuitMessage(0);
         return 0;
       }
@@ -919,8 +970,18 @@ int RunModernApp(HINSTANCE hInstance, const UString &initialPath, int nCmdShow)
 
   CModernHostWindow host(hInstance, initialPath);
 
-  const int w = 960;
-  const int h = 640;
+  UINT dpi = 96;
+  {
+    HDC hdc = ::GetDC(NULL);
+    if (hdc)
+    {
+      const int logX = ::GetDeviceCaps(hdc, LOGPIXELSX);
+      if (logX > 0) dpi = (UINT)logX;
+      ::ReleaseDC(NULL, hdc);
+    }
+  }
+  const int w = ::MulDiv(960, (int)dpi, 96);
+  const int h = ::MulDiv(640, (int)dpi, 96);
   const int sx = ::GetSystemMetrics(SM_CXSCREEN);
   const int sy = ::GetSystemMetrics(SM_CYSCREEN);
   const int x = (sx > w) ? (sx - w) / 2 : 0;
@@ -940,7 +1001,7 @@ int RunModernApp(HINSTANCE hInstance, const UString &initialPath, int nCmdShow)
     return 1;
   }
 
-  ApplyMicaAndDarkMode(hwnd, IsSystemDarkMode());
+  ApplyMicaAndDarkMode(hwnd, ResolveDarkMode(host.ThemeMode));
   ::SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
       SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
   ::DragAcceptFiles(hwnd, TRUE);

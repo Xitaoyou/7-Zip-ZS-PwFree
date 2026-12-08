@@ -520,6 +520,8 @@ struct CModernService::Impl
 {
   IModernEventSink *Sink;
   CRITICAL_SECTION Cs;
+  volatile LONG ActiveWorkers;
+  volatile LONG ShutdownFlag;
 
   // Cached currently open archive
   UString ArcPath;
@@ -531,7 +533,9 @@ struct CModernService::Impl
   UInt64 TotalPacked;
   CObjectVector<CModernArcItem> Items;
 
-  Impl(IModernEventSink *sink): Sink(sink), ArcEncrypted(false), TotalSize(0), TotalPacked(0)
+  Impl(IModernEventSink *sink)
+    : Sink(sink), ActiveWorkers(0), ShutdownFlag(0),
+      ArcEncrypted(false), TotalSize(0), TotalPacked(0)
   {
     ::InitializeCriticalSection(&Cs);
   }
@@ -1300,15 +1304,23 @@ static THREAD_FUNC_DECL AsyncWorkerProc(void *p)
     const bool ok = NAutoUpdate::DownloadAndRunUpdate(a->Str1);
     a->Svc->Sink->SendRpcReply(a->Id, true, ok ? L"{\"launched\":true}" : L"{\"launched\":false}");
   }
+  ::InterlockedDecrement(&a->Svc->ActiveWorkers);
   delete a;
   return 0;
 }
 
 static void LaunchAsync(CAsyncTaskArg *arg)
 {
+  if (::InterlockedCompareExchange(&arg->Svc->ShutdownFlag, 0, 0) != 0)
+  {
+    delete arg;
+    return;
+  }
+  ::InterlockedIncrement(&arg->Svc->ActiveWorkers);
   NWindows::CThread th;
   if (th.Create(AsyncWorkerProc, arg) != 0)
   {
+    ::InterlockedDecrement(&arg->Svc->ActiveWorkers);
     arg->Svc->Sink->SendRpcReply(arg->Id, false, L"Failed to start worker thread");
     delete arg;
   }
@@ -1321,7 +1333,18 @@ CModernService::CModernService(IModernEventSink *sink)
 
 CModernService::~CModernService()
 {
-  delete _impl;
+  if (_impl)
+  {
+    ::InterlockedExchange(&_impl->ShutdownFlag, 1);
+    for (int i = 0; i < 200; i++)
+    {
+      if (::InterlockedCompareExchange(&_impl->ActiveWorkers, 0, 0) == 0)
+        break;
+      ::Sleep(10);
+    }
+    delete _impl;
+    _impl = NULL;
+  }
 }
 
 void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson::CVal &params)
@@ -1363,7 +1386,20 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
   {
     const UString p = params.GetStr(L"path");
     if (!p.IsEmpty())
-      ::ShellExecuteW(NULL, L"open", p, NULL, NULL, SW_SHOWNORMAL);
+    {
+      const DWORD attrs = ::GetFileAttributesW(p);
+      if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0)
+      {
+        UString args = L"/select,\"";
+        args += p;
+        args += L"\"";
+        ::ShellExecuteW(NULL, L"open", L"explorer.exe", args, NULL, SW_SHOWNORMAL);
+      }
+      else
+      {
+        ::ShellExecuteW(NULL, L"open", p, NULL, NULL, SW_SHOWNORMAL);
+      }
+    }
     _impl->Sink->SendRpcReply(id, true, L"{}");
     return;
   }
@@ -1415,7 +1451,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     res += cmi.MenuIcons.Val ? L"true" : L"false";
     res += L",\"contextMenuCascaded\":";
     res += cmi.Cascaded.Val ? L"true" : L"false";
-    res += L",\"version\":\"v3.0.2\"}";
+    res += L",\"version\":\"v3.0.3\"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
   }

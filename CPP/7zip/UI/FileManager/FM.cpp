@@ -64,8 +64,27 @@ static void ErrorMessage(const char *s)
 
 #define NT_CHECK_FAIL_ACTION ErrorMessage("Unsupported Windows version"); return 1;
 
+static void EnablePerMonitorDpiAwareness()
+{
+  typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(HANDLE);
+  typedef BOOL (WINAPI *PFN_SetProcessDPIAware)(void);
+  HMODULE hUser = ::GetModuleHandleW(L"user32.dll");
+  if (hUser)
+  {
+    PFN_SetProcessDpiAwarenessContext pfn =
+        (PFN_SetProcessDpiAwarenessContext)(void *)::GetProcAddress(hUser, "SetProcessDpiAwarenessContext");
+    if (pfn && pfn((HANDLE)(INT_PTR)-4)) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+      return;
+    PFN_SetProcessDPIAware pfnOld =
+        (PFN_SetProcessDPIAware)(void *)::GetProcAddress(hUser, "SetProcessDPIAware");
+    if (pfnOld)
+      pfnOld();
+  }
+}
+
 static int WINAPI WinMain2(int nCmdShow)
 {
+  EnablePerMonitorDpiAwareness();
   g_RAM_Size_Defined = NSystem::GetRamSize(g_RAM_Size);
   NT_CHECK
   CrcGenerateTable();
