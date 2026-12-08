@@ -229,6 +229,25 @@ jobs:
           }
         }
 
+        # Build & bundle Win11 Sparse Package for modern top-level context menu
+        $sparseScript = Join-Path $root 'scripts\build-win11-sparse.ps1'
+        if (Test-Path $sparseScript) {
+          $sparseOut = Join-Path $root 'sparse-out'
+          & $sparseScript -OutDir $sparseOut
+          foreach ($sf in @('UnlockZipSparse.msix', 'UnlockZip.cer')) {
+            $sp = Join-Path $sparseOut $sf
+            if (Test-Path $sp) {
+              Copy-Item $sp $port
+              Copy-Item $sp $inst
+            }
+          }
+          $regScript = Join-Path $root 'scripts\register-win11-menu.ps1'
+          if (Test-Path $regScript) {
+            Copy-Item $regScript $port
+            Copy-Item $regScript $inst
+          }
+        }
+
         $sevenZip = Join-Path $out '7z.exe'
         $portZip = Join-Path $dist 'UnlockZip-x64-portable.zip'
         & $sevenZip a -tzip -mx9 $portZip "$port\*"

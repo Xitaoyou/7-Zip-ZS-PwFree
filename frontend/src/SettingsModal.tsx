@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import {
-  CheckCircle2, Copy, ExternalLink, Eye, EyeOff, FileType2, FolderArchive, KeyRound,
-  MousePointerClick, Plus, RefreshCw, Shield, SlidersHorizontal, Trash2, Upload, X
+  CheckCircle2, ChevronDown, ChevronRight, Copy, Cpu, ExternalLink, Eye, EyeOff,
+  FileType2, FolderArchive, Hash, KeyRound, MousePointerClick, Plus, RefreshCw,
+  Shield, SlidersHorizontal, Trash2, Upload, Wrench, X
 } from 'lucide-react'
 import { ipcCall, type AppSettings, type AssocFormat, type VaultEntry } from './ipc'
 
@@ -10,7 +11,7 @@ interface Props {
   onSettingsChanged: (cfg: AppSettings) => void
 }
 
-type TabKey = 'general' | 'assoc' | 'vault' | 'context' | 'pwfree' | 'about'
+type TabKey = 'general' | 'assoc' | 'vault' | 'context' | 'pwfree' | 'tools' | 'about'
 
 export function SettingsModal({ onClose, onSettingsChanged }: Props) {
   const [tab, setTab] = useState<TabKey>('general')
@@ -34,9 +35,21 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
   const [assocMsg, setAssocMsg] = useState('')
   const [assocBusy, setAssocBusy] = useState(false)
 
-  // Community vault sync state
+  // Community vault sync state (collapsed inside Advanced by default)
+  const [showPwFreeAdv, setShowPwFreeAdv] = useState(false)
   const [syncingComm, setSyncingComm] = useState(false)
   const [commMsg, setCommMsg] = useState('')
+
+  // Win11 modern context menu state
+  const [win11Status, setWin11Status] = useState<{ registered: boolean; available: boolean } | null>(null)
+  const [win11Msg, setWin11Msg] = useState('')
+
+  // Tools state (Hash + Benchmark)
+  const [hashRes, setHashRes] = useState<{ path: string; size: number; hashes: { name: string; value: string }[] } | null>(null)
+  const [hashBusy, setHashBusy] = useState(false)
+  const [hashCompare, setHashCompare] = useState('')
+  const [benchOut, setBenchOut] = useState('')
+  const [benchBusy, setBenchBusy] = useState(false)
 
   const reloadVault = () => {
     ipcCall<{ entries: VaultEntry[] }>('vault.list')
@@ -50,10 +63,17 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
       .catch(() => {})
   }
 
+  const reloadWin11Status = () => {
+    ipcCall<{ registered: boolean; available: boolean }>('win11menu.status')
+      .then(setWin11Status)
+      .catch(() => {})
+  }
+
   useEffect(() => {
     ipcCall<AppSettings>('settings.get').then(setCfg).catch(() => {})
     reloadVault()
     reloadAssoc()
+    reloadWin11Status()
   }, [])
 
   const applyAssoc = async (nextExts: string[], label: string) => {
@@ -157,6 +177,7 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
     { key: 'vault', label: '常用密码本', icon: KeyRound },
     { key: 'context', label: '右键菜单', icon: MousePointerClick },
     { key: 'pwfree', label: '智能解密', icon: Shield },
+    { key: 'tools', label: '高级工具', icon: Wrench },
     { key: 'about', label: '更新与关于', icon: FolderArchive },
   ]
 
@@ -494,6 +515,61 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
                         />
                       </label>
                     </div>
+
+                    {/* Win11 Modern Top-Level Context Menu (Sparse Package) */}
+                    <div className="space-y-2.5 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-semibold text-neutral-700 dark:text-neutral-200">
+                            Windows 11 现代一级右键菜单
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-neutral-400">
+                            无需点击“显示更多选项”，直接在 Win11 新版右键一级菜单中显示 UnlockZip（自签名稀疏包，首次需一次 UAC 授权）
+                          </div>
+                        </div>
+                        {win11Status && (
+                          <span className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                            win11Status.registered
+                              ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                              : 'bg-black/[0.06] text-neutral-500 dark:bg-white/[0.08] dark:text-neutral-400'
+                          }`}>
+                            {win11Status.registered ? '已启用' : '未启用'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <button
+                          onClick={async () => {
+                            setWin11Msg('正在请求管理员权限注册 Win11 一级右键菜单...')
+                            try {
+                              await ipcCall('win11menu.register')
+                              setTimeout(reloadWin11Status, 2500)
+                              setWin11Msg('已提交注册请求，完成后右键菜单将直接显示 UnlockZip')
+                            } catch (e) {
+                              setWin11Msg(e instanceof Error ? e.message : '注册失败（请使用安装包版本）')
+                            }
+                          }}
+                          className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                        >
+                          启用 Win11 一级菜单
+                        </button>
+                        <button
+                          onClick={async () => {
+                            try {
+                              await ipcCall('win11menu.unregister')
+                              setTimeout(reloadWin11Status, 1500)
+                              setWin11Msg('已卸载 Win11 一级菜单扩展')
+                            } catch {
+                              setWin11Msg('卸载失败')
+                            }
+                          }}
+                          className="rounded-lg border border-black/10 px-3 py-1.5 text-xs text-neutral-600 hover:bg-black/5 dark:border-white/10 dark:text-neutral-300 dark:hover:bg-white/5"
+                        >
+                          卸载
+                        </button>
+                      </div>
+                      {win11Msg && <div className="text-[11px] text-blue-600 dark:text-blue-400">{win11Msg}</div>}
+                    </div>
                   </div>
                 )}
 
@@ -545,55 +621,195 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
                       </label>
                     </div>
 
-                    <div className="space-y-3 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
-                      <div className="flex items-center justify-between gap-2">
-                        <div>
-                          <div className="text-xs font-semibold text-neutral-700 dark:text-neutral-200">
-                            UnlockZip 自有云端增量密码库（高级）
+                    {/* Collapsible Advanced section - hidden by default */}
+                    <div className="rounded-xl border border-black/[0.06] bg-neutral-50/60 dark:border-white/[0.08] dark:bg-neutral-800/30">
+                      <button
+                        type="button"
+                        onClick={() => setShowPwFreeAdv(!showPwFreeAdv)}
+                        className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-medium text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-200"
+                      >
+                        <span>高级设置（自有云端增量密码库）</span>
+                        {showPwFreeAdv ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                      </button>
+                      {showPwFreeAdv && (
+                        <div className="space-y-3 border-t border-black/[0.06] p-3.5 dark:border-white/[0.08]">
+                          <div className="flex items-center justify-between gap-2">
+                            <div>
+                              <div className="text-xs font-semibold text-neutral-700 dark:text-neutral-200">
+                                UnlockZip 自有云端增量密码库
+                              </div>
+                              <div className="mt-0.5 text-[11px] text-neutral-400">
+                                k-匿名 6 位前缀查询 · 游标增量同步（本地已缓存 {cfg.communityCachedWords ?? 0} 条）
+                              </div>
+                            </div>
+                            <button
+                              disabled={syncingComm}
+                              onClick={async () => {
+                                setSyncingComm(true)
+                                setCommMsg('')
+                                try {
+                                  const r = await ipcCall<{ added: number; cursor: number; cachedWords: number }>('community.sync')
+                                  setCfg((prev) => prev ? { ...prev, communityCursor: r.cursor, communityCachedWords: r.cachedWords } : prev)
+                                  setCommMsg(r.added > 0 ? `已增量同步 ${r.added} 条新密码` : '已是最新增量密码库')
+                                } catch {
+                                  setCommMsg('同步失败，请检查网络')
+                                } finally {
+                                  setSyncingComm(false)
+                                }
+                              }}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-black/10 px-2.5 py-1 text-[11px] font-medium hover:bg-black/5 disabled:opacity-50 dark:border-white/10 dark:hover:bg-white/5"
+                            >
+                              <RefreshCw className={`h-3 w-3 ${syncingComm ? 'animate-spin' : ''}`} />
+                              立即同步
+                            </button>
                           </div>
-                          <div className="mt-0.5 text-[11px] text-neutral-400">
-                            k-匿名 6 位前缀查询 · 游标增量同步（本地已缓存 {cfg.communityCachedWords ?? 0} 条）
+                          {commMsg && <div className="text-[11px] text-blue-600 dark:text-blue-400">{commMsg}</div>}
+
+                          <div className="border-t border-black/[0.06] pt-3 dark:border-white/[0.08]">
+                            <label className="flex cursor-pointer items-start justify-between gap-3">
+                              <div>
+                                <div className="font-medium">自动增量上传压缩包密码（全局开关）</div>
+                                <div className="mt-0.5 text-[11px] leading-relaxed text-neutral-400">
+                                  默认关闭。开启后，成功解压或新建加密压缩包时仅上传不可逆内容指纹与密码（绝不上传文件名/路径），单次操作可在高级选项中勾选「本次不贡献」。
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={cfg.communityUpload}
+                                onChange={(e) => save({ ...cfg, communityUpload: e.target.checked })}
+                                className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
+                              />
+                            </label>
                           </div>
                         </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {tab === 'tools' && (
+                  <div className="space-y-4">
+                    {/* File Hash / Checksum Tool */}
+                    <div className="space-y-3 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold">
+                          <Hash className="h-3.5 w-3.5 text-blue-600" />
+                          文件校验和计算（CRC32 / SHA-256 / BLAKE2sp）
+                        </div>
                         <button
-                          disabled={syncingComm}
+                          disabled={hashBusy}
                           onClick={async () => {
-                            setSyncingComm(true)
-                            setCommMsg('')
+                            const pick = await ipcCall<{ paths: string[] }>('dialog.openFiles')
+                            const fp = pick.paths?.[0]
+                            if (!fp) return
+                            setHashBusy(true)
                             try {
-                              const r = await ipcCall<{ added: number; cursor: number; cachedWords: number }>('community.sync')
-                              setCfg((prev) => prev ? { ...prev, communityCursor: r.cursor, communityCachedWords: r.cachedWords } : prev)
-                              setCommMsg(r.added > 0 ? `已增量同步 ${r.added} 条新密码` : '已是最新增量密码库')
-                            } catch {
-                              setCommMsg('同步失败，请检查网络')
+                              const r = await ipcCall<{ path: string; size: number; hashes: { name: string; value: string }[] }>('tools.hash', { path: fp })
+                              setHashRes(r)
                             } finally {
-                              setSyncingComm(false)
+                              setHashBusy(false)
                             }
                           }}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-black/10 px-2.5 py-1 text-[11px] font-medium hover:bg-black/5 disabled:opacity-50 dark:border-white/10 dark:hover:bg-white/5"
+                          className="rounded-lg bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
                         >
-                          <RefreshCw className={`h-3 w-3 ${syncingComm ? 'animate-spin' : ''}`} />
-                          立即同步
+                          {hashBusy ? '计算中...' : '选择文件'}
                         </button>
                       </div>
-                      {commMsg && <div className="text-[11px] text-blue-600 dark:text-blue-400">{commMsg}</div>}
 
-                      <div className="border-t border-black/[0.06] pt-3 dark:border-white/[0.08]">
-                        <label className="flex cursor-pointer items-start justify-between gap-3">
-                          <div>
-                            <div className="font-medium">自动增量上传压缩包密码（全局开关）</div>
-                            <div className="mt-0.5 text-[11px] leading-relaxed text-neutral-400">
-                              默认关闭。开启后，成功解压或新建加密压缩包时仅上传不可逆内容指纹与密码（绝不上传文件名/路径），单次操作可在高级选项中勾选「本次不贡献」。
-                            </div>
+                      {hashRes && (
+                        <div className="space-y-2 text-xs">
+                          <div className="truncate text-[11px] text-neutral-500">
+                            {hashRes.path.split(/[\\/]/).pop()} ({hashRes.size.toLocaleString()} B)
                           </div>
                           <input
-                            type="checkbox"
-                            checked={cfg.communityUpload}
-                            onChange={(e) => save({ ...cfg, communityUpload: e.target.checked })}
-                            className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
+                            value={hashCompare}
+                            onChange={(e) => setHashCompare(e.target.value)}
+                            placeholder="粘贴已知哈希值以自动比对..."
+                            className="w-full rounded-lg border border-black/10 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/10 dark:bg-neutral-900"
                           />
-                        </label>
+                          <div className="space-y-1">
+                            {hashRes.hashes.map((h) => {
+                              const matched = hashCompare.trim() !== '' && h.value.toLowerCase() === hashCompare.trim().toLowerCase()
+                              return (
+                                <div
+                                  key={h.name}
+                                  className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 font-mono text-[11px] ${
+                                    matched
+                                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                      : 'bg-black/[0.03] dark:bg-white/[0.04]'
+                                  }`}
+                                >
+                                  <span className="w-16 shrink-0 font-sans font-semibold">{h.name}</span>
+                                  <span className="min-w-0 flex-1 truncate">{h.value}</span>
+                                  <button
+                                    onClick={() => navigator.clipboard?.writeText(h.value).catch(() => {})}
+                                    title="复制"
+                                    className="shrink-0 rounded p-1 text-neutral-400 hover:text-blue-600"
+                                  >
+                                    <Copy className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* CPU Benchmark */}
+                    <div className="space-y-2.5 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold">
+                          <Cpu className="h-3.5 w-3.5 text-blue-600" />
+                          7-Zip CPU 基准测试（Benchmark）
+                        </div>
+                        <button
+                          disabled={benchBusy}
+                          onClick={async () => {
+                            setBenchBusy(true)
+                            setBenchOut('正在运行 7-Zip LZMA 基准测试（约 3~5 秒）...')
+                            try {
+                              const r = await ipcCall<{ ok: boolean; output: string }>('tools.benchmark')
+                              setBenchOut(r.output || '完成')
+                            } catch (e) {
+                              setBenchOut(e instanceof Error ? e.message : '运行失败')
+                            } finally {
+                              setBenchBusy(false)
+                            }
+                          }}
+                          className="rounded-lg bg-black/[0.06] px-3 py-1 text-xs font-medium hover:bg-black/[0.1] disabled:opacity-50 dark:bg-white/[0.08] dark:hover:bg-white/[0.14]"
+                        >
+                          {benchBusy ? '测试中...' : '开始测试'}
+                        </button>
                       </div>
+                      {benchOut && (
+                        <pre className="max-h-40 overflow-auto rounded-lg bg-black/[0.04] p-2.5 font-mono text-[10px] leading-relaxed text-neutral-600 dark:bg-black/40 dark:text-neutral-300">
+                          {benchOut}
+                        </pre>
+                      )}
+                    </div>
+
+                    {/* Performance */}
+                    <div className="space-y-2.5 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
+                      <div className="text-xs font-semibold">性能与安全</div>
+                      <label className="flex cursor-pointer items-center justify-between gap-3">
+                        <span>启用大页内存（Large Pages，加速大字典压缩）</span>
+                        <input
+                          type="checkbox"
+                          checked={!!cfg.largePages}
+                          onChange={(e) => save({ ...cfg, largePages: e.target.checked })}
+                          className="h-4 w-4 accent-blue-600"
+                        />
+                      </label>
+                      <label className="flex cursor-pointer items-center justify-between gap-3">
+                        <span>解压时默认传递下载安全标记（MOTW）</span>
+                        <input
+                          type="checkbox"
+                          checked={cfg.defaultMotw !== false}
+                          onChange={(e) => save({ ...cfg, defaultMotw: e.target.checked })}
+                          className="h-4 w-4 accent-blue-600"
+                        />
+                      </label>
                     </div>
                   </div>
                 )}

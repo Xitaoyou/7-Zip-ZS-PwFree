@@ -13,6 +13,8 @@ function formatBytes(bytes: number, isDir: boolean): string {
 interface Props {
   items: ArchiveEntry[]
   canGoUp: boolean
+  selected: Set<string>
+  onToggleSelect: (fullPath: string) => void
   onGoUp: () => void
   onOpenDir: (fullPath: string) => void
   onPreviewFile: (fullPath: string) => void
@@ -20,7 +22,9 @@ interface Props {
 
 const ROW_H = 38
 
-export function VirtualArchiveList({ items, canGoUp, onGoUp, onOpenDir, onPreviewFile }: Props) {
+export function VirtualArchiveList({
+  items, canGoUp, selected, onToggleSelect, onGoUp, onOpenDir, onPreviewFile
+}: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = useState(0)
   const [viewportH, setViewportH] = useState(480)
@@ -82,22 +86,43 @@ export function VirtualArchiveList({ items, canGoUp, onGoUp, onOpenDir, onPrevie
                   style={{ top, height: ROW_H }}
                   className="absolute left-0 right-0 flex cursor-pointer items-center gap-3 rounded-lg px-3 text-[13px] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
                 >
+                  <span className="w-4 shrink-0" />
                   <img src="https://icon.unlockzip.local/__dir__" alt="" className="h-4 w-4 shrink-0" />
                   <span className="text-neutral-500 dark:text-neutral-400">..</span>
                 </div>
               )
             }
             const it = row.item!
+            const isSel = selected.has(it.fullPath)
             return (
               <div
                 key={row.key}
-                onClick={() => { if (it.isDir) onOpenDir(it.fullPath) }}
+                onClick={(e) => {
+                  if (e.ctrlKey || e.metaKey) {
+                    onToggleSelect(it.fullPath)
+                  } else if (it.isDir) {
+                    onOpenDir(it.fullPath)
+                  }
+                }}
                 onDoubleClick={() => { if (!it.isDir) onPreviewFile(it.fullPath) }}
-                title={it.isDir ? it.name : `${it.name}（双击预览）`}
+                title={it.isDir ? it.name : `${it.name}（双击预览 · Ctrl 多选）`}
                 style={{ top, height: ROW_H }}
-                className="absolute left-0 right-0 flex cursor-pointer items-center justify-between rounded-lg px-3 text-[13px] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                className={`group absolute left-0 right-0 flex cursor-pointer items-center justify-between rounded-lg px-3 text-[13px] transition-colors ${
+                  isSel
+                    ? 'bg-blue-500/[0.1] dark:bg-blue-500/[0.16]'
+                    : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
+                }`}
               >
-                <div className="flex min-w-0 flex-1 items-center gap-3 pr-4">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5 pr-4">
+                  <input
+                    type="checkbox"
+                    checked={isSel}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => onToggleSelect(it.fullPath)}
+                    className={`h-3.5 w-3.5 shrink-0 accent-blue-600 transition-opacity ${
+                      isSel || selected.size > 0 ? 'opacity-100' : 'opacity-0 group-hover:opacity-80'
+                    }`}
+                  />
                   <img
                     src={`https://icon.unlockzip.local/${encodeURIComponent(it.ext || '__file__')}`}
                     alt=""

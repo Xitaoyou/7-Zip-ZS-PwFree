@@ -53,6 +53,9 @@ export interface AppSettings {
   defaultToSubfolder: boolean;
   defaultOpenFolder: boolean;
   defaultDeleteAfter: boolean;
+  defaultMotw?: boolean;
+  largePages?: boolean;
+  tempDir?: string;
   pwFreeEnabled: boolean;
   pwFreeCloud: boolean;
   pwFreeLocal: boolean;

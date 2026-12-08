@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
   Archive, ArrowLeft, CheckCircle2, ChevronDown, ChevronRight, ChevronUp,
-  FolderOpen, KeyRound, Minus, Moon, PackagePlus, Search, Settings,
-  ShieldCheck, Square, Sun, X
+  FolderOpen, KeyRound, Minus, Moon, PackagePlus, Plus, Search, Settings,
+  ShieldCheck, Square, Sun, Trash2, X
 } from 'lucide-react'
 import {
   ipcCall, ipcOn,
@@ -73,20 +73,26 @@ export default function App() {
   const [savePwToVault, setSavePwToVault] = useState(true)
   const [communityUploadEnabled, setCommunityUploadEnabled] = useState(false)
   const [skipContribute, setSkipContribute] = useState(false)
+  const [showPwModalAdv, setShowPwModalAdv] = useState(false)
   const [vaultEntries, setVaultEntries] = useState<VaultEntry[]>([])
   const [arcCodepage, setArcCodepage] = useState<string>('auto')
   const [arcErr, setArcErr] = useState('')
+  const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set())
 
   // Extract options
   const [smartExtract, setSmartExtract] = useState(true)
   const [toSubfolder, setToSubfolder] = useState(true)
   const [openFolder, setOpenFolder] = useState(true)
   const [deleteAfterExt, setDeleteAfterExt] = useState(false)
+  const [extAdvanced, setExtAdvanced] = useState(false)
+  const [extOverwrite, setExtOverwrite] = useState<'overwrite' | 'skip' | 'rename'>('overwrite')
+  const [extPathMode, setExtPathMode] = useState<'full' | 'none'>('full')
+  const [extMotw, setExtMotw] = useState(true)
 
   // Compress Workbench state
   const [compInputs, setCompInputs] = useState<string[]>([])
   const [compOutPath, setCompOutPath] = useState('')
-  const [compFormat, setCompFormat] = useState<'zip' | '7z' | 'tar'>('zip')
+  const [compFormat, setCompFormat] = useState<string>('zip')
   const [compLevel, setCompLevel] = useState<number>(5)
   const [compPw, setCompPw] = useState('')
   const [compEncryptNames, setCompEncryptNames] = useState(false)
@@ -96,6 +102,12 @@ export default function App() {
   const [compThreads, setCompThreads] = useState<number>(0)
   const [compSolid, setCompSolid] = useState<'auto' | 'on' | 'off'>('auto')
   const [compVolumeSize, setCompVolumeSize] = useState<string>('')
+  const [compDictSize, setCompDictSize] = useState<string>('auto')
+  const [compWordSize, setCompWordSize] = useState<string>('auto')
+  const [compEncMethod, setCompEncMethod] = useState<string>('AES256')
+  const [compSfx, setCompSfx] = useState(false)
+  const [compUpdateMode, setCompUpdateMode] = useState<'add' | 'update' | 'sync'>('add')
+  const [compExtraParams, setCompExtraParams] = useState('')
 
   // Progress overlay
   const [progress, setProgress] = useState<ProgressEvent | null>(null)
@@ -123,6 +135,7 @@ export default function App() {
     setToSubfolder(s.defaultToSubfolder)
     setOpenFolder(s.defaultOpenFolder)
     setDeleteAfterExt(s.defaultDeleteAfter)
+    setExtMotw(s.defaultMotw !== false)
     setCommunityUploadEnabled(!!s.communityUpload)
   }, [applyThemeClass])
 
@@ -155,6 +168,7 @@ export default function App() {
       setArcCodepage(res.codepage || codepage || 'auto')
       setArcDir('')
       setSearch('')
+      setSelectedItems(new Set())
       setView('archive')
       setRecentPaths((prev) => {
         const next = [res.path || path, ...prev.filter((x) => x !== (res.path || path))].slice(0, 4)
@@ -262,7 +276,7 @@ export default function App() {
     ipcCall('settings.set', { theme: next }).catch(() => {})
   }
 
-  const runExtractNow = async (pickDir: boolean, explicitPw?: string) => {
+  const runExtractNow = async (pickDir: boolean, explicitPw?: string, onlySelected = false) => {
     if (!arcInfo) return
     let outDir = ''
     if (pickDir) {
@@ -279,23 +293,27 @@ export default function App() {
       outDir,
       smartExtract,
       toSubfolder,
-      deleteAfter: deleteAfterExt,
+      deleteAfter: onlySelected ? false : deleteAfterExt,
       openFolder,
       password: explicitPw !== undefined ? explicitPw : pwInput,
       saveToVault: explicitPw !== undefined ? savePwToVault : false,
       skipContribute,
+      selectedPaths: onlySelected ? Array.from(selectedItems) : [],
+      overwriteMode: extOverwrite,
+      pathMode: extPathMode,
+      motw: extMotw,
     })
   }
 
-  const triggerExtract = async (pickDir: boolean) => {
+  const triggerExtract = async (pickDir: boolean, onlySelected = false) => {
     if (!arcInfo) return
-    // For encrypted non-header-encrypted archives (e.g. ZIP) where PwFree didn't unlock it, ask for password cleanly
     if (arcInfo.encrypted && !arcInfo.pwSource && !pwInput) {
       loadVault()
+      setShowPwModalAdv(false)
       setExtractPwPrompt({ pickDir })
       return
     }
-    await runExtractNow(pickDir)
+    await runExtractNow(pickDir, undefined, onlySelected)
   }
 
   const triggerCompress = async () => {
@@ -315,6 +333,23 @@ export default function App() {
       solid: compSolid,
       volumeSize: compVolumeSize.trim(),
       skipContribute,
+      dictSize: compDictSize,
+      wordSize: compWordSize,
+      encMethod: compEncMethod,
+      sfx: compSfx,
+      updateMode: compUpdateMode,
+      extraParams: compExtraParams.trim(),
+    })
+  }
+
+  const isWritableArc = !!arcInfo && ['zip', '7z', 'tar', 'wim'].includes(arcInfo.format.toLowerCase())
+
+  const toggleSelectItem = (fullPath: string) => {
+    setSelectedItems((prev) => {
+      const next = new Set(prev)
+      if (next.has(fullPath)) next.delete(fullPath)
+      else next.add(fullPath)
+      return next
     })
   }
 
@@ -549,10 +584,22 @@ export default function App() {
                     记住到常用密码本
                   </label>
                   {communityUploadEnabled && (
-                    <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
-                      <input type="checkbox" checked={skipContribute} onChange={(e) => setSkipContribute(e.target.checked)} className="accent-blue-600" />
-                      本次不贡献到云端密码本
-                    </label>
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => setShowPwModalAdv(!showPwModalAdv)}
+                        className="inline-flex items-center gap-0.5 text-[11px] text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-300"
+                      >
+                        高级
+                        {showPwModalAdv ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                      </button>
+                      {showPwModalAdv && (
+                        <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
+                          <input type="checkbox" checked={skipContribute} onChange={(e) => setSkipContribute(e.target.checked)} className="accent-blue-600" />
+                          本次不贡献到云端密码本
+                        </label>
+                      )}
+                    </div>
                   )}
                 </div>
                 <div className="mt-4 flex justify-end gap-2">
@@ -596,6 +643,20 @@ export default function App() {
                   >
                     测试
                   </button>
+                  {isWritableArc && (
+                    <button
+                      onClick={async () => {
+                        const res = await ipcCall<{ paths: string[] }>('dialog.openFiles')
+                        if (!res.paths?.length) return
+                        setProgress({ taskId: 'add', phase: 'edit', percent: 0, currentFile: '正在添加文件...', done: false })
+                        await ipcCall('archive.addFiles', { taskId: 'add', paths: res.paths })
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-neutral-500 transition hover:bg-black/[0.04] hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/[0.07]"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      添加
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 text-xs text-neutral-500 dark:text-neutral-400">
@@ -629,6 +690,13 @@ export default function App() {
                     <input type="checkbox" checked={deleteAfterExt} onChange={(e) => setDeleteAfterExt(e.target.checked)} className="accent-blue-600" />
                     删除原包
                   </label>
+                  <button
+                    onClick={() => setExtAdvanced(!extAdvanced)}
+                    className="inline-flex items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] hover:bg-black/[0.04] hover:text-blue-600 dark:hover:bg-white/[0.07]"
+                  >
+                    高级
+                    {extAdvanced ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                  </button>
                   {arcInfo.pwSource && (
                     <span
                       title={`密码来源: ${arcInfo.pwSource}`}
@@ -641,15 +709,84 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Contextual selection bar (only visible when >=1 item selected) */}
+              {selectedItems.size > 0 && (
+                <div className="flex items-center justify-between border-b border-blue-500/15 bg-blue-500/[0.06] px-5 py-1.5 text-xs">
+                  <span className="font-medium text-blue-700 dark:text-blue-300">已选中 {selectedItems.size} 项</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => triggerExtract(true, true)}
+                      className="rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700"
+                    >
+                      解压选中项...
+                    </button>
+                    {isWritableArc && (
+                      <button
+                        onClick={async () => {
+                          setProgress({ taskId: 'del', phase: 'edit', percent: 0, currentFile: '正在删除选中项...', done: false })
+                          await ipcCall('archive.deleteItems', { taskId: 'del', paths: Array.from(selectedItems) })
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md bg-red-500/15 px-2.5 py-1 text-[11px] font-medium text-red-600 hover:bg-red-500/25 dark:text-red-400"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        删除
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setSelectedItems(new Set())}
+                      className="px-2 py-1 text-[11px] text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200"
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Collapsible Extract Advanced Bar (hidden by default) */}
+              {extAdvanced && (
+                <div className="flex flex-wrap items-center gap-4 border-b border-black/[0.05] bg-neutral-50/80 px-5 py-2 text-xs text-neutral-600 dark:border-white/[0.06] dark:bg-neutral-900/60 dark:text-neutral-300">
+                  <label className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-neutral-400">覆盖策略</span>
+                    <select
+                      value={extOverwrite}
+                      onChange={(e) => setExtOverwrite(e.target.value as 'overwrite' | 'skip' | 'rename')}
+                      className="rounded-md border border-black/10 bg-white px-2 py-0.5 text-[11px] dark:border-white/10 dark:bg-neutral-800"
+                    >
+                      <option value="overwrite">全部覆盖</option>
+                      <option value="skip">跳过已有</option>
+                      <option value="rename">自动重命名</option>
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-neutral-400">路径模式</span>
+                    <select
+                      value={extPathMode}
+                      onChange={(e) => setExtPathMode(e.target.value as 'full' | 'none')}
+                      className="rounded-md border border-black/10 bg-white px-2 py-0.5 text-[11px] dark:border-white/10 dark:bg-neutral-800"
+                    >
+                      <option value="full">保持目录结构</option>
+                      <option value="none">平铺无路径</option>
+                    </select>
+                  </label>
+                  <label className="flex cursor-pointer items-center gap-1.5">
+                    <input type="checkbox" checked={extMotw} onChange={(e) => setExtMotw(e.target.checked)} className="accent-blue-600" />
+                    传递下载安全标记 (MOTW)
+                  </label>
+                </div>
+              )}
+
               <VirtualArchiveList
                 items={entries}
                 canGoUp={!search && arcDir !== ''}
+                selected={selectedItems}
+                onToggleSelect={toggleSelectItem}
                 onGoUp={() => {
                   const parts = arcDir.split('/').filter(Boolean)
                   parts.pop()
                   setArcDir(parts.join('/'))
+                  setSelectedItems(new Set())
                 }}
-                onOpenDir={(p) => { setSearch(''); setArcDir(p) }}
+                onOpenDir={(p) => { setSearch(''); setArcDir(p); setSelectedItems(new Set()) }}
                 onPreviewFile={(fullPath) => {
                   ipcCall('archive.preview', { fullPath }).catch(() => {})
                 }}
@@ -774,6 +911,30 @@ export default function App() {
                 <div className="space-y-3 rounded-xl bg-black/[0.03] p-3.5 text-xs dark:bg-white/[0.04]">
                   <div className="grid grid-cols-2 gap-3">
                     <div>
+                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">更多 ZS 格式</label>
+                      <select
+                        value={compFormat}
+                        onChange={(e) => {
+                          const fmt = e.target.value
+                          setCompFormat(fmt)
+                          setCompOutPath((prev) => prev.replace(/\.(zip|7z|tar|zst|lz4|lz5|br|xz|gz|bz2|wim|exe)$/i, `.${fmt}`))
+                        }}
+                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
+                      >
+                        <option value="zip">ZIP</option>
+                        <option value="7z">7Z</option>
+                        <option value="tar">TAR</option>
+                        <option value="zst">Zstandard (.zst)</option>
+                        <option value="lz4">LZ4 (.lz4)</option>
+                        <option value="lz5">LZ5 (.lz5)</option>
+                        <option value="br">Brotli (.br)</option>
+                        <option value="xz">XZ (.xz)</option>
+                        <option value="gz">GZip (.gz)</option>
+                        <option value="bz2">BZip2 (.bz2)</option>
+                        <option value="wim">WIM (.wim)</option>
+                      </select>
+                    </div>
+                    <div>
                       <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">压缩算法</label>
                       <select
                         value={compMethod}
@@ -783,16 +944,58 @@ export default function App() {
                         <option value="auto">自动（推荐）</option>
                         <option value="LZMA2">LZMA2</option>
                         <option value="ZSTD">Zstandard (ZSTD)</option>
+                        <option value="LZ4">LZ4</option>
+                        <option value="LZ5">LZ5</option>
+                        <option value="Lizard">Lizard</option>
+                        <option value="Brotli">Brotli</option>
                         <option value="Deflate">Deflate</option>
+                        <option value="Deflate64">Deflate64</option>
+                        <option value="BZip2">BZip2</option>
+                        <option value="PPMd">PPMd</option>
                         <option value="Copy">仅存储 (Copy)</option>
                       </select>
                     </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2.5">
                     <div>
-                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">CPU 线程数</label>
+                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">字典大小</label>
+                      <select
+                        value={compDictSize}
+                        onChange={(e) => setCompDictSize(e.target.value)}
+                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
+                      >
+                        <option value="auto">自动</option>
+                        <option value="16m">16 MB</option>
+                        <option value="32m">32 MB</option>
+                        <option value="64m">64 MB</option>
+                        <option value="128m">128 MB</option>
+                        <option value="256m">256 MB</option>
+                        <option value="512m">512 MB</option>
+                        <option value="1g">1 GB</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">字长</label>
+                      <select
+                        value={compWordSize}
+                        onChange={(e) => setCompWordSize(e.target.value)}
+                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
+                      >
+                        <option value="auto">自动</option>
+                        <option value="16">16</option>
+                        <option value="32">32</option>
+                        <option value="64">64</option>
+                        <option value="128">128</option>
+                        <option value="256">256</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">CPU 线程</label>
                       <select
                         value={compThreads}
                         onChange={(e) => setCompThreads(Number(e.target.value))}
-                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
+                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
                       >
                         <option value={0}>自动</option>
                         <option value={1}>1 线程</option>
@@ -804,15 +1007,15 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-3 gap-2.5">
                     <div>
-                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">分卷大小（如 100M / 4G）</label>
+                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">分卷大小</label>
                       <input
                         value={compVolumeSize}
                         onChange={(e) => setCompVolumeSize(e.target.value)}
-                        placeholder="留空不分卷"
+                        placeholder="如 100M / 4G"
                         list="vol-presets"
-                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
+                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
                       />
                       <datalist id="vol-presets">
                         <option value="100M" />
@@ -821,6 +1024,33 @@ export default function App() {
                         <option value="4G" />
                       </datalist>
                     </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">加密算法 (ZIP)</label>
+                      <select
+                        disabled={compFormat !== 'zip'}
+                        value={compEncMethod}
+                        onChange={(e) => setCompEncMethod(e.target.value)}
+                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2 py-1.5 text-xs outline-none focus:border-blue-500 disabled:opacity-40 dark:border-white/[0.1] dark:bg-neutral-800"
+                      >
+                        <option value="AES256">AES-256</option>
+                        <option value="ZipCrypto">ZipCrypto</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">更新模式</label>
+                      <select
+                        value={compUpdateMode}
+                        onChange={(e) => setCompUpdateMode(e.target.value as 'add' | 'update' | 'sync')}
+                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
+                      >
+                        <option value="add">添加并替换</option>
+                        <option value="update">仅更新</option>
+                        <option value="sync">同步文件</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">固实模式（7z）</label>
                       <select
@@ -834,29 +1064,56 @@ export default function App() {
                         <option value="off">关闭固实</option>
                       </select>
                     </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">自定义参数</label>
+                      <input
+                        value={compExtraParams}
+                        onChange={(e) => setCompExtraParams(e.target.value)}
+                        placeholder="如 lc=4 lp=0"
+                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
+                      />
+                    </div>
                   </div>
 
-                  <label className={`flex cursor-pointer items-center gap-2 ${compFormat !== '7z' ? 'opacity-40' : 'text-neutral-600 dark:text-neutral-300'}`}>
-                    <input
-                      type="checkbox"
-                      disabled={compFormat !== '7z'}
-                      checked={compEncryptNames}
-                      onChange={(e) => setCompEncryptNames(e.target.checked)}
-                      className="accent-blue-600"
-                    />
-                    加密文件名（仅 7z）
-                  </label>
-                  {communityUploadEnabled && (
-                    <label className="flex cursor-pointer items-center gap-2 text-neutral-600 dark:text-neutral-300">
+                  <div className="flex flex-wrap items-center gap-4 pt-0.5">
+                    <label className={`flex cursor-pointer items-center gap-1.5 ${compFormat !== '7z' ? 'opacity-40' : 'text-neutral-600 dark:text-neutral-300'}`}>
                       <input
                         type="checkbox"
-                        checked={skipContribute}
-                        onChange={(e) => setSkipContribute(e.target.checked)}
+                        disabled={compFormat !== '7z'}
+                        checked={compEncryptNames}
+                        onChange={(e) => setCompEncryptNames(e.target.checked)}
                         className="accent-blue-600"
                       />
-                      本次不贡献到云端密码本
+                      加密文件名 (7z)
                     </label>
-                  )}
+                    <label className={`flex cursor-pointer items-center gap-1.5 ${compFormat !== '7z' ? 'opacity-40' : 'text-neutral-600 dark:text-neutral-300'}`}>
+                      <input
+                        type="checkbox"
+                        disabled={compFormat !== '7z'}
+                        checked={compSfx}
+                        onChange={(e) => {
+                          const on = e.target.checked
+                          setCompSfx(on)
+                          setCompOutPath((prev) => on
+                            ? prev.replace(/\.7z$/i, '.exe')
+                            : prev.replace(/\.exe$/i, '.7z'))
+                        }}
+                        className="accent-blue-600"
+                      />
+                      自解压包 (SFX)
+                    </label>
+                    {communityUploadEnabled && (
+                      <label className="flex cursor-pointer items-center gap-1.5 text-neutral-600 dark:text-neutral-300">
+                        <input
+                          type="checkbox"
+                          checked={skipContribute}
+                          onChange={(e) => setSkipContribute(e.target.checked)}
+                          className="accent-blue-600"
+                        />
+                        本次不贡献到云端密码本
+                      </label>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -923,10 +1180,22 @@ export default function App() {
                 记住到常用密码本
               </label>
               {communityUploadEnabled && (
-                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
-                  <input type="checkbox" checked={skipContribute} onChange={(e) => setSkipContribute(e.target.checked)} className="accent-blue-600" />
-                  本次不贡献到云端密码本
-                </label>
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setShowPwModalAdv(!showPwModalAdv)}
+                    className="inline-flex items-center gap-0.5 text-[11px] text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-300"
+                  >
+                    高级
+                    {showPwModalAdv ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                  </button>
+                  {showPwModalAdv && (
+                    <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
+                      <input type="checkbox" checked={skipContribute} onChange={(e) => setSkipContribute(e.target.checked)} className="accent-blue-600" />
+                      本次不贡献到云端密码本
+                    </label>
+                  )}
+                </div>
               )}
             </div>
             <div className="mt-4 flex justify-end gap-2">
@@ -984,7 +1253,11 @@ export default function App() {
                   </button>
                 )}
                 <button
-                  onClick={() => setProgress(null)}
+                  onClick={() => {
+                    const wasEditOk = progress.phase === 'edit' && progress.ok
+                    setProgress(null)
+                    if (wasEditOk && arcInfo) openArchive(arcInfo.path, pwInput, arcCodepage, false)
+                  }}
                   className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
                 >
                   关闭
