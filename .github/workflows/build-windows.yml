@@ -68,6 +68,25 @@ jobs:
         cl
         echo PLATFORM=%PLATFORM% VC=%VC% SUBSYS=%SUBSYS% NO_ASM_GNU=%NO_ASM_GNU%
 
+    - name: Set up Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: Build modern frontend
+      shell: cmd
+      working-directory: frontend
+      run: |
+        call npm ci
+        if errorlevel 1 exit /b 1
+        call npm run build
+        if errorlevel 1 exit /b 1
+
+    - name: Fetch WebView2 SDK
+      shell: pwsh
+      run: |
+        & "$env:GITHUB_WORKSPACE\scripts\fetch-webview2.ps1"
+
     - name: Build all bundles
       shell: cmd
       working-directory: CPP

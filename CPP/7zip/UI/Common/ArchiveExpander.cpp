@@ -358,9 +358,11 @@ public:
   const NWildcard::CCensor *Censor;
   UString OutZipPath;
   UInt32 TargetPercent;
+  IExpandProgressCallback *Cb;
+  bool Headless;
   HRESULT Result;
 
-  CExpandThread(): Censor(NULL), TargetPercent(300), Result(S_OK) {}
+  CExpandThread(): Censor(NULL), TargetPercent(300), Cb(NULL), Headless(false), Result(S_OK) {}
 
   HRESULT StartAndWait(HWND hwndParent)
   {
@@ -369,6 +371,12 @@ public:
     Result = Run();
     return Result;
 #else
+    if (Headless)
+    {
+      (void)hwndParent;
+      Result = Run();
+      return Result;
+    }
     NWindows::CThread thread;
     const WRes wres = thread.Create(ThreadProc, this);
     if (wres != 0)
@@ -512,7 +520,20 @@ private:
             }
             rem -= readGot;
             processedBytes += readGot;
-            RINOK(Sync.Set_NumBytesCur(processedBytes));
+            if (Cb)
+            {
+              if (Cb->ShouldCancelExpand())
+              {
+                out.Close();
+                NDir::DeleteFileAlways(tempFs);
+                return E_ABORT;
+              }
+              Cb->OnExpandProgress(processedBytes, totalBytes, fs2us(inEntry.FullPath));
+            }
+            else
+            {
+              RINOK(Sync.Set_NumBytesCur(processedBytes));
+            }
           }
         }
         if (!bw.FlushBits())
@@ -669,6 +690,21 @@ HRESULT ExpandToZipWithProgress(
   worker.TargetPercent = targetPercent;
   worker.IconID = 1;
   return worker.StartAndWait(hwndParent);
+}
+
+HRESULT ExpandToZipDirect(
+    const NWildcard::CCensor &censor,
+    const UString &outZipPath,
+    UInt32 targetPercent,
+    IExpandProgressCallback *cb)
+{
+  CExpandThread worker;
+  worker.Censor = &censor;
+  worker.OutZipPath = outZipPath;
+  worker.TargetPercent = targetPercent;
+  worker.Cb = cb;
+  worker.Headless = true;
+  return worker.StartAndWait(NULL);
 }
 
 } // namespace NArchiveExpander

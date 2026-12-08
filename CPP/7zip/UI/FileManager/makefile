@@ -46,11 +46,6 @@ WIN_OBJS = $(WIN_OBJS) \
 
 
 WIN_CTRL_OBJS = \
-  $O\ComboBox.obj \
-  $O\Dialog.obj \
-  $O\ListView.obj \
-  $O\PropertyPage.obj \
-  $O\Window2.obj \
 
 7ZIP_COMMON_OBJS = \
   $O\CreateCoder.obj \
@@ -59,6 +54,7 @@ WIN_CTRL_OBJS = \
   $O\FilterCoder.obj \
   $O\LimitedStreams.obj \
   $O\MethodProps.obj \
+  $O\MultiOutStream.obj \
   $O\ProgressUtils.obj \
   $O\PropId.obj \
   $O\StreamObjects.obj \
@@ -67,21 +63,23 @@ WIN_CTRL_OBJS = \
 
 UI_COMMON_OBJS = \
   $O\ArchiveExtractCallback.obj \
+  $O\ArchiveExpander.obj \
   $O\ArchiveName.obj \
   $O\ArchiveOpenCallback.obj \
   $O\AutoUpdate.obj \
-  $O\CompressCall.obj \
   $O\DefaultName.obj \
   $O\EnumDirItems.obj \
+  $O\Extract.obj \
   $O\ExtractingFilePath.obj \
   $O\HashCalc2.obj \
   $O\LoadCodecs.obj \
-  $O\ModernExtractDialog.obj \
   $O\OpenArchive.obj \
   $O\PropIDUtils.obj \
   $O\SetProperties.obj \
   $O\SortUtils.obj \
+  $O\TempFiles.obj \
   $O\UiLang.obj \
+  $O\Update.obj \
   $O\UpdateAction.obj \
   $O\UpdateCallback.obj \
   $O\UpdatePair.obj \
@@ -90,13 +88,9 @@ UI_COMMON_OBJS = \
   $O\ZipRegistry.obj \
 
 EXPLORER_OBJS = \
-  $O\ContextMenu.obj \
   $O\MyMessages.obj \
-  $O\RegistryContextMenu.obj \
 
 GUI_OBJS = \
-  $O\HashGUI.obj \
-  $O\UpdateCallbackGUI2.obj \
 
 COMPRESS_OBJS = \
   $O\CopyCoder.obj \
@@ -112,6 +106,7 @@ C_OBJS = $(C_OBJS) \
 
 !include "../Common/PwFree/PwFree.mk"
 
+!include "../../Crc.mak"
 !include "../../Sort.mak"
 !include "../../7zip.mak"
 

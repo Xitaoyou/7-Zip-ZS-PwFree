@@ -44,6 +44,18 @@ HRESULT ExpandToZipWithProgress(
     UInt32 targetPercent,
     HWND hwndParent);
 
+struct IExpandProgressCallback
+{
+  virtual void OnExpandProgress(UInt64 completedBytes, UInt64 totalBytes, const wchar_t *currentFile) = 0;
+  virtual bool ShouldCancelExpand() = 0;
+};
+
+HRESULT ExpandToZipDirect(
+    const NWildcard::CCensor &censor,
+    const UString &outZipPath,
+    UInt32 targetPercent,
+    IExpandProgressCallback *cb);
+
 } // namespace NArchiveExpander
 
 #endif

@@ -13,3 +13,6 @@
 **/x86-bin
 **/x64-bin
 **/arm64-bin
+ThirdParty/WebView2/
+frontend/node_modules/
+frontend/dist/

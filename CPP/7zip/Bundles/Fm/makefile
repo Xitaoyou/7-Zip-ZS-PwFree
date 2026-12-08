@@ -29,11 +29,6 @@ WIN_OBJS = $(WIN_OBJS) \
   $O\Window.obj \
 
 WIN_CTRL_OBJS = \
-  $O\ComboBox.obj \
-  $O\Dialog.obj \
-  $O\ListView.obj \
-  $O\PropertyPage.obj \
-  $O\Window2.obj \
 
 7ZIP_COMMON_OBJS = $(7ZIP_COMMON_OBJS) \
   $O\FilePathAutoRename.obj \
@@ -47,15 +42,12 @@ UI_COMMON_OBJS = \
   $O\ArchiveOpenCallback.obj \
   $O\AutoUpdate.obj \
   $O\Bench.obj \
-  $O\CompressCall.obj \
-  $O\CompressCall2.obj \
   $O\DefaultName.obj \
   $O\EnumDirItems.obj \
   $O\Extract.obj \
   $O\ExtractingFilePath.obj \
   $O\HashCalc.obj \
   $O\LoadCodecs.obj \
-  $O\ModernExtractDialog.obj \
   $O\OpenArchive.obj \
   $O\PropIDUtils.obj \
   $O\SetProperties.obj \
@@ -71,19 +63,8 @@ UI_COMMON_OBJS = \
   $O\ZipRegistry.obj \
 
 EXPLORER_OBJS = \
-  $O\ContextMenu.obj \
-  $O\MyMessages.obj \
-  $O\RegistryContextMenu.obj \
 
 GUI_OBJS = \
-  $O\BenchmarkDialog.obj \
-  $O\CompressDialog.obj \
-  $O\ExtractDialog.obj \
-  $O\ExtractGUI.obj \
-  $O\HashGUI.obj \
-  $O\UpdateCallbackGUI.obj \
-  $O\UpdateCallbackGUI2.obj \
-  $O\UpdateGUI.obj \
 
 
 !include "../../UI/Common/PwFree/PwFree.mk"

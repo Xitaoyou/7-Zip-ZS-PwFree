@@ -1,0 +1,900 @@
+// ModernHost.cpp - Win32 Borderless Mica + WebView2 Host (ASCII-safe)
+
+#include "StdAfx.h"
+
+#include <Dwmapi.h>
+#include <ObjIdl.h>
+#include <ShlObj.h>
+#include <ShellAPI.h>
+#include <Shlwapi.h>
+#include <CommDlg.h>
+#include <Gdiplus.h>
+
+#include "../../../../ThirdParty/WebView2/include/WebView2.h"
+
+#include "../../../Common/MyCom.h"
+#include "../../../Common/StringConvert.h"
+#include "../../../Common/UTFConvert.h"
+
+#include "ModernHost.h"
+#include "ModernJson.h"
+#include "ModernService.h"
+#include "ModernUiRes.h"
+#include "../FileManager/resourceGui.h"
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
+#ifndef DWMSBT_MAINWINDOW
+#define DWMSBT_MAINWINDOW 2
+#endif
+
+namespace NModernApp {
+
+namespace {
+
+const wchar_t * const kWndClass = L"UnlockZip_Modern_Host_Wnd";
+const wchar_t * const kAppOrigin = L"https://app.unlockzip.local/";
+const wchar_t * const kIconOrigin = L"https://icon.unlockzip.local/";
+const UINT WM_APP_POST_JSON = WM_APP + 101;
+const ULONG_PTR kCopyDataOpenPath = 0x555A4950; // 'UZIP'
+
+struct CIconCacheItem
+{
+  UString Ext;
+  CByteBuffer PngData;
+};
+
+static bool IsSystemDarkMode()
+{
+  HKEY hKey = NULL;
+  if (::RegOpenKeyExW(HKEY_CURRENT_USER,
+      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+      0, KEY_READ, &hKey) == ERROR_SUCCESS)
+  {
+    DWORD val = 1, sz = sizeof(val);
+    const LONG rc = ::RegQueryValueExW(hKey, L"AppsUseLightTheme", NULL, NULL, (LPBYTE)&val, &sz);
+    ::RegCloseKey(hKey);
+    if (rc == ERROR_SUCCESS)
+      return val == 0;
+  }
+  return false;
+}
+
+static void ApplyMicaAndDarkMode(HWND hwnd, bool isDark)
+{
+  const BOOL darkVal = isDark ? TRUE : FALSE;
+  ::DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkVal, sizeof(darkVal));
+
+  const MARGINS margins = { -1, -1, -1, -1 };
+  ::DwmExtendFrameIntoClientArea(hwnd, &margins);
+
+  const DWORD backdrop = DWMSBT_MAINWINDOW;
+  ::DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+}
+
+static bool FindPngEncoderClsid(CLSID &outClsid)
+{
+  UINT num = 0, size = 0;
+  Gdiplus::GetImageEncodersSize(&num, &size);
+  if (size == 0)
+    return false;
+  CByteBuffer buf(size);
+  Gdiplus::ImageCodecInfo *info = (Gdiplus::ImageCodecInfo *)(void *)buf;
+  if (Gdiplus::GetImageEncoders(num, size, info) != Gdiplus::Ok)
+    return false;
+  for (UINT i = 0; i < num; i++)
+  {
+    if (info[i].MimeType && wcscmp(info[i].MimeType, L"image/png") == 0)
+    {
+      outClsid = info[i].Clsid;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool IconToPngBytes(HICON hIcon, CByteBuffer &outPng)
+{
+  if (!hIcon)
+    return false;
+  CLSID pngClsid;
+  if (!FindPngEncoderClsid(pngClsid))
+    return false;
+
+  ICONINFO ii;
+  ZeroMemory(&ii, sizeof(ii));
+  if (!::GetIconInfo(hIcon, &ii))
+    return false;
+
+  BITMAP bm;
+  ZeroMemory(&bm, sizeof(bm));
+  ::GetObjectW(ii.hbmColor ? ii.hbmColor : ii.hbmMask, sizeof(bm), &bm);
+  const int w = (bm.bmWidth > 0) ? bm.bmWidth : 16;
+  const int h = (bm.bmHeight > 0) ? (ii.hbmColor ? bm.bmHeight : bm.bmHeight / 2) : 16;
+
+  BITMAPINFO bmi;
+  ZeroMemory(&bmi, sizeof(bmi));
+  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = w;
+  bmi.bmiHeader.biHeight = -h; // top-down
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
+
+  void *bits = NULL;
+  HDC hdcScreen = ::GetDC(NULL);
+  HBITMAP hDib = ::CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+  bool ok = false;
+  if (hDib && bits)
+  {
+    ZeroMemory(bits, (size_t)w * (size_t)h * 4);
+    HDC hdcMem = ::CreateCompatibleDC(hdcScreen);
+    HGDIOBJ old = ::SelectObject(hdcMem, hDib);
+    ::DrawIconEx(hdcMem, 0, 0, hIcon, w, h, 0, NULL, DI_NORMAL);
+    ::SelectObject(hdcMem, old);
+    ::DeleteDC(hdcMem);
+
+    Gdiplus::Bitmap gdipBmp(w, h, w * 4, PixelFormat32bppARGB, (BYTE *)bits);
+    IStream *memStream = NULL;
+    if (SUCCEEDED(::CreateStreamOnHGlobal(NULL, TRUE, &memStream)) && memStream)
+    {
+      if (gdipBmp.Save(memStream, &pngClsid, NULL) == Gdiplus::Ok)
+      {
+        STATSTG st;
+        if (SUCCEEDED(memStream->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0 && st.cbSize.QuadPart < (1u << 20))
+        {
+          const size_t sz = (size_t)st.cbSize.QuadPart;
+          outPng.Alloc(sz);
+          LARGE_INTEGER liZero;
+          liZero.QuadPart = 0;
+          memStream->Seek(liZero, STREAM_SEEK_SET, NULL);
+          ULONG readBytes = 0;
+          if (SUCCEEDED(memStream->Read((void *)outPng, (ULONG)sz, &readBytes)) && readBytes == sz)
+            ok = true;
+        }
+      }
+      memStream->Release();
+    }
+  }
+  if (hDib) ::DeleteObject(hDib);
+  if (hdcScreen) ::ReleaseDC(NULL, hdcScreen);
+  if (ii.hbmColor) ::DeleteObject(ii.hbmColor);
+  if (ii.hbmMask) ::DeleteObject(ii.hbmMask);
+  return ok;
+}
+
+template<typename TInterface, typename TArg1, typename TArg2, typename TFunc>
+class CWv2Callback2 Z7_final : public TInterface
+{
+  LONG _ref;
+  TFunc _fn;
+public:
+  explicit CWv2Callback2(TFunc fn): _ref(1), _fn(fn) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) Z7_override
+  {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == __uuidof(TInterface))
+    {
+      *ppv = static_cast<TInterface *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() Z7_override { return (ULONG)::InterlockedIncrement(&_ref); }
+  ULONG STDMETHODCALLTYPE Release() Z7_override
+  {
+    const LONG r = ::InterlockedDecrement(&_ref);
+    if (r == 0) delete this;
+    return (ULONG)r;
+  }
+  HRESULT STDMETHODCALLTYPE Invoke(TArg1 a1, TArg2 a2) Z7_override
+  {
+    return _fn(a1, a2);
+  }
+};
+
+template<typename TInterface, typename TArg1, typename TArg2, typename TFunc>
+TInterface *MakeCallback2(TFunc fn)
+{
+  return new CWv2Callback2<TInterface, TArg1, TArg2, TFunc>(fn);
+}
+
+class CModernHostWindow Z7_final : public IModernEventSink
+{
+public:
+  HWND Hwnd;
+  HINSTANCE HInst;
+  UString InitialPath;
+  ICoreWebView2Controller *Controller;
+  ICoreWebView2 *WebView;
+  CRITICAL_SECTION IconCs;
+  CObjectVector<CIconCacheItem> IconCache;
+  CModernService *Service;
+  bool NavReady;
+
+  CModernHostWindow(HINSTANCE hInst, const UString &initPath)
+    : Hwnd(NULL), HInst(hInst), InitialPath(initPath),
+      Controller(NULL), WebView(NULL), Service(NULL), NavReady(false)
+  {
+    ::InitializeCriticalSection(&IconCs);
+    Service = new CModernService(this);
+  }
+
+  ~CModernHostWindow()
+  {
+    delete Service;
+    Service = NULL;
+    if (WebView) { WebView->Release(); WebView = NULL; }
+    if (Controller) { Controller->Close(); Controller->Release(); Controller = NULL; }
+    ::DeleteCriticalSection(&IconCs);
+  }
+
+  void SendRpcReply(Int64 id, bool ok, const UString &resultOrErrJson) Z7_override
+  {
+    PostRpcReply(id, ok, resultOrErrJson);
+  }
+
+  void SendEvent(const wchar_t *eventName, const UString &payloadJson) Z7_override
+  {
+    PostEvent(eventName, payloadJson);
+  }
+
+  HWND GetOwnerHwnd() const Z7_override { return Hwnd; }
+
+  void SetDarkMode(bool isDark) Z7_override
+  {
+    if (Hwnd)
+      ApplyMicaAndDarkMode(Hwnd, isDark);
+  }
+
+  void PostJsonToJs(const UString &json)
+  {
+    if (!Hwnd) return;
+    UString *copy = new UString(json);
+    if (!::PostMessageW(Hwnd, WM_APP_POST_JSON, 0, (LPARAM)copy))
+      delete copy;
+  }
+
+  void PostEvent(const wchar_t *eventName, const UString &payloadJsonObj)
+  {
+    UString msg = L"{\"event\":";
+    NModernJson::AppendEscapedW(msg, eventName);
+    msg += L",\"payload\":";
+    msg += payloadJsonObj;
+    msg += L"}";
+    PostJsonToJs(msg);
+  }
+
+  void PostRpcReply(Int64 id, bool ok, const UString &resultOrErrJson)
+  {
+    UString msg = L"{\"id\":";
+    msg += NModernJson::Int64ToW(id);
+    if (ok)
+    {
+      msg += L",\"ok\":true,\"result\":";
+      msg += resultOrErrJson;
+    }
+    else
+    {
+      msg += L",\"ok\":false,\"error\":";
+      NModernJson::AppendEscapedW(msg, resultOrErrJson);
+    }
+    msg += L"}";
+    PostJsonToJs(msg);
+  }
+
+  bool GetCachedIconPng(const UString &extKey, CByteBuffer &outPng)
+  {
+    ::EnterCriticalSection(&IconCs);
+    for (unsigned i = 0; i < IconCache.Size(); i++)
+    {
+      if (IconCache[i].Ext == extKey)
+      {
+        outPng = IconCache[i].PngData;
+        ::LeaveCriticalSection(&IconCs);
+        return outPng.Size() > 0;
+      }
+    }
+    ::LeaveCriticalSection(&IconCs);
+
+    UString probe = L"file";
+    DWORD attrs = FILE_ATTRIBUTE_NORMAL;
+    if (extKey == L"__dir__")
+    {
+      probe = L"folder";
+      attrs = FILE_ATTRIBUTE_DIRECTORY;
+    }
+    else if (!extKey.IsEmpty() && extKey != L"__file__")
+    {
+      probe += L".";
+      probe += extKey;
+    }
+
+    SHFILEINFOW sfi;
+    ZeroMemory(&sfi, sizeof(sfi));
+    if (!::SHGetFileInfoW(probe, attrs, &sfi, sizeof(sfi),
+        SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES) || !sfi.hIcon)
+      return false;
+
+    const bool ok = IconToPngBytes(sfi.hIcon, outPng);
+    ::DestroyIcon(sfi.hIcon);
+    if (ok)
+    {
+      ::EnterCriticalSection(&IconCs);
+      if (IconCache.Size() < 512)
+      {
+        CIconCacheItem &item = IconCache.AddNew();
+        item.Ext = extKey;
+        item.PngData = outPng;
+      }
+      ::LeaveCriticalSection(&IconCs);
+    }
+    return ok;
+  }
+
+  HRESULT OnWebResourceRequested(ICoreWebView2 * /*sender*/, ICoreWebView2WebResourceRequestedEventArgs *args)
+  {
+    if (!args || !WebView) return S_OK;
+    ICoreWebView2WebResourceRequest *req = NULL;
+    if (FAILED(args->get_Request(&req)) || !req) return S_OK;
+
+    LPWSTR uriRaw = NULL;
+    req->get_Uri(&uriRaw);
+    req->Release();
+    if (!uriRaw) return S_OK;
+    UString uri(uriRaw);
+    ::CoTaskMemFree(uriRaw);
+
+    ICoreWebView2Environment *env = NULL;
+    ICoreWebView2_2 *wv2 = NULL;
+    if (SUCCEEDED(WebView->QueryInterface(IID_PPV_ARGS(&wv2))) && wv2)
+    {
+      wv2->get_Environment(&env);
+      wv2->Release();
+    }
+    if (!env) return S_OK;
+
+    if (uri.IsPrefixedBy(kAppOrigin))
+    {
+      HRSRC hRes = ::FindResourceW(HInst, MAKEINTRESOURCEW(IDR_MODERN_UI_HTML), RT_RCDATA);
+      if (hRes)
+      {
+        HGLOBAL hMem = ::LoadResource(HInst, hRes);
+        const DWORD sz = ::SizeofResource(HInst, hRes);
+        const void *ptr = hMem ? ::LockResource(hMem) : NULL;
+        if (ptr && sz > 0)
+        {
+          IStream *stream = ::SHCreateMemStream((const BYTE *)ptr, sz);
+          if (stream)
+          {
+            ICoreWebView2WebResourceResponse *resp = NULL;
+            if (SUCCEEDED(env->CreateWebResourceResponse(stream, 200, L"OK",
+                L"Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store", &resp)) && resp)
+            {
+              args->put_Response(resp);
+              resp->Release();
+            }
+            stream->Release();
+          }
+        }
+      }
+    }
+    else if (uri.IsPrefixedBy(kIconOrigin))
+    {
+      UString ext = uri.Ptr((unsigned)wcslen(kIconOrigin));
+      const int qPos = ext.Find(L'?');
+      if (qPos >= 0) ext.DeleteFrom((unsigned)qPos);
+      ext.MakeLower_Ascii();
+      CByteBuffer png;
+      if (GetCachedIconPng(ext, png) && png.Size() > 0)
+      {
+        IStream *stream = ::SHCreateMemStream((const BYTE *)png, (UINT)png.Size());
+        if (stream)
+        {
+          ICoreWebView2WebResourceResponse *resp = NULL;
+          if (SUCCEEDED(env->CreateWebResourceResponse(stream, 200, L"OK",
+              L"Content-Type: image/png\r\nCache-Control: max-age=86400", &resp)) && resp)
+          {
+            args->put_Response(resp);
+            resp->Release();
+          }
+          stream->Release();
+        }
+      }
+    }
+
+    env->Release();
+    return S_OK;
+  }
+
+  void HandleRpcMessage(const wchar_t *jsonStr)
+  {
+    NModernJson::CParser parser;
+    NModernJson::CVal root;
+    if (!parser.Parse(jsonStr, (unsigned)wcslen(jsonStr), root) || root.Type != NModernJson::kObject)
+      return;
+
+    const Int64 id = root.GetInt(L"id", 0);
+    const UString method = root.GetStr(L"method");
+
+    if (method == L"window.drag")
+    {
+      ::ReleaseCapture();
+      ::SendMessageW(Hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+      if (id) PostRpcReply(id, true, L"{}");
+      return;
+    }
+    if (method == L"window.minimize")
+    {
+      ::ShowWindow(Hwnd, SW_MINIMIZE);
+      if (id) PostRpcReply(id, true, L"{}");
+      return;
+    }
+    if (method == L"window.maximize")
+    {
+      WINDOWPLACEMENT wp;
+      wp.length = sizeof(wp);
+      ::GetWindowPlacement(Hwnd, &wp);
+      ::ShowWindow(Hwnd, (wp.showCmd == SW_MAXIMIZE) ? SW_RESTORE : SW_MAXIMIZE);
+      if (id) PostRpcReply(id, true, L"{}");
+      return;
+    }
+    if (method == L"window.close")
+    {
+      ::PostMessageW(Hwnd, WM_CLOSE, 0, 0);
+      if (id) PostRpcReply(id, true, L"{}");
+      return;
+    }
+    if (method == L"app.ping")
+    {
+      PostRpcReply(id, true, L"{\"version\":\"v3.0.0\"}");
+      return;
+    }
+    if (method == L"dialog.openArchive")
+    {
+      wchar_t buf[MAX_PATH * 4];
+      buf[0] = 0;
+      OPENFILENAMEW ofn;
+      ZeroMemory(&ofn, sizeof(ofn));
+      ofn.lStructSize = sizeof(ofn);
+      ofn.hwndOwner = Hwnd;
+      ofn.lpstrFilter = L"Archives (*.zip;*.7z;*.rar;*.tar;*.gz;*.xz;*.zst)\0*.zip;*.7z;*.rar;*.tar;*.gz;*.xz;*.zst;*.bz2;*.iso;*.cab\0All Files (*.*)\0*.*\0";
+      ofn.lpstrFile = buf;
+      ofn.nMaxFile = Z7_ARRAY_SIZE(buf);
+      ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+      if (::GetOpenFileNameW(&ofn))
+      {
+        UString res = L"{\"path\":";
+        NModernJson::AppendEscapedW(res, buf);
+        res += L"}";
+        PostRpcReply(id, true, res);
+      }
+      else
+      {
+        PostRpcReply(id, true, L"{\"path\":null}");
+      }
+      return;
+    }
+
+    if (method == L"dialog.selectFolder")
+    {
+      BROWSEINFOW bi;
+      ZeroMemory(&bi, sizeof(bi));
+      bi.hwndOwner = Hwnd;
+      bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+      LPITEMIDLIST pidl = ::SHBrowseForFolderW(&bi);
+      if (pidl)
+      {
+        wchar_t pathBuf[MAX_PATH * 2];
+        pathBuf[0] = 0;
+        const BOOL ok = ::SHGetPathFromIDListW(pidl, pathBuf);
+        ::CoTaskMemFree(pidl);
+        if (ok && pathBuf[0])
+        {
+          UString res = L"{\"path\":";
+          NModernJson::AppendEscapedW(res, pathBuf);
+          res += L"}";
+          PostRpcReply(id, true, res);
+          return;
+        }
+      }
+      PostRpcReply(id, true, L"{\"path\":null}");
+      return;
+    }
+
+    if (method == L"dialog.openFiles")
+    {
+      CByteBuffer buf(sizeof(wchar_t) * 32768);
+      wchar_t *wbuf = (wchar_t *)(void *)buf;
+      wbuf[0] = 0;
+      OPENFILENAMEW ofn;
+      ZeroMemory(&ofn, sizeof(ofn));
+      ofn.lStructSize = sizeof(ofn);
+      ofn.hwndOwner = Hwnd;
+      ofn.lpstrFilter = L"All Files (*.*)\0*.*\0";
+      ofn.lpstrFile = wbuf;
+      ofn.nMaxFile = 32768;
+      ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
+      if (::GetOpenFileNameW(&ofn))
+      {
+        UString res = L"{\"paths\":[";
+        const wchar_t *p = wbuf;
+        const UString dir(p);
+        p += wcslen(p) + 1;
+        if (*p == 0)
+        {
+          NModernJson::AppendEscapedW(res, dir);
+        }
+        else
+        {
+          bool first = true;
+          while (*p)
+          {
+            if (!first) res += L",";
+            first = false;
+            UString full = dir;
+            if (!full.IsEmpty() && full.Back() != L'\\') full += L'\\';
+            full += p;
+            NModernJson::AppendEscapedW(res, full);
+            p += wcslen(p) + 1;
+          }
+        }
+        res += L"]}";
+        PostRpcReply(id, true, res);
+      }
+      else
+      {
+        PostRpcReply(id, true, L"{\"paths\":[]}");
+      }
+      return;
+    }
+
+    if (Service)
+    {
+      const NModernJson::CVal *params = root.Get(L"params");
+      NModernJson::CVal emptyObj;
+      Service->Dispatch(id, method, params ? *params : emptyObj);
+      return;
+    }
+
+    PostRpcReply(id, false, L"Unknown method");
+  }
+
+  void OnControllerCreated(HRESULT hr, ICoreWebView2Controller *ctrl)
+  {
+    if (FAILED(hr) || !ctrl) return;
+    Controller = ctrl;
+    Controller->AddRef();
+    Controller->get_CoreWebView2(&WebView);
+
+    ICoreWebView2Controller2 *ctrl2 = NULL;
+    if (SUCCEEDED(Controller->QueryInterface(IID_PPV_ARGS(&ctrl2))) && ctrl2)
+    {
+      COREWEBVIEW2_COLOR trans = { 0, 0, 0, 0 };
+      ctrl2->put_DefaultBackgroundColor(trans);
+      ctrl2->Release();
+    }
+
+    RECT rc;
+    ::GetClientRect(Hwnd, &rc);
+    Controller->put_Bounds(rc);
+
+    if (!WebView) return;
+
+    ICoreWebView2Settings *settings = NULL;
+    if (SUCCEEDED(WebView->get_Settings(&settings)) && settings)
+    {
+      settings->put_AreDefaultContextMenusEnabled(FALSE);
+      settings->put_IsStatusBarEnabled(FALSE);
+      settings->put_IsZoomControlEnabled(FALSE);
+      settings->Release();
+    }
+
+    WebView->AddWebResourceRequestedFilter(L"https://app.unlockzip.local/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    WebView->AddWebResourceRequestedFilter(L"https://icon.unlockzip.local/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+
+    EventRegistrationToken tok;
+    auto *resCb = MakeCallback2<ICoreWebView2WebResourceRequestedEventHandler,
+        ICoreWebView2 *, ICoreWebView2WebResourceRequestedEventArgs *>(
+      [this](ICoreWebView2 *s, ICoreWebView2WebResourceRequestedEventArgs *a) -> HRESULT {
+        return OnWebResourceRequested(s, a);
+      });
+    WebView->add_WebResourceRequested(resCb, &tok);
+    resCb->Release();
+
+    auto *msgCb = MakeCallback2<ICoreWebView2WebMessageReceivedEventHandler,
+        ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *>(
+      [this](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *a) -> HRESULT {
+        LPWSTR msg = NULL;
+        if (SUCCEEDED(a->get_WebMessageAsJson(&msg)) && msg)
+        {
+          HandleRpcMessage(msg);
+          ::CoTaskMemFree(msg);
+        }
+        return S_OK;
+      });
+    WebView->add_WebMessageReceived(msgCb, &tok);
+    msgCb->Release();
+
+    auto *navCb = MakeCallback2<ICoreWebView2NavigationCompletedEventHandler,
+        ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *>(
+      [this](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *) -> HRESULT {
+        NavReady = true;
+        if (!InitialPath.IsEmpty())
+        {
+          UString payload = L"{\"paths\":[";
+          NModernJson::AppendEscapedW(payload, InitialPath);
+          payload += L"]}";
+          PostEvent(L"app.filesDropped", payload);
+        }
+        return S_OK;
+      });
+    WebView->add_NavigationCompleted(navCb, &tok);
+    navCb->Release();
+
+    WebView->Navigate(L"https://app.unlockzip.local/index.html");
+  }
+
+  void InitWebView2()
+  {
+    wchar_t userData[MAX_PATH];
+    userData[0] = 0;
+    if (::SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, userData) == S_OK)
+      wcscat_s(userData, MAX_PATH, L"\\UnlockZip\\WebView2");
+
+    auto *envCb = MakeCallback2<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
+        HRESULT, ICoreWebView2Environment *>(
+      [this](HRESULT hr, ICoreWebView2Environment *env) -> HRESULT {
+        if (FAILED(hr) || !env)
+        {
+          ::MessageBoxW(Hwnd,
+            L"WebView2 Runtime is required. Please install Microsoft Edge WebView2 Runtime.",
+            L"UnlockZip", MB_ICONERROR);
+          return S_OK;
+        }
+        auto *ctrlCb = MakeCallback2<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+            HRESULT, ICoreWebView2Controller *>(
+          [this](HRESULT hr2, ICoreWebView2Controller *ctrl) -> HRESULT {
+            OnControllerCreated(hr2, ctrl);
+            return S_OK;
+          });
+        env->CreateCoreWebView2Controller(Hwnd, ctrlCb);
+        ctrlCb->Release();
+        return S_OK;
+      });
+
+    const HRESULT hr = ::CreateCoreWebView2EnvironmentWithOptions(NULL, userData[0] ? userData : NULL, NULL, envCb);
+    envCb->Release();
+    if (FAILED(hr))
+    {
+      ::MessageBoxW(Hwnd,
+        L"Failed to initialize WebView2 environment.",
+        L"UnlockZip", MB_ICONERROR);
+    }
+  }
+
+  LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
+  {
+    switch (msg)
+    {
+      case WM_NCCALCSIZE:
+      {
+        if (wParam == TRUE)
+        {
+          NCCALCSIZE_PARAMS *ncp = (NCCALCSIZE_PARAMS *)lParam;
+          if (::IsZoomed(Hwnd))
+          {
+            HMONITOR hMon = ::MonitorFromWindow(Hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi;
+            mi.cbSize = sizeof(mi);
+            if (::GetMonitorInfoW(hMon, &mi))
+              ncp->rgrc[0] = mi.rcWork;
+          }
+          return 0;
+        }
+        break;
+      }
+      case WM_NCHITTEST:
+      {
+        POINT pt = { (short)LOWORD(lParam), (short)HIWORD(lParam) };
+        RECT wr;
+        ::GetWindowRect(Hwnd, &wr);
+        const int border = 6;
+        const bool left = pt.x < wr.left + border;
+        const bool right = pt.x >= wr.right - border;
+        const bool top = pt.y < wr.top + border;
+        const bool bottom = pt.y >= wr.bottom - border;
+        if (!::IsZoomed(Hwnd))
+        {
+          if (top && left) return HTTOPLEFT;
+          if (top && right) return HTTOPRIGHT;
+          if (bottom && left) return HTBOTTOMLEFT;
+          if (bottom && right) return HTBOTTOMRIGHT;
+          if (left) return HTLEFT;
+          if (right) return HTRIGHT;
+          if (top) return HTTOP;
+          if (bottom) return HTBOTTOM;
+        }
+        return HTCLIENT;
+      }
+      case WM_SIZE:
+      {
+        if (Controller)
+        {
+          RECT rc;
+          ::GetClientRect(Hwnd, &rc);
+          Controller->put_Bounds(rc);
+        }
+        return 0;
+      }
+      case WM_DROPFILES:
+      {
+        HDROP hDrop = (HDROP)wParam;
+        const UINT count = ::DragQueryFileW(hDrop, 0xFFFFFFFF, NULL, 0);
+        if (count > 0)
+        {
+          UString payload = L"{\"paths\":[";
+          for (UINT i = 0; i < count; i++)
+          {
+            wchar_t pathBuf[MAX_PATH * 2];
+            pathBuf[0] = 0;
+            ::DragQueryFileW(hDrop, i, pathBuf, Z7_ARRAY_SIZE(pathBuf));
+            if (i > 0) payload += L",";
+            NModernJson::AppendEscapedW(payload, pathBuf);
+          }
+          payload += L"]}";
+          PostEvent(L"app.filesDropped", payload);
+        }
+        ::DragFinish(hDrop);
+        return 0;
+      }
+      case WM_COPYDATA:
+      {
+        const COPYDATASTRUCT *cds = (const COPYDATASTRUCT *)lParam;
+        if (cds && cds->dwData == kCopyDataOpenPath && cds->lpData && cds->cbData >= sizeof(wchar_t))
+        {
+          const wchar_t *p = (const wchar_t *)cds->lpData;
+          UString payload = L"{\"paths\":[";
+          NModernJson::AppendEscapedW(payload, p);
+          payload += L"]}";
+          PostEvent(L"app.filesDropped", payload);
+          if (::IsIconic(Hwnd))
+            ::ShowWindow(Hwnd, SW_RESTORE);
+          ::SetForegroundWindow(Hwnd);
+          return TRUE;
+        }
+        break;
+      }
+      case WM_APP_POST_JSON:
+      {
+        UString *json = (UString *)lParam;
+        if (json)
+        {
+          if (WebView)
+            WebView->PostWebMessageAsJson(*json);
+          delete json;
+        }
+        return 0;
+      }
+      case WM_SETTINGCHANGE:
+      {
+        ApplyMicaAndDarkMode(Hwnd, IsSystemDarkMode());
+        break;
+      }
+      case WM_DESTROY:
+      {
+        ::PostQuitMessage(0);
+        return 0;
+      }
+    }
+    return ::DefWindowProcW(Hwnd, msg, wParam, lParam);
+  }
+
+  static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+  {
+    CModernHostWindow *self = NULL;
+    if (msg == WM_NCCREATE)
+    {
+      const CREATESTRUCTW *cs = (const CREATESTRUCTW *)lParam;
+      self = (CModernHostWindow *)cs->lpCreateParams;
+      self->Hwnd = hwnd;
+      ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)self);
+    }
+    else
+    {
+      self = (CModernHostWindow *)::GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    }
+    if (self)
+      return self->HandleMessage(msg, wParam, lParam);
+    return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+  }
+};
+
+} // namespace
+
+int RunModernApp(HINSTANCE hInstance, const UString &initialPath, int nCmdShow)
+{
+  HWND existing = ::FindWindowW(kWndClass, NULL);
+  if (existing)
+  {
+    if (!initialPath.IsEmpty())
+    {
+      COPYDATASTRUCT cds;
+      cds.dwData = kCopyDataOpenPath;
+      cds.cbData = (DWORD)((initialPath.Len() + 1) * sizeof(wchar_t));
+      cds.lpData = (PVOID)(const wchar_t *)initialPath;
+      ::SendMessageW(existing, WM_COPYDATA, 0, (LPARAM)&cds);
+    }
+    else
+    {
+      if (::IsIconic(existing))
+        ::ShowWindow(existing, SW_RESTORE);
+      ::SetForegroundWindow(existing);
+    }
+    return 0;
+  }
+
+  Gdiplus::GdiplusStartupInput gdipInput;
+  ULONG_PTR gdipToken = 0;
+  Gdiplus::GdiplusStartup(&gdipToken, &gdipInput, NULL);
+
+  WNDCLASSEXW wc;
+  ZeroMemory(&wc, sizeof(wc));
+  wc.cbSize = sizeof(wc);
+  wc.style = CS_HREDRAW | CS_VREDRAW;
+  wc.lpfnWndProc = CModernHostWindow::StaticWndProc;
+  wc.hInstance = hInstance;
+  wc.hIcon = ::LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_ICON));
+  wc.hCursor = ::LoadCursorW(NULL, IDC_ARROW);
+  wc.lpszClassName = kWndClass;
+  ::RegisterClassExW(&wc);
+
+  CModernHostWindow host(hInstance, initialPath);
+
+  const int w = 960;
+  const int h = 640;
+  const int sx = ::GetSystemMetrics(SM_CXSCREEN);
+  const int sy = ::GetSystemMetrics(SM_CYSCREEN);
+  const int x = (sx > w) ? (sx - w) / 2 : 0;
+  const int y = (sy > h) ? (sy - h) / 2 : 0;
+
+  HWND hwnd = ::CreateWindowExW(
+      WS_EX_APPWINDOW,
+      kWndClass,
+      L"UnlockZip",
+      WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+      x, y, w, h,
+      NULL, NULL, hInstance, &host);
+
+  if (!hwnd)
+  {
+    if (gdipToken) Gdiplus::GdiplusShutdown(gdipToken);
+    return 1;
+  }
+
+  ApplyMicaAndDarkMode(hwnd, IsSystemDarkMode());
+  ::DragAcceptFiles(hwnd, TRUE);
+  ::ShowWindow(hwnd, nCmdShow ? nCmdShow : SW_SHOWNORMAL);
+  ::UpdateWindow(hwnd);
+
+  host.InitWebView2();
+
+  MSG msg;
+  while (::GetMessageW(&msg, NULL, 0, 0))
+  {
+    ::TranslateMessage(&msg);
+    ::DispatchMessageW(&msg);
+  }
+
+  if (gdipToken)
+    Gdiplus::GdiplusShutdown(gdipToken);
+  return (int)msg.wParam;
+}
+
+} // namespace NModernApp

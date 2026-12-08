@@ -13,10 +13,10 @@ namespace NAutoUpdate {
 namespace {
 
 const wchar_t * const kRegKeyPath = L"Software\\7-Zip-Zstandard\\UnlockZip";
-const unsigned kCurMajor = 2;
-const unsigned kCurMinor = 3;
+const unsigned kCurMajor = 3;
+const unsigned kCurMinor = 0;
 const unsigned kCurPatch = 0;
-const wchar_t * const kCurVersionStr = L"v2.3.0";
+const wchar_t * const kCurVersionStr = L"v3.0.0";
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
@@ -403,6 +403,103 @@ DWORD WINAPI UpdateCheckThread(LPVOID param)
   return 0;
 }
 
+static void PerformUpdateCheckCore(bool &fetchOk, bool &hasUpdate, UString &latestTag, UString &downloadUrl)
+{
+  fetchOk = false;
+  hasUpdate = false;
+  latestTag.Empty();
+  downloadUrl.Empty();
+
+  CWinHttpApi api;
+  if (!api.Load())
+    return;
+
+  AString json, tag;
+  if (HttpGetToBuffer(api, kApiHost, INTERNET_DEFAULT_HTTPS_PORT, kApiPath, true,
+      L"Accept: application/vnd.github+json\r\n", json, 512 * 1024))
+  {
+    ExtractJsonStringField(json, "tag_name", tag);
+  }
+  if (tag.IsEmpty())
+  {
+    AString html;
+    if (HttpGetToBuffer(api, L"github.com", INTERNET_DEFAULT_HTTPS_PORT,
+        L"/Xitaoyou/7-Zip-ZS-PwFree/releases/latest", true, NULL, html, 1024 * 1024))
+    {
+      const char *marker = "/Xitaoyou/7-Zip-ZS-PwFree/releases/tag/";
+      int p = html.Find(marker);
+      if (p >= 0)
+      {
+        p += (int)strlen(marker);
+        int end = p;
+        while (end < (int)html.Len() && html[end] != '"' && html[end] != '\'' && html[end] != '<' && html[end] != '?')
+          end++;
+        if (end > p)
+          tag.SetFrom(html.Ptr((unsigned)p), (unsigned)(end - p));
+      }
+    }
+  }
+  if (tag.IsEmpty())
+    return;
+
+  fetchOk = true;
+  for (unsigned i = 0; i < tag.Len(); i++)
+    latestTag += (wchar_t)(Byte)tag[i];
+
+  unsigned maj = 0, min = 0, pat = 0;
+  if (ParseVersionTuple(tag, maj, min, pat) && IsNewerVersion(maj, min, pat))
+  {
+    hasUpdate = true;
+    int searchPos = 0;
+    for (;;)
+    {
+      AString url;
+      const int foundPos = json.Find("\"browser_download_url\"", (unsigned)searchPos);
+      if (foundPos < 0)
+        break;
+      if (ExtractJsonStringField(json, "browser_download_url", url, foundPos))
+      {
+        if (url.Find("setup.exe") >= 0)
+        {
+          for (unsigned i = 0; i < url.Len(); i++)
+            downloadUrl += (wchar_t)(Byte)url[i];
+          break;
+        }
+      }
+      searchPos = foundPos + 20;
+    }
+    if (downloadUrl.IsEmpty())
+    {
+      downloadUrl = L"https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases/download/";
+      downloadUrl += latestTag;
+      downloadUrl += L"/UnlockZip-x64-setup.exe";
+    }
+  }
+}
+
+static bool DownloadAndRunCore(const UString &downloadUrl)
+{
+  if (!downloadUrl.IsEmpty())
+  {
+    wchar_t tempDir[MAX_PATH];
+    if (::GetTempPathW(MAX_PATH, tempDir) > 0)
+    {
+      UString setupPath(tempDir);
+      setupPath += L"UnlockZip-setup-update.exe";
+      CWinHttpApi api;
+      if (api.Load() && HttpDownloadFile(api, downloadUrl, setupPath))
+      {
+        if ((INT_PTR)::ShellExecuteW(NULL, L"open", setupPath, NULL, NULL, SW_SHOWNORMAL) > 32)
+          return true;
+      }
+    }
+  }
+  ::ShellExecuteW(NULL, L"open",
+      L"https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases/latest",
+      NULL, NULL, SW_SHOWNORMAL);
+  return false;
+}
+
 } // namespace
 
 bool IsAutoUpdateEnabled()
@@ -549,6 +646,17 @@ void HandleUpdateCheckResult(HWND hwndParent, LPARAM lParam)
   }
 
   delete res;
+}
+
+void CheckUpdateSync(CUpdateCheckInfo &info)
+{
+  info.CurrentVersion = kCurVersionStr;
+  PerformUpdateCheckCore(info.FetchOk, info.HasUpdate, info.LatestVersion, info.DownloadUrl);
+}
+
+bool DownloadAndRunUpdate(const UString &downloadUrl)
+{
+  return DownloadAndRunCore(downloadUrl);
 }
 
 } // namespace NAutoUpdate

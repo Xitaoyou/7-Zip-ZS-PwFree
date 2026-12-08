@@ -12,6 +12,7 @@ OBJS = \
   $(CONSOLE_OBJS) \
   $(EXPLORER_OBJS) \
   $(FM_OBJS) \
+  $(MODERN_OBJS) \
   $(GUI_OBJS) \
   $(AR_COMMON_OBJS) \
   $(AR_OBJS) \
@@ -180,6 +181,11 @@ $(FM_OBJS): ../../UI/FileManager/$(*B).cpp
 	$(COMPL)
 !ENDIF
 
+!IFDEF MODERN_OBJS
+$(MODERN_OBJS): ../../UI/Modern/$(*B).cpp
+	$(COMPL)
+!ENDIF
+
 !IFDEF GUI_OBJS
 $(GUI_OBJS): ../../UI/GUI/$(*B).cpp
 	$(COMPL)
@@ -255,6 +261,8 @@ $(PWFREE_OBJS): ../../UI/Common/PwFree/$(*B).cpp
 {../../UI/Explorer}.cpp{$O}.obj::
 	$(COMPLB)
 {../../UI/FileManager}.cpp{$O}.obj::
+	$(COMPLB)
+{../../UI/Modern}.cpp{$O}.obj::
 	$(COMPLB)
 {../../UI/GUI}.cpp{$O}.obj::
 	$(COMPLB)

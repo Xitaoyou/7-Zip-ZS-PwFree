@@ -1,6 +1,7 @@
 #include "../../MyVersionInfo.rc"
 #include "../../GuiCommon.rc"
 #include "resource.h"
+#include "../Modern/ModernUiRes.h"
 
 MY_VERSION_INFO_APP("UnlockZip Archive Manager", "7zFM")
 
@@ -173,6 +174,7 @@ END
 
 
 IDI_ICON  ICON  "../../UI/FileManager/FM.ico"
+IDR_MODERN_UI_HTML  RCDATA  "../../../../frontend/dist/index.html"
 
 #ifndef UNDER_CE
 1  24  MOVEABLE PURE   "../../UI/FileManager/7zFM.exe.manifest"

@@ -1,0 +1,6 @@
+#ifndef ZIP7_INC_MODERN_UI_RES_H
+#define ZIP7_INC_MODERN_UI_RES_H
+
+#define IDR_MODERN_UI_HTML 9501
+
+#endif

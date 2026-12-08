@@ -20,6 +20,19 @@ void StartUpdateCheckAsync(HWND hwndNotify, bool manualCheck);
 // Handles kMsgUpdateCheckResult on the UI thread (frees lParam).
 void HandleUpdateCheckResult(HWND hwndParent, LPARAM lParam);
 
+struct CUpdateCheckInfo
+{
+  bool FetchOk;
+  bool HasUpdate;
+  UString CurrentVersion;
+  UString LatestVersion;
+  UString DownloadUrl;
+  CUpdateCheckInfo(): FetchOk(false), HasUpdate(false) {}
+};
+
+void CheckUpdateSync(CUpdateCheckInfo &info);
+bool DownloadAndRunUpdate(const UString &downloadUrl);
+
 } // namespace NAutoUpdate
 
 #endif
