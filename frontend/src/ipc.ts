@@ -27,6 +27,13 @@ export interface VaultEntry {
   note: string;
 }
 
+export interface AssocFormat {
+  ext: string;
+  associated: boolean;
+  common: boolean;
+  color: string;
+}
+
 export interface ProgressEvent {
   taskId: string;
   phase: string;

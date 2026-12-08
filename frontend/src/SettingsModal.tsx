@@ -1,16 +1,16 @@
 import { useEffect, useState } from 'react'
 import {
-  CheckCircle2, Copy, Eye, EyeOff, FolderArchive, KeyRound,
+  CheckCircle2, Copy, ExternalLink, Eye, EyeOff, FileType2, FolderArchive, KeyRound,
   MousePointerClick, Plus, RefreshCw, Shield, SlidersHorizontal, Trash2, Upload, X
 } from 'lucide-react'
-import { ipcCall, type AppSettings, type VaultEntry } from './ipc'
+import { ipcCall, type AppSettings, type AssocFormat, type VaultEntry } from './ipc'
 
 interface Props {
   onClose: () => void
   onSettingsChanged: (cfg: AppSettings) => void
 }
 
-type TabKey = 'general' | 'vault' | 'context' | 'pwfree' | 'about'
+type TabKey = 'general' | 'assoc' | 'vault' | 'context' | 'pwfree' | 'about'
 
 export function SettingsModal({ onClose, onSettingsChanged }: Props) {
   const [tab, setTab] = useState<TabKey>('general')
@@ -29,16 +29,41 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
   const [importText, setImportText] = useState('')
   const [vaultMsg, setVaultMsg] = useState('')
 
+  // File Associations state
+  const [assocList, setAssocList] = useState<AssocFormat[]>([])
+  const [assocMsg, setAssocMsg] = useState('')
+  const [assocBusy, setAssocBusy] = useState(false)
+
   const reloadVault = () => {
     ipcCall<{ entries: VaultEntry[] }>('vault.list')
       .then((r) => setVault(r.entries || []))
       .catch(() => {})
   }
 
+  const reloadAssoc = () => {
+    ipcCall<{ formats: AssocFormat[] }>('assoc.get')
+      .then((r) => setAssocList(r.formats || []))
+      .catch(() => {})
+  }
+
   useEffect(() => {
     ipcCall<AppSettings>('settings.get').then(setCfg).catch(() => {})
     reloadVault()
+    reloadAssoc()
   }, [])
+
+  const applyAssoc = async (nextExts: string[], label: string) => {
+    setAssocBusy(true)
+    try {
+      await ipcCall('assoc.set', { extensions: nextExts })
+      setAssocList((prev) => prev.map((f) => ({ ...f, associated: nextExts.includes(f.ext) })))
+      setAssocMsg(label)
+    } catch {
+      setAssocMsg('设置文件关联失败')
+    } finally {
+      setAssocBusy(false)
+    }
+  }
 
   const save = (next: AppSettings) => {
     setCfg(next)
@@ -124,6 +149,7 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
 
   const tabs: { key: TabKey; label: string; icon: typeof SlidersHorizontal }[] = [
     { key: 'general', label: '常规与解压', icon: SlidersHorizontal },
+    { key: 'assoc', label: '文件关联', icon: FileType2 },
     { key: 'vault', label: '常用密码本', icon: KeyRound },
     { key: 'context', label: '右键菜单', icon: MousePointerClick },
     { key: 'pwfree', label: '智能解密', icon: Shield },
@@ -240,6 +266,82 @@ export function SettingsModal({ onClose, onSettingsChanged }: Props) {
                           className="h-4 w-4 accent-blue-600"
                         />
                       </label>
+                    </div>
+                  </div>
+                )}
+
+                {tab === 'assoc' && (
+                  <div className="space-y-4">
+                    <div>
+                      <div className="text-xs font-semibold">设为默认解压软件 & 分格式专属图标</div>
+                      <div className="mt-0.5 text-[11px] text-neutral-400">
+                        每种压缩格式将自动应用专属彩色现代图标（免管理员权限，立即刷新资源管理器）
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        disabled={assocBusy}
+                        onClick={() => applyAssoc(assocList.filter((f) => f.common).map((f) => f.ext), '已设为常用 12 种格式默认解压并刷新图标')}
+                        className="rounded-xl bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
+                      >
+                        设为常用格式默认（推荐）
+                      </button>
+                      <button
+                        disabled={assocBusy}
+                        onClick={() => applyAssoc(assocList.map((f) => f.ext), '已关联全部压缩格式并刷新图标')}
+                        className="rounded-xl bg-black/[0.05] px-3 py-1.5 text-xs font-medium text-neutral-700 transition hover:bg-black/[0.09] dark:bg-white/[0.07] dark:text-neutral-200 dark:hover:bg-white/[0.12]"
+                      >
+                        全选
+                      </button>
+                      <button
+                        disabled={assocBusy}
+                        onClick={() => applyAssoc([], '已取消 UnlockZip 文件关联')}
+                        className="rounded-xl px-2.5 py-1.5 text-xs text-neutral-500 transition hover:bg-black/[0.05] dark:hover:bg-white/[0.07]"
+                      >
+                        取消关联
+                      </button>
+                      <button
+                        onClick={() => ipcCall('assoc.openWindowsDefaultApps').catch(() => {})}
+                        className="ml-auto inline-flex items-center gap-1 rounded-xl border border-black/10 px-2.5 py-1.5 text-[11px] text-neutral-600 transition hover:bg-black/[0.04] dark:border-white/10 dark:text-neutral-300 dark:hover:bg-white/[0.06]"
+                        title="在 Windows 11 系统默认应用中确认"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        系统默认应用
+                      </button>
+                    </div>
+
+                    {assocMsg && (
+                      <div className="flex items-center gap-1.5 rounded-lg bg-blue-500/10 px-3 py-1.5 text-xs text-blue-600 dark:text-blue-400">
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        {assocMsg}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-4 gap-2 sm:grid-cols-5">
+                      {assocList.map((f) => (
+                        <button
+                          key={f.ext}
+                          disabled={assocBusy}
+                          onClick={() => {
+                            const next = f.associated
+                              ? assocList.filter((x) => x.associated && x.ext !== f.ext).map((x) => x.ext)
+                              : [...assocList.filter((x) => x.associated).map((x) => x.ext), f.ext]
+                            applyAssoc(next, `已${f.associated ? '取消' : '关联'} .${f.ext} 专属图标`)
+                          }}
+                          className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-2 text-left text-xs transition ${
+                            f.associated
+                              ? 'border-blue-500/60 bg-blue-500/[0.08] font-medium text-neutral-900 dark:text-white'
+                              : 'border-black/[0.07] bg-neutral-50/70 text-neutral-500 hover:border-black/15 dark:border-white/[0.08] dark:bg-neutral-800/40 dark:text-neutral-400'
+                          }`}
+                        >
+                          <span
+                            className="inline-block h-2.5 w-2.5 shrink-0 rounded-sm"
+                            style={{ backgroundColor: f.color }}
+                          />
+                          <span className="truncate uppercase">.{f.ext}</span>
+                        </button>
+                      ))}
                     </div>
                   </div>
                 )}

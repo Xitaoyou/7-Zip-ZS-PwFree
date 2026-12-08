@@ -159,6 +159,190 @@ static void WriteRegBool(const wchar_t *name, bool v)
   }
 }
 
+struct CAssocFormatDef
+{
+  const wchar_t *Ext;
+  int IconIndex; // 0-based index inside 7z.dll (Format7zF/resource.rc)
+  bool IsCommon;
+  const wchar_t *Color;
+};
+
+static const CAssocFormatDef kAssocFormats[] = {
+  { L"zip",  1,  true,  L"#0072F5" },
+  { L"7z",   0,  true,  L"#4F46E5" },
+  { L"rar",  3,  true,  L"#E11D48" },
+  { L"tar",  13, true,  L"#EA580C" },
+  { L"gz",   14, true,  L"#D97706" },
+  { L"tgz",  14, true,  L"#D97706" },
+  { L"xz",   23, true,  L"#C2410C" },
+  { L"bz2",  2,  true,  L"#B45309" },
+  { L"zst",  25, true,  L"#059669" },
+  { L"lz4",  26, true,  L"#0D9488" },
+  { L"iso",  8,  true,  L"#475569" },
+  { L"001",  9,  true,  L"#4F46E5" },
+  { L"txz",  23, false, L"#C2410C" },
+  { L"tbz2", 2,  false, L"#B45309" },
+  { L"tzst", 25, false, L"#059669" },
+  { L"lz5",  27, false, L"#0D9488" },
+  { L"br",   32, false, L"#0891B2" },
+  { L"wim",  15, false, L"#334155" },
+  { L"cab",  7,  false, L"#0284C7" },
+  { L"arj",  4,  false, L"#2563EB" },
+  { L"lzh",  6,  false, L"#2563EB" },
+  { L"deb",  11, false, L"#BE123C" },
+  { L"rpm",  10, false, L"#B91C1C" },
+  { L"dmg",  17, false, L"#475569" },
+  { L"vhd",  20, false, L"#334155" }
+};
+
+static void WriteHkcuStr(const wchar_t *subKey, const wchar_t *valName, const UString &val)
+{
+  HKEY hKey = NULL;
+  if (::RegCreateKeyExW(HKEY_CURRENT_USER, subKey, 0, NULL,
+      REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS)
+  {
+    ::RegSetValueExW(hKey, valName, 0, REG_SZ,
+        (const BYTE *)(const wchar_t *)val, (DWORD)((val.Len() + 1) * sizeof(wchar_t)));
+    ::RegCloseKey(hKey);
+  }
+}
+
+static bool ReadHkcuStr(const wchar_t *subKey, const wchar_t *valName, UString &out)
+{
+  out.Empty();
+  HKEY hKey = NULL;
+  if (::RegOpenKeyExW(HKEY_CURRENT_USER, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS)
+    return false;
+  wchar_t buf[256];
+  DWORD sz = sizeof(buf), type = 0;
+  const LONG r = ::RegQueryValueExW(hKey, valName, NULL, &type, (LPBYTE)buf, &sz);
+  ::RegCloseKey(hKey);
+  if (r == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ))
+  {
+    buf[255] = 0;
+    out = buf;
+    return true;
+  }
+  return false;
+}
+
+static UString GetModuleDirWithSlash()
+{
+  wchar_t buf[MAX_PATH * 2];
+  buf[0] = 0;
+  ::GetModuleFileNameW(NULL, buf, Z7_ARRAY_SIZE(buf));
+  UString p(buf);
+  const int slash = p.ReverseFind_PathSepar();
+  if (slash >= 0)
+    p.DeleteFrom((unsigned)(slash + 1));
+  return p;
+}
+
+static void RegisterUnlockZipCapabilities()
+{
+  WriteHkcuStr(L"Software\\UnlockZip\\Capabilities", L"ApplicationName", L"UnlockZip");
+  WriteHkcuStr(L"Software\\UnlockZip\\Capabilities", L"ApplicationDescription", L"Modern Archive Manager & Auto-Unlock");
+  for (unsigned i = 0; i < Z7_ARRAY_SIZE(kAssocFormats); i++)
+  {
+    UString dotExt = L".";
+    dotExt += kAssocFormats[i].Ext;
+    UString progId = L"UnlockZip.";
+    progId += kAssocFormats[i].Ext;
+    WriteHkcuStr(L"Software\\UnlockZip\\Capabilities\\FileAssociations", dotExt, progId);
+  }
+  WriteHkcuStr(L"Software\\RegisteredApplications", L"UnlockZip", L"Software\\UnlockZip\\Capabilities");
+}
+
+static bool IsExtAssociated(const wchar_t *ext)
+{
+  UString key = L"Software\\Classes\\.";
+  key += ext;
+  UString cur;
+  if (!ReadHkcuStr(key, NULL, cur))
+    return false;
+  UString expected = L"UnlockZip.";
+  expected += ext;
+  return cur.IsEqualTo_NoCase(expected);
+}
+
+static void ApplyFileAssociations(const UStringVector &selectedExts)
+{
+  const UString dir = GetModuleDirWithSlash();
+  const UString fmExe = dir + L"7zFM.exe";
+  const UString dllPath = dir + L"7z.dll";
+  const bool hasDll = (::GetFileAttributesW(dllPath) != INVALID_FILE_ATTRIBUTES);
+
+  RegisterUnlockZipCapabilities();
+
+  for (unsigned i = 0; i < Z7_ARRAY_SIZE(kAssocFormats); i++)
+  {
+    const CAssocFormatDef &f = kAssocFormats[i];
+    bool want = false;
+    for (unsigned j = 0; j < selectedExts.Size(); j++)
+    {
+      if (selectedExts[j].IsEqualTo_NoCase(f.Ext))
+      {
+        want = true;
+        break;
+      }
+    }
+
+    UString progId = L"UnlockZip.";
+    progId += f.Ext;
+    UString extKey = L"Software\\Classes\\.";
+    extKey += f.Ext;
+    UString progKey = L"Software\\Classes\\";
+    progKey += progId;
+
+    if (want)
+    {
+      UString upperExt;
+      for (const wchar_t *p = f.Ext; *p; p++)
+        upperExt += (*p >= L'a' && *p <= L'z') ? (wchar_t)(*p - L'a' + L'A') : *p;
+      UString friendly = L"UnlockZip ";
+      friendly += upperExt;
+      friendly += L" Archive";
+      WriteHkcuStr(progKey, NULL, friendly);
+
+      UString iconVal;
+      if (hasDll)
+      {
+        iconVal = dllPath;
+        iconVal += L",";
+        iconVal += NModernJson::Int64ToW(f.IconIndex);
+      }
+      else
+      {
+        iconVal = fmExe + L",0";
+      }
+      WriteHkcuStr(progKey + L"\\DefaultIcon", NULL, iconVal);
+
+      UString cmd = L"\"";
+      cmd += fmExe;
+      cmd += L"\" \"%1\"";
+      WriteHkcuStr(progKey + L"\\shell\\open\\command", NULL, cmd);
+
+      WriteHkcuStr(extKey, NULL, progId);
+      WriteHkcuStr(extKey + L"\\OpenWithProgids", progId, L"");
+    }
+    else
+    {
+      UString cur;
+      if (ReadHkcuStr(extKey, NULL, cur) && cur.IsEqualTo_NoCase(progId))
+      {
+        HKEY hKey = NULL;
+        if (::RegOpenKeyExW(HKEY_CURRENT_USER, extKey, 0, KEY_WRITE, &hKey) == ERROR_SUCCESS)
+        {
+          ::RegDeleteValueW(hKey, NULL);
+          ::RegCloseKey(hKey);
+        }
+      }
+    }
+  }
+
+  ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+}
+
 static bool IsAsciiDigits(const wchar_t *s, unsigned len)
 {
   if (len == 0) return false;
@@ -1699,7 +1883,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     res += cmi.MenuIcons.Val ? L"true" : L"false";
     res += L",\"contextMenuCascaded\":";
     res += cmi.Cascaded.Val ? L"true" : L"false";
-    res += L",\"version\":\"v3.1.0\"}";
+    res += L",\"version\":\"v3.1.1\"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
   }
@@ -1758,6 +1942,49 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
       cmi.Save();
     }
 
+    _impl->Sink->SendRpcReply(id, true, L"{\"ok\":true}");
+    return;
+  }
+
+  if (method == L"assoc.get")
+  {
+    UString res = L"{\"formats\":[";
+    for (unsigned i = 0; i < Z7_ARRAY_SIZE(kAssocFormats); i++)
+    {
+      if (i > 0) res += L",";
+      res += L"{\"ext\":";
+      NModernJson::AppendEscapedW(res, kAssocFormats[i].Ext);
+      res += L",\"associated\":";
+      res += IsExtAssociated(kAssocFormats[i].Ext) ? L"true" : L"false";
+      res += L",\"common\":";
+      res += kAssocFormats[i].IsCommon ? L"true" : L"false";
+      res += L",\"color\":";
+      NModernJson::AppendEscapedW(res, kAssocFormats[i].Color);
+      res += L"}";
+    }
+    res += L"]}";
+    _impl->Sink->SendRpcReply(id, true, res);
+    return;
+  }
+
+  if (method == L"assoc.set")
+  {
+    UStringVector exts;
+    const NModernJson::CVal *arr = params.Get(L"extensions");
+    if (arr && arr->Type == NModernJson::kArray)
+    {
+      for (unsigned i = 0; i < arr->Arr.Size(); i++)
+        if (arr->Arr[i].Type == NModernJson::kString)
+          exts.Add(arr->Arr[i].StrVal);
+    }
+    ApplyFileAssociations(exts);
+    _impl->Sink->SendRpcReply(id, true, L"{\"ok\":true}");
+    return;
+  }
+
+  if (method == L"assoc.openWindowsDefaultApps")
+  {
+    ::ShellExecuteW(NULL, L"open", L"ms-settings:defaultapps", NULL, NULL, SW_SHOWNORMAL);
     _impl->Sink->SendRpcReply(id, true, L"{\"ok\":true}");
     return;
   }
