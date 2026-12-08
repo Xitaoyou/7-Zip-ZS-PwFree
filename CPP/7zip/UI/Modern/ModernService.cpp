@@ -1220,7 +1220,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     res += pwLocal ? L"true" : L"false";
     res += L",\"contextMenuCascaded\":";
     res += cmi.Cascaded.Val ? L"true" : L"false";
-    res += L",\"version\":\"v3.0.0\"}";
+    res += L",\"version\":\"v3.0.1\"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
   }

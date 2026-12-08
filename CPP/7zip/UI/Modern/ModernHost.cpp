@@ -453,7 +453,7 @@ public:
     }
     if (method == L"app.ping")
     {
-      PostRpcReply(id, true, L"{\"version\":\"v3.0.0\"}");
+      PostRpcReply(id, true, L"{\"version\":\"v3.0.1\"}");
       return;
     }
     if (method == L"dialog.openArchive")

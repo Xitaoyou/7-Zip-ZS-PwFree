@@ -28,6 +28,7 @@ struct CKV
 {
   UString Key;
   CVal *Val;
+  CKV(): Val(NULL) {}
 };
 
 struct CVal
@@ -38,7 +39,7 @@ struct CVal
   Int64 IntVal;
   UString StrVal;
   CObjectVector<CVal> Arr;
-  CRecordVector<CKV> Obj;
+  CObjectVector<CKV> Obj;
 
   CVal(): Type(kNull), BoolVal(false), NumVal(0.0), IntVal(0) {}
   ~CVal() { Clear(); }
@@ -227,10 +228,9 @@ public:
         _p++;
         CVal *val = new CVal();
         if (!ParseValue(*val)) { delete val; return false; }
-        CKV kv;
+        CKV &kv = out.Obj.AddNew();
         kv.Key = key;
         kv.Val = val;
-        out.Obj.Add(kv);
         SkipWs();
         if (_p >= _end) return false;
         if (*_p == L'}') { _p++; return true; }

@@ -3,7 +3,7 @@ import { Lock } from 'lucide-react'
 import type { ArchiveEntry } from './ipc'
 
 function formatBytes(bytes: number, isDir: boolean): string {
-  if (isDir) return '文件夹'
+  if (isDir) return '—'
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
@@ -39,57 +39,62 @@ export function VirtualArchiveList({ items, canGoUp, onGoUp, onOpenDir }: Props)
   }
 
   return (
-    <div
-      ref={containerRef}
-      onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
-      className="relative flex-1 overflow-y-auto px-3 pb-2"
-    >
-      <div style={{ height: totalRows * ROW_H, position: 'relative' }}>
-        {visibleRows.map((row) => {
-          const top = row.rowIndex * ROW_H
-          if (row.isUp) {
+    <div className="flex min-h-0 flex-1 flex-col">
+      {/* Subtle table header */}
+      <div className="flex h-8 shrink-0 items-center justify-between border-b border-black/[0.05] px-6 text-[11px] font-medium text-neutral-400 dark:border-white/[0.06] dark:text-neutral-500">
+        <span>名称</span>
+        <div className="flex items-center gap-6">
+          <span className="w-24 text-right">大小</span>
+          <span className="hidden w-32 text-right sm:inline">修改时间</span>
+        </div>
+      </div>
+
+      <div
+        ref={containerRef}
+        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        className="relative flex-1 overflow-y-auto px-3 py-1"
+      >
+        <div style={{ height: totalRows * ROW_H, position: 'relative' }}>
+          {visibleRows.map((row) => {
+            const top = row.rowIndex * ROW_H
+            if (row.isUp) {
+              return (
+                <div
+                  key={row.key}
+                  onClick={onGoUp}
+                  style={{ top, height: ROW_H }}
+                  className="absolute left-0 right-0 flex cursor-pointer items-center gap-3 rounded-lg px-3 text-[13px] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                >
+                  <img src="https://icon.unlockzip.local/__dir__" alt="" className="h-4 w-4 shrink-0" />
+                  <span className="text-neutral-500 dark:text-neutral-400">..</span>
+                </div>
+              )
+            }
+            const it = row.item!
             return (
               <div
                 key={row.key}
-                onDoubleClick={onGoUp}
-                onClick={onGoUp}
+                onClick={() => { if (it.isDir) onOpenDir(it.fullPath) }}
                 style={{ top, height: ROW_H }}
-                className="absolute left-0 right-0 flex cursor-pointer items-center gap-3 rounded-lg px-3 text-sm hover:bg-black/5 dark:hover:bg-white/10"
+                className="absolute left-0 right-0 flex cursor-pointer items-center justify-between rounded-lg px-3 text-[13px] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
               >
-                <img src="https://icon.unlockzip.local/__dir__" alt="" className="h-4 w-4 shrink-0" />
-                <span className="font-medium text-slate-600 dark:text-zinc-300">.. (返回上一级)</span>
+                <div className="flex min-w-0 flex-1 items-center gap-3 pr-4">
+                  <img
+                    src={`https://icon.unlockzip.local/${encodeURIComponent(it.ext || '__file__')}`}
+                    alt=""
+                    className="h-4 w-4 shrink-0"
+                  />
+                  <span className="truncate">{it.name}</span>
+                  {it.encrypted && <Lock className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
+                </div>
+                <div className="flex shrink-0 items-center gap-6 text-xs text-neutral-400 dark:text-neutral-500">
+                  <span className="w-24 text-right tabular-nums">{formatBytes(it.size, it.isDir)}</span>
+                  <span className="hidden w-32 text-right tabular-nums sm:inline">{it.mtime || '—'}</span>
+                </div>
               </div>
             )
-          }
-          const it = row.item!
-          return (
-            <div
-              key={row.key}
-              onDoubleClick={() => {
-                if (it.isDir) onOpenDir(it.fullPath)
-              }}
-              onClick={() => {
-                if (it.isDir) onOpenDir(it.fullPath)
-              }}
-              style={{ top, height: ROW_H }}
-              className="absolute left-0 right-0 flex cursor-pointer items-center justify-between rounded-lg px-3 text-sm transition-colors hover:bg-blue-500/10"
-            >
-              <div className="flex min-w-0 flex-1 items-center gap-3 pr-4">
-                <img
-                  src={`https://icon.unlockzip.local/${encodeURIComponent(it.ext || '__file__')}`}
-                  alt=""
-                  className="h-4 w-4 shrink-0"
-                />
-                <span className="truncate font-normal">{it.name}</span>
-                {it.encrypted && <Lock className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
-              </div>
-              <div className="flex shrink-0 items-center gap-6 text-xs text-slate-500 dark:text-zinc-400">
-                <span className="w-24 text-right tabular-nums">{formatBytes(it.size, it.isDir)}</span>
-                <span className="hidden w-32 text-right tabular-nums sm:inline">{it.mtime || '-'}</span>
-              </div>
-            </div>
-          )
-        })}
+          })}
+        </div>
       </div>
     </div>
   )
