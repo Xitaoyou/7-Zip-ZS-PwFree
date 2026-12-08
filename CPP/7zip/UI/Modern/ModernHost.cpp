@@ -31,6 +31,9 @@
 #ifndef DWMSBT_MAINWINDOW
 #define DWMSBT_MAINWINDOW 2
 #endif
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
 
 namespace NModernApp {
 
@@ -451,9 +454,31 @@ public:
       if (id) PostRpcReply(id, true, L"{}");
       return;
     }
+    if (method == L"window.setTheme")
+    {
+      const NModernJson::CVal *params = root.Get(L"params");
+      const UString t = params ? params->GetStr(L"theme", L"system") : UString(L"system");
+      const bool dark = (t == L"dark") ? true : ((t == L"light") ? false : IsSystemDarkMode());
+      ApplyMicaAndDarkMode(Hwnd, dark);
+      if (id) PostRpcReply(id, true, L"{}");
+      return;
+    }
     if (method == L"app.ping")
     {
-      PostRpcReply(id, true, L"{\"version\":\"v3.0.1\"}");
+      PostRpcReply(id, true, L"{\"version\":\"v3.0.2\"}");
+      return;
+    }
+    if (method == L"app.takeInitialPath")
+    {
+      UString p = InitialPath;
+      InitialPath.Empty();
+      UString res = L"{\"path\":";
+      if (!p.IsEmpty())
+        NModernJson::AppendEscapedW(res, p);
+      else
+        res += L"null";
+      res += L"}";
+      PostRpcReply(id, true, res);
       return;
     }
     if (method == L"dialog.openArchive")
@@ -581,6 +606,14 @@ public:
       ctrl2->Release();
     }
 
+    // Let OS file drag-and-drop reach our Win32 WM_DROPFILES handler directly
+    ICoreWebView2Controller4 *ctrl4 = NULL;
+    if (SUCCEEDED(Controller->QueryInterface(IID_PPV_ARGS(&ctrl4))) && ctrl4)
+    {
+      ctrl4->put_AllowExternalDrop(FALSE);
+      ctrl4->Release();
+    }
+
     RECT rc;
     ::GetClientRect(Hwnd, &rc);
     Controller->put_Bounds(rc);
@@ -626,13 +659,6 @@ public:
         ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *>(
       [this](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *) -> HRESULT {
         NavReady = true;
-        if (!InitialPath.IsEmpty())
-        {
-          UString payload = L"{\"paths\":[";
-          NModernJson::AppendEscapedW(payload, InitialPath);
-          payload += L"]}";
-          PostEvent(L"app.filesDropped", payload);
-        }
         return S_OK;
       });
     WebView->add_NavigationCompleted(navCb, &tok);
@@ -683,6 +709,16 @@ public:
   {
     switch (msg)
     {
+      case WM_GETMINMAXINFO:
+      {
+        MINMAXINFO *mmi = (MINMAXINFO *)lParam;
+        if (mmi)
+        {
+          mmi->ptMinTrackSize.x = 680;
+          mmi->ptMinTrackSize.y = 460;
+        }
+        return 0;
+      }
       case WM_NCCALCSIZE:
       {
         if (wParam == TRUE)
@@ -725,6 +761,32 @@ public:
       }
       case WM_SIZE:
       {
+        if (Controller)
+        {
+          RECT rc;
+          ::GetClientRect(Hwnd, &rc);
+          Controller->put_Bounds(rc);
+        }
+        return 0;
+      }
+      case WM_MOVE:
+      case WM_MOVING:
+      {
+        if (Controller)
+          Controller->NotifyParentWindowPositionChanged();
+        break;
+      }
+      case WM_DPICHANGED:
+      {
+        const RECT *suggested = (const RECT *)lParam;
+        if (suggested)
+        {
+          ::SetWindowPos(Hwnd, NULL,
+              suggested->left, suggested->top,
+              suggested->right - suggested->left,
+              suggested->bottom - suggested->top,
+              SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         if (Controller)
         {
           RECT rc;
@@ -879,6 +941,8 @@ int RunModernApp(HINSTANCE hInstance, const UString &initialPath, int nCmdShow)
   }
 
   ApplyMicaAndDarkMode(hwnd, IsSystemDarkMode());
+  ::SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
   ::DragAcceptFiles(hwnd, TRUE);
   ::ShowWindow(hwnd, nCmdShow ? nCmdShow : SW_SHOWNORMAL);
   ::UpdateWindow(hwnd);

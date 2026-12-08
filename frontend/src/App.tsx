@@ -6,7 +6,7 @@ import {
 } from 'lucide-react'
 import {
   ipcCall, ipcOn,
-  type ArchiveEntry, type OpenArchiveResult, type ProgressEvent
+  type AppSettings, type ArchiveEntry, type OpenArchiveResult, type ProgressEvent
 } from './ipc'
 import { VirtualArchiveList } from './VirtualList'
 import { SettingsModal } from './SettingsModal'
@@ -15,6 +15,7 @@ type ViewMode = 'home' | 'archive' | 'compress'
 
 const EXPAND_LEVELS = [
   { label: '仅存储', value: 0 },
+  { label: '快速压缩', value: 1 },
   { label: '标准压缩', value: 5 },
   { label: '极限压缩', value: 9 },
   { label: '膨胀 2x (200%)', value: 1002 },
@@ -51,6 +52,7 @@ export default function App() {
   const [view, setView] = useState<ViewMode>('home')
   const [showSettings, setShowSettings] = useState(false)
   const [theme, setTheme] = useState<'system' | 'light' | 'dark'>('system')
+  const [isDark, setIsDark] = useState(false)
   const [dragActive, setDragActive] = useState(false)
 
   // Archive Explorer state
@@ -76,6 +78,10 @@ export default function App() {
   const [compEncryptNames, setCompEncryptNames] = useState(false)
   const [compDeleteAfter, setCompDeleteAfter] = useState(false)
   const [compAdvanced, setCompAdvanced] = useState(false)
+  const [compMethod, setCompMethod] = useState<string>('auto')
+  const [compThreads, setCompThreads] = useState<number>(0)
+  const [compSolid, setCompSolid] = useState<'auto' | 'on' | 'off'>('auto')
+  const [compVolumeSize, setCompVolumeSize] = useState<string>('')
 
   // Progress overlay
   const [progress, setProgress] = useState<ProgressEvent | null>(null)
@@ -89,14 +95,20 @@ export default function App() {
 
   const applyThemeClass = useCallback((t: 'system' | 'light' | 'dark') => {
     setTheme(t)
-    const root = document.documentElement
-    if (t === 'dark') root.classList.add('dark')
-    else if (t === 'light') root.classList.remove('dark')
-    else {
-      if (window.matchMedia('(prefers-color-scheme: dark)').matches) root.classList.add('dark')
-      else root.classList.remove('dark')
-    }
+    const dark =
+      t === 'dark' ||
+      (t === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+    setIsDark(dark)
+    document.documentElement.classList.toggle('dark', dark)
+    ipcCall('window.setTheme', { theme: t }).catch(() => {})
   }, [])
+
+  const applySettings = useCallback((s: AppSettings) => {
+    applyThemeClass(s.theme)
+    setToSubfolder(s.defaultToSubfolder)
+    setOpenFolder(s.defaultOpenFolder)
+    setDeleteAfterExt(s.defaultDeleteAfter)
+  }, [applyThemeClass])
 
   const openArchive = useCallback(async (path: string, password = '') => {
     setArcErr('')
@@ -148,8 +160,8 @@ export default function App() {
   }, [openArchive, startCompressFromPaths])
 
   useEffect(() => {
-    ipcCall<{ theme: 'system' | 'light' | 'dark' }>('settings.get')
-      .then((s) => applyThemeClass(s.theme))
+    ipcCall<AppSettings>('settings.get')
+      .then(applySettings)
       .catch(() => {})
     const offDrop = ipcOn<{ paths: string[] }>('app.filesDropped', (p) => {
       setDragActive(false)
@@ -158,11 +170,26 @@ export default function App() {
     const offProg = ipcOn<ProgressEvent>('task.progress', (ev) => {
       setProgress(ev)
     })
+    // Pull any command-line / right-click launch path deterministically after mount
+    ipcCall<{ path: string | null }>('app.takeInitialPath')
+      .then((r) => {
+        if (r?.path) handleIncomingPaths([r.path])
+      })
+      .catch(() => {})
     return () => {
       offDrop()
       offProg()
     }
-  }, [applyThemeClass, handleIncomingPaths])
+  }, [applySettings, handleIncomingPaths])
+
+  // Follow OS theme changes when set to 'system'
+  useEffect(() => {
+    if (theme !== 'system') return
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const onChange = () => applyThemeClass('system')
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [theme, applyThemeClass])
 
   useEffect(() => {
     if (view !== 'archive' || !arcInfo) return
@@ -175,6 +202,12 @@ export default function App() {
       .then((r) => setEntries(r.items || []))
       .catch(() => {})
   }, [view, arcInfo, arcDir, search])
+
+  const toggleLightDark = () => {
+    const next: 'light' | 'dark' = isDark ? 'light' : 'dark'
+    applyThemeClass(next)
+    ipcCall('settings.set', { theme: next }).catch(() => {})
+  }
 
   const triggerExtract = async (pickDir: boolean) => {
     if (!arcInfo) return
@@ -210,6 +243,10 @@ export default function App() {
       password: compPw,
       encryptNames: compEncryptNames,
       deleteAfter: compDeleteAfter,
+      method: compMethod,
+      threads: compThreads,
+      solid: compSolid,
+      volumeSize: compVolumeSize.trim(),
     })
   }
 
@@ -220,15 +257,19 @@ export default function App() {
       onDragOver={(e) => { e.preventDefault(); setDragActive(true) }}
       onDragLeave={() => setDragActive(false)}
       onDrop={(e) => { e.preventDefault(); setDragActive(false) }}
-      className="flex h-screen w-screen flex-col overflow-hidden bg-[#FAFAFA] text-neutral-900 dark:bg-[#18181B] dark:text-neutral-100"
+      className="flex h-full w-full flex-col overflow-hidden bg-[#FAFAFA] text-neutral-900 dark:bg-[#18181B] dark:text-neutral-100"
     >
-      {/* Ultra-minimal 42px Titlebar */}
+      {/* Ultra-minimal 44px Titlebar */}
       <header
         onMouseDown={(e) => {
           if ((e.target as HTMLElement).closest('button,input')) return
           ipcCall('window.drag').catch(() => {})
         }}
-        className="flex h-11 shrink-0 items-center justify-between gap-3 px-4"
+        onDoubleClick={(e) => {
+          if ((e.target as HTMLElement).closest('button,input')) return
+          ipcCall('window.maximize').catch(() => {})
+        }}
+        className="flex h-11 shrink-0 select-none items-center justify-between gap-3 px-4"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2.5">
           {view !== 'home' ? (
@@ -271,7 +312,7 @@ export default function App() {
         </div>
 
         {view === 'archive' && arcInfo && (
-          <div className="relative hidden w-52 sm:block">
+          <div className="relative hidden w-56 sm:block">
             <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-neutral-400" />
             <input
               value={search}
@@ -284,15 +325,15 @@ export default function App() {
 
         <div className="flex shrink-0 items-center gap-0.5">
           <button
-            onClick={() => applyThemeClass(theme === 'dark' ? 'light' : 'dark')}
-            title="主题"
+            onClick={toggleLightDark}
+            title={isDark ? '切换到浅色模式' : '切换到深色模式'}
             className="flex h-7 w-7 items-center justify-center rounded-lg text-neutral-500 transition hover:bg-black/[0.05] dark:text-neutral-400 dark:hover:bg-white/[0.08]"
           >
-            {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+            {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
           </button>
           <button
             onClick={() => setShowSettings(true)}
-            title="设置"
+            title="设置中心"
             className="flex h-7 w-7 items-center justify-center rounded-lg text-neutral-500 transition hover:bg-black/[0.05] dark:text-neutral-400 dark:hover:bg-white/[0.08]"
           >
             <Settings className="h-3.5 w-3.5" />
@@ -319,23 +360,23 @@ export default function App() {
         </div>
       </header>
 
-      {/* ULTRA-CLEAN HOME WORKBENCH */}
+      {/* ULTRA-CLEAN RESPONSIVE HOME WORKBENCH */}
       {view === 'home' && (
-        <main className="flex flex-1 flex-col items-center justify-center px-8 pb-8">
+        <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-6 sm:px-10">
           <div
-            className={`flex w-full max-w-lg flex-col items-center rounded-3xl px-8 py-14 text-center transition-all ${
+            className={`flex w-full max-w-2xl flex-1 max-h-[420px] min-h-[250px] flex-col items-center justify-center rounded-3xl px-8 py-10 text-center transition-all ${
               dragActive
                 ? 'scale-[1.01] bg-blue-500/[0.07] ring-2 ring-blue-500/50'
                 : 'bg-white shadow-[0_1px_3px_rgba(0,0,0,0.04)] ring-1 ring-black/[0.05] dark:bg-neutral-900/70 dark:ring-white/[0.07]'
             }`}
           >
-            <BrandIcon size={54} />
-            <h1 className="mt-5 text-[17px] font-semibold tracking-tight">
+            <BrandIcon size={56} />
+            <h1 className="mt-5 text-base font-semibold tracking-tight sm:text-lg">
               拖入文件压缩，或拖入压缩包打开
             </h1>
             {arcErr && <p className="mt-2 text-xs text-red-500">{arcErr}</p>}
 
-            <div className="mt-7 flex items-center gap-3">
+            <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
               <button
                 onClick={async () => {
                   const res = await ipcCall<{ path: string | null }>('dialog.openArchive')
@@ -360,7 +401,7 @@ export default function App() {
           </div>
 
           {recentPaths.length > 0 && (
-            <div className="mt-7 flex w-full max-w-lg flex-wrap items-center justify-center gap-2">
+            <div className="mt-6 flex w-full max-w-2xl flex-wrap items-center justify-center gap-2">
               {recentPaths.map((p) => (
                 <button
                   key={p}
@@ -469,26 +510,29 @@ export default function App() {
                   setArcDir(parts.join('/'))
                 }}
                 onOpenDir={(p) => { setSearch(''); setArcDir(p) }}
+                onPreviewFile={(fullPath) => {
+                  ipcCall('archive.preview', { fullPath }).catch(() => {})
+                }}
               />
 
               <footer className="flex h-7 shrink-0 items-center justify-between border-t border-black/[0.05] px-5 text-[11px] text-neutral-400 dark:border-white/[0.06] dark:text-neutral-500">
                 <span>{arcInfo.totalEntries} 项 · {arcInfo.format || 'Archive'}</span>
-                <span>{entries.length} 项显示</span>
+                <span>{entries.length} 项显示 · 双击文件预览</span>
               </footer>
             </>
           ) : null}
         </main>
       )}
 
-      {/* CLEAN COMPRESS WORKBENCH */}
+      {/* CLEAN COMPRESS WORKBENCH WITH FULL ADVANCED OPTIONS */}
       {view === 'compress' && (
-        <main className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-6 pb-8">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-[0_1px_4px_rgba(0,0,0,0.04)] ring-1 ring-black/[0.06] dark:bg-neutral-900 dark:ring-white/[0.08]">
+        <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-6">
+          <div className="w-full max-w-xl rounded-2xl bg-white p-6 shadow-[0_1px_4px_rgba(0,0,0,0.04)] ring-1 ring-black/[0.06] dark:bg-neutral-900 dark:ring-white/[0.08]">
             <h2 className="text-[15px] font-semibold">新建压缩包 · {compInputs.length} 项</h2>
 
             <div className="mt-5 space-y-4">
               <div>
-                <label className="mb-1.5 block text-xs text-neutral-500">保存到</label>
+                <label className="mb-1.5 block text-xs text-neutral-500 dark:text-neutral-400">保存到</label>
                 <input
                   value={compOutPath}
                   onChange={(e) => setCompOutPath(e.target.value)}
@@ -498,7 +542,7 @@ export default function App() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="mb-1.5 block text-xs text-neutral-500">格式</label>
+                  <label className="mb-1.5 block text-xs text-neutral-500 dark:text-neutral-400">格式</label>
                   <div className="grid grid-cols-3 gap-1 rounded-xl bg-black/[0.04] p-1 dark:bg-white/[0.06]">
                     {(['zip', '7z', 'tar'] as const).map((fmt) => (
                       <button
@@ -520,7 +564,7 @@ export default function App() {
                 </div>
 
                 <div>
-                  <label className="mb-1.5 block text-xs text-neutral-500">等级 / 膨胀</label>
+                  <label className="mb-1.5 block text-xs text-neutral-500 dark:text-neutral-400">等级 / 膨胀</label>
                   <select
                     value={compLevel}
                     onChange={(e) => {
@@ -541,7 +585,7 @@ export default function App() {
               </div>
 
               <div>
-                <label className="mb-1.5 block text-xs text-neutral-500">密码（可选）</label>
+                <label className="mb-1.5 block text-xs text-neutral-500 dark:text-neutral-400">密码（可选）</label>
                 <input
                   type="password"
                   value={compPw}
@@ -558,17 +602,87 @@ export default function App() {
                 </label>
                 <button
                   onClick={() => setCompAdvanced(!compAdvanced)}
-                  className="inline-flex items-center gap-0.5 text-neutral-400 hover:text-blue-600"
+                  className="inline-flex items-center gap-0.5 font-medium text-neutral-500 transition hover:text-blue-600 dark:text-neutral-400 dark:hover:text-blue-400"
                 >
-                  高级
+                  高级选项
                   {compAdvanced ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                 </button>
               </div>
 
               {compAdvanced && (
-                <div className="rounded-xl bg-black/[0.03] px-3 py-2.5 text-xs dark:bg-white/[0.04]">
-                  <label className="flex cursor-pointer items-center gap-2 text-neutral-600 dark:text-neutral-300">
-                    <input type="checkbox" checked={compEncryptNames} onChange={(e) => setCompEncryptNames(e.target.checked)} className="accent-blue-600" />
+                <div className="space-y-3 rounded-xl bg-black/[0.03] p-3.5 text-xs dark:bg-white/[0.04]">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">压缩算法</label>
+                      <select
+                        value={compMethod}
+                        onChange={(e) => setCompMethod(e.target.value)}
+                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
+                      >
+                        <option value="auto">自动（推荐）</option>
+                        <option value="LZMA2">LZMA2</option>
+                        <option value="ZSTD">Zstandard (ZSTD)</option>
+                        <option value="Deflate">Deflate</option>
+                        <option value="Copy">仅存储 (Copy)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">CPU 线程数</label>
+                      <select
+                        value={compThreads}
+                        onChange={(e) => setCompThreads(Number(e.target.value))}
+                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
+                      >
+                        <option value={0}>自动</option>
+                        <option value={1}>1 线程</option>
+                        <option value={2}>2 线程</option>
+                        <option value={4}>4 线程</option>
+                        <option value={8}>8 线程</option>
+                        <option value={16}>16 线程</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">分卷大小（如 100M / 4G）</label>
+                      <input
+                        value={compVolumeSize}
+                        onChange={(e) => setCompVolumeSize(e.target.value)}
+                        placeholder="留空不分卷"
+                        list="vol-presets"
+                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
+                      />
+                      <datalist id="vol-presets">
+                        <option value="100M" />
+                        <option value="700M" />
+                        <option value="1G" />
+                        <option value="4G" />
+                      </datalist>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] text-neutral-500 dark:text-neutral-400">固实模式（7z）</label>
+                      <select
+                        disabled={compFormat !== '7z'}
+                        value={compSolid}
+                        onChange={(e) => setCompSolid(e.target.value as 'auto' | 'on' | 'off')}
+                        className="w-full rounded-lg border border-black/[0.09] bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 disabled:opacity-40 dark:border-white/[0.1] dark:bg-neutral-800"
+                      >
+                        <option value="auto">自动</option>
+                        <option value="on">开启固实</option>
+                        <option value="off">关闭固实</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <label className={`flex cursor-pointer items-center gap-2 ${compFormat !== '7z' ? 'opacity-40' : 'text-neutral-600 dark:text-neutral-300'}`}>
+                    <input
+                      type="checkbox"
+                      disabled={compFormat !== '7z'}
+                      checked={compEncryptNames}
+                      onChange={(e) => setCompEncryptNames(e.target.checked)}
+                      className="accent-blue-600"
+                    />
                     加密文件名（仅 7z）
                   </label>
                 </div>
@@ -630,7 +744,7 @@ export default function App() {
       )}
 
       {showSettings && (
-        <SettingsModal onClose={() => setShowSettings(false)} onThemeApplied={applyThemeClass} />
+        <SettingsModal onClose={() => setShowSettings(false)} onSettingsChanged={applySettings} />
       )}
     </div>
   )

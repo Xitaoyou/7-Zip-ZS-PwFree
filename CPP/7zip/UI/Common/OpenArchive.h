@@ -139,6 +139,9 @@ struct COpenOptions
       seqStream(NULL),
       callback(NULL),
       callbackSpec(NULL),
+      #ifndef Z7_SFX
+      props(NULL),
+      #endif
       stdInMode(false)
     {}
 

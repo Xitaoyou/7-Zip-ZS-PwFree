@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Lock } from 'lucide-react'
 import type { ArchiveEntry } from './ipc'
 
@@ -15,15 +15,32 @@ interface Props {
   canGoUp: boolean
   onGoUp: () => void
   onOpenDir: (fullPath: string) => void
+  onPreviewFile: (fullPath: string) => void
 }
 
 const ROW_H = 38
 
-export function VirtualArchiveList({ items, canGoUp, onGoUp, onOpenDir }: Props) {
+export function VirtualArchiveList({ items, canGoUp, onGoUp, onOpenDir, onPreviewFile }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = useState(0)
+  const [viewportH, setViewportH] = useState(480)
+
+  useEffect(() => {
+    const el = containerRef.current
+    if (!el) return
+    const update = () => setViewportH(el.clientHeight || 480)
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  useEffect(() => {
+    if (containerRef.current) containerRef.current.scrollTop = 0
+    setScrollTop(0)
+  }, [items])
+
   const totalRows = items.length + (canGoUp ? 1 : 0)
-  const viewportH = containerRef.current?.clientHeight || 480
   const startIdx = Math.max(0, Math.floor(scrollTop / ROW_H) - 4)
   const visibleCount = Math.ceil(viewportH / ROW_H) + 10
   const endIdx = Math.min(totalRows, startIdx + visibleCount)
@@ -75,6 +92,8 @@ export function VirtualArchiveList({ items, canGoUp, onGoUp, onOpenDir }: Props)
               <div
                 key={row.key}
                 onClick={() => { if (it.isDir) onOpenDir(it.fullPath) }}
+                onDoubleClick={() => { if (!it.isDir) onPreviewFile(it.fullPath) }}
+                title={it.isDir ? it.name : `${it.name}（双击预览）`}
                 style={{ top, height: ROW_H }}
                 className="absolute left-0 right-0 flex cursor-pointer items-center justify-between rounded-lg px-3 text-[13px] transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
               >

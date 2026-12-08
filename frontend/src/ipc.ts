@@ -36,10 +36,15 @@ export interface AppSettings {
   theme: 'system' | 'light' | 'dark';
   lang: 'zh-CN' | 'en-US';
   autoUpdate: boolean;
+  defaultToSubfolder: boolean;
+  defaultOpenFolder: boolean;
+  defaultDeleteAfter: boolean;
   pwFreeEnabled: boolean;
   pwFreeCloud: boolean;
   pwFreeLocal: boolean;
-  contextMenuEnabled: boolean;
+  pwFreeShowSource: boolean;
+  contextMenuIcons: boolean;
+  contextMenuCascaded: boolean;
   version: string;
 }
 

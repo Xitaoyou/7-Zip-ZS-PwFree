@@ -2,6 +2,7 @@
 
 #include "StdAfx.h"
 
+#include <ShellAPI.h>
 #include <Shlwapi.h>
 
 #include "../../../../C/Compiler.h"
@@ -79,14 +80,20 @@ static int WINAPI WinMain2(int nCmdShow)
 
   OleInitialize(NULL);
 
-  UString programString, commandsString;
-  SplitStringToTwoStrings(GetCommandLineW(), programString, commandsString);
-  commandsString.Trim();
-  UString paramString, tailString;
-  SplitStringToTwoStrings(commandsString, paramString, tailString);
-  paramString.Trim();
-  if (!paramString.IsEmpty())
-    g_MainPath = paramString;
+  int argc = 0;
+  LPWSTR *argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+  if (argv)
+  {
+    for (int i = 1; i < argc; i++)
+    {
+      if (argv[i] && argv[i][0] && argv[i][0] != L'-')
+      {
+        g_MainPath = argv[i];
+        break;
+      }
+    }
+    ::LocalFree(argv);
+  }
 
   SetMemoryLock();
 
