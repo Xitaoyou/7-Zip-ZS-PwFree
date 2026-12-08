@@ -921,17 +921,77 @@ static LPCSTR const k_ShellEx_Items[] =
   , "Drive\\shellex\\DragDropHandlers"
 };
 
-static LPCWSTR const k_SupportedExts[] =
+typedef struct
 {
-  L".zip", L".7z", L".rar", L".tar", L".gz", L".tgz",
-  L".xz", L".txz", L".zst", L".tzst", L".bz2", L".iso",
-  L".cab", L".wim", L".br", L".lz4", L".lz5", L".liz"
+  LPCWSTR Ext;       /* without leading dot */
+  int IconIndex;     /* 0-based index in 7z.dll (Format7zF/resource.rc) */
+} CExtIconDef;
+
+static const CExtIconDef k_SupportedExtIcons[] =
+{
+  { L"zip",  1  },
+  { L"7z",   0  },
+  { L"rar",  3  },
+  { L"tar",  13 },
+  { L"gz",   14 },
+  { L"tgz",  14 },
+  { L"xz",   23 },
+  { L"txz",  23 },
+  { L"zst",  25 },
+  { L"tzst", 25 },
+  { L"bz2",  2  },
+  { L"tbz2", 2  },
+  { L"iso",  8  },
+  { L"001",  9  },
+  { L"cab",  7  },
+  { L"wim",  15 },
+  { L"br",   32 },
+  { L"lz4",  26 },
+  { L"lz5",  27 },
+  { L"liz",  28 },
+  { L"arj",  4  },
+  { L"lzh",  6  },
+  { L"deb",  11 },
+  { L"rpm",  10 },
+  { L"dmg",  17 },
+  { L"vhd",  20 }
 };
+
+static void AppendUIntW(WCHAR *dst, unsigned val)
+{
+  WCHAR tmp[16];
+  unsigned n = 0;
+  if (val == 0)
+  {
+    tmp[n++] = L'0';
+  }
+  else
+  {
+    while (val > 0 && n < 15)
+    {
+      tmp[n++] = (WCHAR)(L'0' + (val % 10));
+      val /= 10;
+    }
+  }
+  while (*dst) dst++;
+  while (n > 0) *dst++ = tmp[--n];
+  *dst = 0;
+}
+
+static void DeleteLegacyArchiveProgId(void)
+{
+  RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\UnlockZip.Archive\\shell\\open\\command");
+  RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\UnlockZip.Archive\\shell\\open");
+  RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\UnlockZip.Archive\\shell");
+  RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\UnlockZip.Archive\\DefaultIcon");
+  RegDeleteKeyW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\UnlockZip.Archive");
+}
 
 static void WriteOpenWithAndDefaultApps(void)
 {
   WCHAR exePath[MAX_PATH + 40];
-  WCHAR iconPath[MAX_PATH + 48];
+  WCHAR dllPath[MAX_PATH + 40];
+  WCHAR appIconPath[MAX_PATH + 48];
   WCHAR openCmd[MAX_PATH + 64];
   HKEY hKey = 0;
   unsigned i;
@@ -939,12 +999,18 @@ static void WriteOpenWithAndDefaultApps(void)
   wcscpy(exePath, path);
   CatAscii(exePath, "7zFM.exe");
 
-  wcscpy(iconPath, exePath);
-  CatAscii(iconPath, ",0");
+  wcscpy(dllPath, path);
+  CatAscii(dllPath, "7z.dll");
+
+  wcscpy(appIconPath, exePath);
+  CatAscii(appIconPath, ",0");
 
   openCmd[0] = L'\"';
   wcscpy(openCmd + 1, exePath);
   CatAscii(openCmd, "\" \"%1\"");
+
+  /* Remove legacy single-icon ProgID so Win10/11 uses per-format ProgIDs */
+  DeleteLegacyArchiveProgId();
 
   /* 1. HKLM\SOFTWARE\Classes\Applications\7zFM.exe */
   if (MyRegistry_CreateKey(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Applications\\7zFM.exe", &hKey) == ERROR_SUCCESS)
@@ -952,35 +1018,73 @@ static void WriteOpenWithAndDefaultApps(void)
     MyRegistry_SetString(hKey, L"FriendlyAppName", L"UnlockZip");
     RegCloseKey(hKey);
   }
-  MyRegistry_CreateKeyAndVal(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Applications\\7zFM.exe\\DefaultIcon", NULL, iconPath);
+  MyRegistry_CreateKeyAndVal(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Applications\\7zFM.exe\\DefaultIcon", NULL, appIconPath);
   MyRegistry_CreateKeyAndVal(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Applications\\7zFM.exe\\shell\\open\\command", NULL, openCmd);
   if (MyRegistry_CreateKey(HKEY_LOCAL_MACHINE, L"Software\\Classes\\Applications\\7zFM.exe\\SupportedTypes", &hKey) == ERROR_SUCCESS)
   {
-    for (i = 0; i < Z7_ARRAY_SIZE(k_SupportedExts); i++)
-      MyRegistry_SetString(hKey, k_SupportedExts[i], L"");
+    for (i = 0; i < Z7_ARRAY_SIZE(k_SupportedExtIcons); i++)
+    {
+      WCHAR dotExt[32];
+      dotExt[0] = L'.';
+      wcscpy(dotExt + 1, k_SupportedExtIcons[i].Ext);
+      MyRegistry_SetString(hKey, dotExt, L"");
+    }
     RegCloseKey(hKey);
   }
 
-  /* 2. HKLM\SOFTWARE\Classes\UnlockZip.Archive ProgID */
-  MyRegistry_CreateKeyAndVal(HKEY_LOCAL_MACHINE, L"Software\\Classes\\UnlockZip.Archive", NULL, L"UnlockZip Archive");
-  MyRegistry_CreateKeyAndVal(HKEY_LOCAL_MACHINE, L"Software\\Classes\\UnlockZip.Archive\\DefaultIcon", NULL, iconPath);
-  MyRegistry_CreateKeyAndVal(HKEY_LOCAL_MACHINE, L"Software\\Classes\\UnlockZip.Archive\\shell\\open\\command", NULL, openCmd);
-
-  /* 3. .<ext>\OpenWithProgids -> UnlockZip.Archive */
-  for (i = 0; i < Z7_ARRAY_SIZE(k_SupportedExts); i++)
+  /* 2 & 3. Per-format ProgIDs (UnlockZip.<ext>) with distinct 7z.dll,<iconIndex> icons */
+  for (i = 0; i < Z7_ARRAY_SIZE(k_SupportedExtIcons); i++)
   {
+    WCHAR progId[64];
+    WCHAR progKey[128];
+    WCHAR subKey[160];
+    WCHAR friendly[64];
+    WCHAR fmtIconPath[MAX_PATH + 64];
     WCHAR extKey[128];
-    wcscpy(extKey, L"Software\\Classes\\");
-    wcscat(extKey, k_SupportedExts[i]);
+    unsigned k;
+
+    wcscpy(progId, L"UnlockZip.");
+    wcscat(progId, k_SupportedExtIcons[i].Ext);
+
+    wcscpy(progKey, L"Software\\Classes\\");
+    wcscat(progKey, progId);
+
+    wcscpy(friendly, L"UnlockZip ");
+    {
+      size_t base = wcslen(friendly);
+      LPCWSTR e = k_SupportedExtIcons[i].Ext;
+      for (k = 0; e[k] && base + k < 48; k++)
+        friendly[base + k] = (e[k] >= L'a' && e[k] <= L'z') ? (WCHAR)(e[k] - L'a' + L'A') : e[k];
+      friendly[base + k] = 0;
+    }
+    wcscat(friendly, L" Archive");
+
+    wcscpy(fmtIconPath, dllPath);
+    CatAscii(fmtIconPath, ",");
+    AppendUIntW(fmtIconPath, (unsigned)k_SupportedExtIcons[i].IconIndex);
+
+    MyRegistry_CreateKeyAndVal(HKEY_LOCAL_MACHINE, progKey, NULL, friendly);
+
+    wcscpy(subKey, progKey);
+    wcscat(subKey, L"\\DefaultIcon");
+    MyRegistry_CreateKeyAndVal(HKEY_LOCAL_MACHINE, subKey, NULL, fmtIconPath);
+
+    wcscpy(subKey, progKey);
+    wcscat(subKey, L"\\shell\\open\\command");
+    MyRegistry_CreateKeyAndVal(HKEY_LOCAL_MACHINE, subKey, NULL, openCmd);
+
+    wcscpy(extKey, L"Software\\Classes\\.");
+    wcscat(extKey, k_SupportedExtIcons[i].Ext);
     wcscat(extKey, L"\\OpenWithProgids");
     if (MyRegistry_CreateKey(HKEY_LOCAL_MACHINE, extKey, &hKey) == ERROR_SUCCESS)
     {
-      RegSetValueExW(hKey, L"UnlockZip.Archive", 0, REG_NONE, NULL, 0);
+      RegDeleteValueW(hKey, L"UnlockZip.Archive");
+      RegSetValueExW(hKey, progId, 0, REG_NONE, NULL, 0);
       RegCloseKey(hKey);
     }
   }
 
-  /* 4. Default Programs / Capabilities + RegisteredApplications */
+  /* 4. Default Programs / Capabilities + RegisteredApplications (per-format ProgIDs) */
   if (MyRegistry_CreateKey(HKEY_LOCAL_MACHINE, L"Software\\UnlockZip\\Capabilities", &hKey) == ERROR_SUCCESS)
   {
     MyRegistry_SetString(hKey, L"ApplicationName", L"UnlockZip");
@@ -989,8 +1093,16 @@ static void WriteOpenWithAndDefaultApps(void)
   }
   if (MyRegistry_CreateKey(HKEY_LOCAL_MACHINE, L"Software\\UnlockZip\\Capabilities\\FileAssociations", &hKey) == ERROR_SUCCESS)
   {
-    for (i = 0; i < Z7_ARRAY_SIZE(k_SupportedExts); i++)
-      MyRegistry_SetString(hKey, k_SupportedExts[i], L"UnlockZip.Archive");
+    for (i = 0; i < Z7_ARRAY_SIZE(k_SupportedExtIcons); i++)
+    {
+      WCHAR dotExt[32];
+      WCHAR progId[64];
+      dotExt[0] = L'.';
+      wcscpy(dotExt + 1, k_SupportedExtIcons[i].Ext);
+      wcscpy(progId, L"UnlockZip.");
+      wcscat(progId, k_SupportedExtIcons[i].Ext);
+      MyRegistry_SetString(hKey, dotExt, progId);
+    }
     RegCloseKey(hKey);
   }
   MyRegistry_CreateKeyAndVal(HKEY_LOCAL_MACHINE, L"Software\\RegisteredApplications", L"UnlockZip", L"Software\\UnlockZip\\Capabilities");
