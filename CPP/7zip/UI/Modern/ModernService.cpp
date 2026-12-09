@@ -2614,121 +2614,320 @@ struct CModernService::Impl
     }
   }
 
-  void HandleDragOut(Int64 id, const UStringVector &paths)
+  class CServiceVirtualDragProvider : public IVirtualDragProvider
+  {
+    UString ArcPath, ArcPass, ArcCp, BaseDir;
+    bool ArcEncrypted;
+    UInt64 EstSize;
+    UStringVector DragRoots;
+    CObjectVector<bool> DragIsDir;
+    UStringVector ExtractPaths;
+    UStringVector RelPaths;
+
+    static void CopyMoveTree(const UString &src, const UString &dst)
+    {
+      UString d = dst;
+      const int sl = d.ReverseFind_PathSepar();
+      if (sl > 2) NDir::CreateComplexDir(us2fs(d.Left((unsigned)sl)));
+      ::MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING);
+    }
+
+  public:
+    CServiceVirtualDragProvider(const UString &arcPath, const UString &arcPass, const UString &arcCp,
+        bool arcEnc, UInt64 estSize, const UString &baseDir,
+        const UStringVector &dragRoots, const CObjectVector<bool> &dragIsDir,
+        const UStringVector &extractPaths, const UStringVector &relPaths)
+      : ArcPath(arcPath), ArcPass(arcPass), ArcCp(arcCp), BaseDir(baseDir),
+        ArcEncrypted(arcEnc), EstSize(estSize),
+        DragRoots(dragRoots), DragIsDir(dragIsDir),
+        ExtractPaths(extractPaths), RelPaths(relPaths) {}
+
+    HRESULT ExtractToTemp(const UString &outDir, HWND ownerHwnd) Z7_override
+    {
+      (void)ownerHwnd;
+      UString pass = ArcPass;
+      if (ArcEncrypted && pass.IsEmpty())
+      {
+        #ifdef Z7_PWFREE
+        if (::OpenClipboard(NULL))
+        {
+          HANDLE hClip = ::GetClipboardData(CF_UNICODETEXT);
+          UString clipPw;
+          if (hClip)
+          {
+            const wchar_t *ws = (const wchar_t *)::GlobalLock(hClip);
+            if (ws) { clipPw = ws; ::GlobalUnlock(hClip); }
+          }
+          ::CloseClipboard();
+          clipPw.Trim();
+          if (!clipPw.IsEmpty() && clipPw.Len() <= 128)
+          {
+            AString utf8;
+            ConvertUnicodeToUTF8(clipPw, utf8);
+            NPwFree::IVerify *ver = NPwFree::CreateVerifier(us2fs(ArcPath), (UInt32)(Int32)-1);
+            const bool ok = (ver && ver->Check((const Byte *)(const char *)utf8, utf8.Len()));
+            delete ver;
+            if (ok)
+            {
+              pass = clipPw;
+              NPwFree::Community_ContributeAsync(us2fs(ArcPath), pass);
+            }
+          }
+        }
+        #endif
+      }
+
+      UString extractRoot = outDir;
+      if (!BaseDir.IsEmpty())
+      {
+        extractRoot += L"_raw\\";
+        NDir::CreateComplexDir(us2fs(extractRoot));
+      }
+
+      const bool use7zG = (ArcEncrypted && pass.IsEmpty()) || (EstSize > (50ULL << 20));
+      bool ok = false;
+      if (use7zG)
+      {
+        UStringVector patterns;
+        for (unsigned i = 0; i < DragRoots.Size(); i++)
+        {
+          UString p = DragRoots[i];
+          p.Replace(L'/', L'\\');
+          patterns.Add(p);
+          if (DragIsDir[i])
+            patterns.Add(p + L"\\*");
+        }
+        UString listFile;
+        if (WriteUtf8ListFile(patterns, listFile))
+        {
+          UString outTrim = extractRoot;
+          while (outTrim.Len() > 3 && (outTrim.Back() == L'\\' || outTrim.Back() == L'/'))
+            outTrim.DeleteBack();
+          UString args = L"x -aoa -scsUTF-8 ";
+          if (!ArcCp.IsEmpty() && ArcCp != L"auto")
+          {
+            args += L"-mcp=";
+            args += (ArcCp == L"utf8") ? UString(L"65001") : ArcCp;
+            args += L" ";
+          }
+          if (!pass.IsEmpty())
+          {
+            args += L"-p";
+            args += QuoteArg(pass);
+            args += L" ";
+          }
+          args += L"-o";
+          args += QuoteArg(outTrim);
+          args += L" ";
+          args += QuoteArg(ArcPath);
+          args += L" @";
+          args += QuoteArg(listFile);
+
+          const UString exePath = GetModuleDirWithSlash() + L"7zG.exe";
+          UString cmdLine = QuoteArg(exePath) + L" " + args;
+          CByteBuffer cmdBuf((cmdLine.Len() + 1) * sizeof(wchar_t));
+          memcpy((void *)cmdBuf, (const wchar_t *)cmdLine, (cmdLine.Len() + 1) * sizeof(wchar_t));
+          STARTUPINFOW si;
+          ZeroMemory(&si, sizeof(si));
+          si.cb = sizeof(si);
+          PROCESS_INFORMATION pi;
+          ZeroMemory(&pi, sizeof(pi));
+          if (::CreateProcessW(exePath, (LPWSTR)(void *)cmdBuf, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+          {
+            ::CloseHandle(pi.hThread);
+            ::WaitForSingleObject(pi.hProcess, INFINITE);
+            DWORD ec = 1;
+            ::GetExitCodeProcess(pi.hProcess, &ec);
+            ::CloseHandle(pi.hProcess);
+            ok = (ec == 0);
+          }
+          ::DeleteFileW(listFile);
+        }
+      }
+      else
+      {
+        CExtractOptions eo;
+        eo.OutputDir = us2fs(extractRoot);
+        eo.OverwriteMode = NExtract::NOverwriteMode::kOverwrite;
+        eo.OverwriteMode_Force = true;
+        eo.YesToAll = true;
+        eo.PathMode = NExtract::NPathMode::kFullPaths;
+        eo.PathMode_Force = true;
+        #ifndef Z7_SFX
+        if (!ArcCp.IsEmpty() && ArcCp != L"auto")
+        {
+          CProperty cpProp;
+          cpProp.Name = L"cp";
+          cpProp.Value = (ArcCp == L"utf8") ? UString(L"65001") : ArcCp;
+          eo.Properties.Add(cpProp);
+        }
+        #endif
+        CModernOpenCb openCb;
+        CModernExtractCb *extCb = new CModernExtractCb(NULL, L"");
+        CMyComPtr<IFolderArchiveExtractCallback> extCbRef(extCb);
+        if (!pass.IsEmpty())
+        {
+          openCb.Password = pass;
+          openCb.PasswordIsDefined = true;
+          extCb->Password = pass;
+          extCb->PasswordIsDefined = true;
+        }
+        NWildcard::CCensorNode censorRoot;
+        auto addCensorPath = [&](const UString &rawP, bool wildcard) {
+          UString norm = rawP;
+          norm.Replace(L'/', L'\\');
+          NWildcard::CItem item;
+          int start = 0;
+          for (;;)
+          {
+            const int sep = norm.Find(L'\\', (unsigned)start);
+            if (sep < 0) { item.PathParts.Add(norm.Ptr((unsigned)start)); break; }
+            item.PathParts.Add(norm.Mid((unsigned)start, (unsigned)(sep - start)));
+            start = sep + 1;
+          }
+          item.Recursive = true;
+          item.ForFile = true;
+          item.ForDir = true;
+          item.WildcardMatching = wildcard;
+          censorRoot.AddItem(true, item);
+        };
+        for (unsigned i = 0; i < DragRoots.Size(); i++)
+        {
+          addCensorPath(DragRoots[i], false);
+          if (DragIsDir[i])
+            addCensorPath(DragRoots[i] + L"\\*", true);
+        }
+        UStringVector ap, apf;
+        ap.Add(ArcPath);
+        apf.Add(ArcPath);
+        UString errMsg;
+        CDecompressStat st;
+        LoadGlobalCodecs();
+        const HRESULT hr = Extract(g_CodecsObj, CObjectVector<COpenType>(), CIntVector(),
+            ap, apf, censorRoot, eo, &openCb, extCb, extCb, NULL, errMsg, st);
+        ok = (hr == S_OK && extCb->LastError.IsEmpty());
+      }
+
+      if (!ok) return E_FAIL;
+
+      if (!BaseDir.IsEmpty())
+      {
+        for (unsigned i = 0; i < ExtractPaths.Size(); i++)
+        {
+          UString src = extractRoot + ExtractPaths[i];
+          src.Replace(L'/', L'\\');
+          UString dst = outDir + RelPaths[i];
+          dst.Replace(L'/', L'\\');
+          CopyMoveTree(src, dst);
+        }
+      }
+      return S_OK;
+    }
+  };
+
+  void HandleStartVirtualDrag(Int64 id, const UStringVector &paths, const UString &baseDir)
   {
     UString arcPath, arcPass, arcCp;
+    bool arcEnc = false;
     UInt64 estSize = 0;
+    CObjectVector<CVirtualDragItem> specs;
+    UStringVector dragRoots, extractPaths, relPaths;
+    CObjectVector<bool> dragIsDir;
+
+    UString cleanBase = baseDir;
+    cleanBase.Replace(L'/', L'\\');
+    while (!cleanBase.IsEmpty() && cleanBase[0] == L'\\') cleanBase.Delete(0);
+    while (!cleanBase.IsEmpty() && cleanBase.Back() == L'\\') cleanBase.DeleteBack();
+    UString baseFwd = cleanBase;
+    baseFwd.Replace(L'\\', L'/');
+    const unsigned baseStripLen = baseFwd.IsEmpty() ? 0 : (baseFwd.Len() + 1);
+
     ::EnterCriticalSection(&Cs);
     arcPath = ArcPath;
     arcPass = ArcPassword;
     arcCp = ArcCodepage;
+    arcEnc = ArcEncrypted;
+
+    auto addSpec = [&](const UString &fullFwd, bool isDir, UInt64 sz) {
+      UString rel = (baseStripLen > 0 && fullFwd.Len() > baseStripLen && fullFwd.IsPrefixedBy(baseFwd + L"/"))
+          ? fullFwd.Ptr(baseStripLen) : fullFwd;
+      rel.Replace(L'/', L'\\');
+      while (!rel.IsEmpty() && rel[0] == L'\\') rel.Delete(0);
+      if (rel.IsEmpty()) return;
+      for (unsigned k = 0; k < specs.Size(); k++)
+      {
+        if (specs[k].RelPath.IsEqualTo_NoCase(rel)) return;
+      }
+      CVirtualDragItem &sp = specs.AddNew();
+      sp.RelPath = rel;
+      sp.IsDir = isDir;
+      sp.Size = sz;
+      if (!isDir)
+      {
+        extractPaths.Add(fullFwd);
+        relPaths.Add(rel);
+      }
+    };
+
     for (unsigned i = 0; i < paths.Size(); i++)
     {
+      UString p = paths[i];
+      p.Replace(L'\\', L'/');
+      while (!p.IsEmpty() && p[0] == L'/') p.Delete(0);
+      while (!p.IsEmpty() && p.Back() == L'/') p.DeleteBack();
+      if (p.IsEmpty()) continue;
+
+      bool isDir = false;
+      bool foundExact = false;
+      UInt64 exactSz = 0;
+      const UString pSlash = p + L"/";
       for (unsigned j = 0; j < Items.Size(); j++)
       {
-        if (Items[j].FullPath == paths[i] || Items[j].FullPath.IsPrefixedBy(paths[i] + L"/"))
-          estSize += Items[j].Size;
+        if (Items[j].FullPath == p)
+        {
+          foundExact = true;
+          isDir = Items[j].IsDir;
+          exactSz = Items[j].Size;
+          break;
+        }
+        if (Items[j].FullPath.IsPrefixedBy(pSlash))
+        {
+          isDir = true;
+        }
+      }
+      dragRoots.Add(p);
+      dragIsDir.Add(isDir);
+      if (isDir)
+      {
+        addSpec(p, true, 0);
+        for (unsigned j = 0; j < Items.Size(); j++)
+        {
+          if (Items[j].FullPath.IsPrefixedBy(pSlash))
+          {
+            addSpec(Items[j].FullPath, Items[j].IsDir, Items[j].Size);
+            if (!Items[j].IsDir) estSize += Items[j].Size;
+          }
+        }
+      }
+      else if (foundExact)
+      {
+        addSpec(p, false, exactSz);
+        estSize += exactSz;
       }
     }
     ::LeaveCriticalSection(&Cs);
 
-    if (arcPath.IsEmpty() || paths.IsEmpty())
+    if (arcPath.IsEmpty() || specs.IsEmpty())
     {
       Sink->SendRpcReply(id, false, L"Nothing to drag");
       return;
     }
-    if (estSize > (200ULL << 20))
-    {
-      Sink->SendRpcReply(id, false, L"Selection exceeds 200MB drag-out limit, please use Extract button");
-      return;
-    }
 
-    wchar_t tmpBuf[MAX_PATH];
-    if (::GetTempPathW(MAX_PATH, tmpBuf) == 0)
-    {
-      Sink->SendRpcReply(id, false, L"Temp dir unavailable");
-      return;
-    }
-    UString outDir(tmpBuf);
-    outDir += L"UnlockZipDrag\\";
-    outDir += NModernJson::UInt64ToW(::GetTickCount());
-    outDir += L"\\";
-    NDir::CreateComplexDir(us2fs(outDir));
-
-    CExtractOptions eo;
-    eo.OutputDir = us2fs(outDir);
-    eo.OverwriteMode = NExtract::NOverwriteMode::kOverwrite;
-    eo.OverwriteMode_Force = true;
-    eo.YesToAll = true;
-    eo.PathMode = NExtract::NPathMode::kFullPaths;
-    eo.PathMode_Force = true;
-    #ifndef Z7_SFX
-    if (!arcCp.IsEmpty() && arcCp != L"auto")
-    {
-      CProperty cpProp;
-      cpProp.Name = L"cp";
-      cpProp.Value = (arcCp == L"utf8") ? UString(L"65001") : arcCp;
-      eo.Properties.Add(cpProp);
-    }
-    #endif
-
-    CModernOpenCb openCb;
-    CModernExtractCb *extCb = new CModernExtractCb(Sink, L"");
-    CMyComPtr<IFolderArchiveExtractCallback> extCbRef(extCb);
-    if (!arcPass.IsEmpty())
-    {
-      openCb.Password = arcPass;
-      openCb.PasswordIsDefined = true;
-      extCb->Password = arcPass;
-      extCb->PasswordIsDefined = true;
-    }
-
-    NWildcard::CCensorNode censorRoot;
-    UStringVector extractedFiles;
-    for (unsigned i = 0; i < paths.Size(); i++)
-    {
-      UString norm = paths[i];
-      norm.Replace(L'/', L'\\');
-      NWildcard::CItem item;
-      int start = 0;
-      for (;;)
-      {
-        const int sep = norm.Find(L'\\', (unsigned)start);
-        if (sep < 0) { item.PathParts.Add(norm.Ptr((unsigned)start)); break; }
-        item.PathParts.Add(norm.Mid((unsigned)start, (unsigned)(sep - start)));
-        start = sep + 1;
-      }
-      item.Recursive = true;
-      item.ForFile = true;
-      item.ForDir = true;
-      item.WildcardMatching = false;
-      censorRoot.AddItem(true, item);
-
-      UString relWin = paths[i];
-      relWin.Replace(L'/', L'\\');
-      while (relWin.Len() > 0 && relWin[0] == L'\\') relWin.Delete(0);
-      while (relWin.Len() > 0 && relWin.Back() == L'\\') relWin.DeleteBack();
-      if (!relWin.IsEmpty())
-        extractedFiles.Add(outDir + relWin);
-    }
-
-    UStringVector ap, apf;
-    ap.Add(arcPath);
-    apf.Add(arcPath);
-    UString errMsg;
-    CDecompressStat st;
-    LoadGlobalCodecs();
-    const HRESULT hr = Extract(g_CodecsObj, CObjectVector<COpenType>(), CIntVector(),
-        ap, apf, censorRoot, eo, &openCb, extCb, extCb, NULL, errMsg, st);
-    if (hr == S_OK && extCb->LastError.IsEmpty())
-    {
-      Sink->StartDragOutFiles(extractedFiles);
-      Sink->SendRpcReply(id, true, L"{\"started\":true}");
-    }
-    else
-    {
-      Sink->SendRpcReply(id, false, !extCb->LastError.IsEmpty() ? extCb->LastError : L"Drag-out extract failed");
-    }
+    CServiceVirtualDragProvider *prov = new CServiceVirtualDragProvider(
+        arcPath, arcPass, arcCp, arcEnc, estSize, baseFwd,
+        dragRoots, dragIsDir, extractPaths, relPaths);
+    Sink->StartVirtualDrag(specs, prov);
+    Sink->SendRpcReply(id, true, L"{\"started\":true}");
   }
 
   void HandleRecoverPassword(Int64 id, const UString &arcPath, const UString &mode,
@@ -3086,8 +3285,6 @@ static THREAD_FUNC_DECL AsyncWorkerProc(void *p)
     a->Svc->HandleBatchExtract(a->Str1, a->Vec1, a->Str2, a->Bool1, a->Bool2, a->Bool3, a->Bool4);
   else if (a->Method == L"archive.readEntryBytes")
     a->Svc->HandleReadEntryBytes(a->Id, a->Str1);
-  else if (a->Method == L"archive.dragOut")
-    a->Svc->HandleDragOut(a->Id, a->Vec1);
   else if (a->Method == L"tools.recoverPassword")
     a->Svc->HandleRecoverPassword(a->Id, a->Str1, a->Str2, a->Int1, a->Int2, a->Str3, a->Bool1 ? 30 : 15);
   else if (a->Method == L"tools.repairZip")
@@ -3608,18 +3805,16 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
 
   if (method == L"archive.dragOut")
   {
-    CAsyncTaskArg *arg = new CAsyncTaskArg();
-    arg->Svc = _impl;
-    arg->Id = id;
-    arg->Method = method;
+    UStringVector paths;
     const NModernJson::CVal *arr = params.Get(L"paths");
     if (arr && arr->Type == NModernJson::kArray)
     {
       for (unsigned i = 0; i < arr->Arr.Size(); i++)
         if (arr->Arr[i].Type == NModernJson::kString)
-          arg->Vec1.Add(arr->Arr[i].StrVal);
+          paths.Add(arr->Arr[i].StrVal);
     }
-    LaunchAsync(arg);
+    const UString baseDir = params.GetStr(L"baseDir");
+    _impl->HandleStartVirtualDrag(id, paths, baseDir);
     return;
   }
 

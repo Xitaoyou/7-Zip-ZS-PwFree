@@ -117,6 +117,7 @@ const wchar_t * const kAppOrigin = L"https://app.unlockzip.local/";
 const wchar_t * const kIconOrigin = L"https://icon.unlockzip.local/";
 const UINT WM_APP_POST_JSON = WM_APP + 101;
 const UINT WM_APP_DO_DRAG_DROP = WM_APP + 102;
+const UINT WM_APP_DO_VIRTUAL_DRAG = WM_APP + 103;
 const ULONG_PTR kCopyDataOpenPath = 0x555A4950; // 'UZIP'
 
 class CSimpleDropSource Z7_final : public IDropSource
@@ -242,6 +243,174 @@ public:
   HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC *, DWORD, IAdviseSink *, DWORD *) Z7_override { return OLE_E_ADVISENOTSUPPORTED; }
   HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) Z7_override { return OLE_E_ADVISENOTSUPPORTED; }
   HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA **) Z7_override { return OLE_E_ADVISENOTSUPPORTED; }
+};
+
+class CVirtualDropDataObject Z7_final : public IDataObject
+{
+  LONG _ref;
+  HWND _ownerHwnd;
+  CObjectVector<NModernApp::CVirtualDragItem> _items;
+  NModernApp::IVirtualDragProvider *_provider;
+  CLIPFORMAT _cfFileDesc;
+  CLIPFORMAT _cfFileCont;
+  CLIPFORMAT _cfPrefEffect;
+  bool _triedExtract;
+  bool _extractOk;
+  UString _tempDir;
+
+  bool EnsureExtracted()
+  {
+    if (_triedExtract) return _extractOk;
+    _triedExtract = true;
+    wchar_t tmpBuf[MAX_PATH];
+    if (::GetTempPathW(MAX_PATH, tmpBuf) == 0) return false;
+    _tempDir = tmpBuf;
+    _tempDir += L"UnlockZipDrag\\";
+    wchar_t tbuf[32];
+    wsprintfW(tbuf, L"%lu\\", ::GetTickCount());
+    _tempDir += tbuf;
+    ::CreateDirectoryW(UString(tmpBuf) + L"UnlockZipDrag", NULL);
+    ::CreateDirectoryW(_tempDir, NULL);
+    if (_provider && _provider->ExtractToTemp(_tempDir, _ownerHwnd) == S_OK)
+      _extractOk = true;
+    return _extractOk;
+  }
+
+public:
+  CVirtualDropDataObject(HWND ownerHwnd, const CObjectVector<NModernApp::CVirtualDragItem> &items,
+      NModernApp::IVirtualDragProvider *provider)
+    : _ref(1), _ownerHwnd(ownerHwnd), _items(items), _provider(provider),
+      _triedExtract(false), _extractOk(false)
+  {
+    _cfFileDesc = (CLIPFORMAT)::RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW);
+    _cfFileCont = (CLIPFORMAT)::RegisterClipboardFormatW(CFSTR_FILECONTENTS);
+    _cfPrefEffect = (CLIPFORMAT)::RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+  }
+  ~CVirtualDropDataObject()
+  {
+    delete _provider;
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) Z7_override
+  {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_IDataObject)
+    {
+      *ppv = static_cast<IDataObject *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() Z7_override { return (ULONG)::InterlockedIncrement(&_ref); }
+  ULONG STDMETHODCALLTYPE Release() Z7_override
+  {
+    const LONG r = ::InterlockedDecrement(&_ref);
+    if (r == 0) delete this;
+    return (ULONG)r;
+  }
+
+  HRESULT STDMETHODCALLTYPE GetData(FORMATETC *fmt, STGMEDIUM *med) Z7_override
+  {
+    if (!fmt || !med) return E_INVALIDARG;
+    ZeroMemory(med, sizeof(*med));
+    if (fmt->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
+
+    if (fmt->cfFormat == _cfFileDesc && (fmt->tymed & TYMED_HGLOBAL) != 0)
+    {
+      const unsigned n = _items.Size();
+      if (n == 0) return E_UNEXPECTED;
+      const size_t sz = sizeof(FILEGROUPDESCRIPTORW) + (size_t)(n - 1) * sizeof(FILEDESCRIPTORW);
+      HGLOBAL hMem = ::GlobalAlloc(GHND | GMEM_SHARE, sz);
+      if (!hMem) return E_OUTOFMEMORY;
+      FILEGROUPDESCRIPTORW *fgd = (FILEGROUPDESCRIPTORW *)::GlobalLock(hMem);
+      if (!fgd) { ::GlobalFree(hMem); return E_OUTOFMEMORY; }
+      fgd->cItems = n;
+      for (unsigned i = 0; i < n; i++)
+      {
+        FILEDESCRIPTORW &fd = fgd->fgd[i];
+        fd.dwFlags = FD_ATTRIBUTES | FD_FILESIZE | FD_PROGRESSUI;
+        fd.dwFileAttributes = _items[i].IsDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+        fd.nFileSizeHigh = (DWORD)(_items[i].Size >> 32);
+        fd.nFileSizeLow = (DWORD)(_items[i].Size & 0xFFFFFFFFu);
+        wcsncpy_s(fd.cFileName, MAX_PATH, _items[i].RelPath, _TRUNCATE);
+      }
+      ::GlobalUnlock(hMem);
+      med->tymed = TYMED_HGLOBAL;
+      med->hGlobal = hMem;
+      med->pUnkForRelease = NULL;
+      return S_OK;
+    }
+
+    if (fmt->cfFormat == _cfFileCont && (fmt->tymed & TYMED_ISTREAM) != 0)
+    {
+      if (fmt->lindex < 0 || (unsigned)fmt->lindex >= _items.Size() || _items[(unsigned)fmt->lindex].IsDir)
+        return DV_E_LINDEX;
+      if (!EnsureExtracted())
+        return E_FAIL;
+      const UString fullPath = _tempDir + _items[(unsigned)fmt->lindex].RelPath;
+      IStream *stm = NULL;
+      const HRESULT hr = ::SHCreateStreamOnFileEx(fullPath, STGM_READ | STGM_SHARE_DENY_WRITE,
+          FILE_ATTRIBUTE_NORMAL, FALSE, NULL, &stm);
+      if (FAILED(hr) || !stm) return E_FAIL;
+      med->tymed = TYMED_ISTREAM;
+      med->pstm = stm;
+      med->pUnkForRelease = NULL;
+      return S_OK;
+    }
+
+    if (fmt->cfFormat == _cfPrefEffect && (fmt->tymed & TYMED_HGLOBAL) != 0)
+    {
+      HGLOBAL hMem = ::GlobalAlloc(GHND | GMEM_SHARE, sizeof(DWORD));
+      if (!hMem) return E_OUTOFMEMORY;
+      DWORD *pdw = (DWORD *)::GlobalLock(hMem);
+      if (pdw) { *pdw = DROPEFFECT_COPY; ::GlobalUnlock(hMem); }
+      med->tymed = TYMED_HGLOBAL;
+      med->hGlobal = hMem;
+      med->pUnkForRelease = NULL;
+      return S_OK;
+    }
+
+    return DV_E_FORMATETC;
+  }
+  HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC *, STGMEDIUM *) Z7_override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE QueryGetData(FORMATETC *fmt) Z7_override
+  {
+    if (!fmt) return E_INVALIDARG;
+    if (fmt->dwAspect != DVASPECT_CONTENT) return DV_E_DVASPECT;
+    if (fmt->cfFormat == _cfFileDesc && (fmt->tymed & TYMED_HGLOBAL) != 0) return S_OK;
+    if (fmt->cfFormat == _cfFileCont && (fmt->tymed & TYMED_ISTREAM) != 0) return S_OK;
+    if (fmt->cfFormat == _cfPrefEffect && (fmt->tymed & TYMED_HGLOBAL) != 0) return S_OK;
+    return DV_E_FORMATETC;
+  }
+  HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC *, FORMATETC *out) Z7_override
+  {
+    if (out) out->ptd = NULL;
+    return E_NOTIMPL;
+  }
+  HRESULT STDMETHODCALLTYPE SetData(FORMATETC *, STGMEDIUM *, BOOL) Z7_override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD dwDirection, IEnumFORMATETC **ppenum) Z7_override
+  {
+    if (!ppenum) return E_POINTER;
+    *ppenum = NULL;
+    if (dwDirection != DATADIR_GET) return E_NOTIMPL;
+    FORMATETC fes[3] = {
+      { _cfFileDesc, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL },
+      { _cfFileCont, NULL, DVASPECT_CONTENT, -1, TYMED_ISTREAM },
+      { _cfPrefEffect, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL }
+    };
+    return ::SHCreateStdEnumFmtEtc(3, fes, ppenum);
+  }
+  HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC *, DWORD, IAdviseSink *, DWORD *) Z7_override { return OLE_E_ADVISENOTSUPPORTED; }
+  HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) Z7_override { return OLE_E_ADVISENOTSUPPORTED; }
+  HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA **) Z7_override { return OLE_E_ADVISENOTSUPPORTED; }
+};
+
+struct CVirtualDragPayload
+{
+  CObjectVector<NModernApp::CVirtualDragItem> Items;
+  NModernApp::IVirtualDragProvider *Provider;
 };
 
 struct CIconCacheItem
@@ -493,6 +662,20 @@ public:
       delete copy;
   }
 
+  void StartVirtualDrag(const CObjectVector<NModernApp::CVirtualDragItem> &items,
+      NModernApp::IVirtualDragProvider *provider) Z7_override
+  {
+    if (!Hwnd || items.IsEmpty() || !provider) { delete provider; return; }
+    CVirtualDragPayload *p = new CVirtualDragPayload();
+    p->Items = items;
+    p->Provider = provider;
+    if (!::PostMessageW(Hwnd, WM_APP_DO_VIRTUAL_DRAG, 0, (LPARAM)p))
+    {
+      delete p->Provider;
+      delete p;
+    }
+  }
+
   void PostJsonToJs(const UString &json)
   {
     if (!Hwnd) return;
@@ -701,7 +884,7 @@ public:
     }
     if (method == L"app.ping")
     {
-      PostRpcReply(id, true, L"{\"version\":\"v3.8.6\"}");
+      PostRpcReply(id, true, L"{\"version\":\"v3.8.7\"}");
       return;
     }
     if (method == L"app.takeInitialLaunch")
@@ -1219,22 +1402,24 @@ public:
         }
         return 0;
       }
-      case WM_APP_DO_DRAG_DROP:
+      case WM_APP_DO_VIRTUAL_DRAG:
       {
-        UStringVector *paths = (UStringVector *)lParam;
-        if (paths)
+        CVirtualDragPayload *p = (CVirtualDragPayload *)lParam;
+        if (p)
         {
-          if (!paths->IsEmpty())
+          if (!p->Items.IsEmpty() && p->Provider)
           {
             ::ReleaseCapture();
-            IDataObject *dataObj = new CDropFilesDataObject(*paths);
+            IDataObject *dataObj = new CVirtualDropDataObject(Hwnd, p->Items, p->Provider);
+            p->Provider = NULL;
             IDropSource *dropSrc = new CSimpleDropSource();
             DWORD effect = DROPEFFECT_NONE;
             ::DoDragDrop(dataObj, dropSrc, DROPEFFECT_COPY, &effect);
             dropSrc->Release();
             dataObj->Release();
           }
-          delete paths;
+          delete p->Provider;
+          delete p;
         }
         return 0;
       }

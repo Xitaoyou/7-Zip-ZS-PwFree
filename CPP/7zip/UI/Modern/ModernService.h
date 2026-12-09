@@ -8,6 +8,20 @@
 
 namespace NModernApp {
 
+struct CVirtualDragItem
+{
+  UString RelPath;
+  bool IsDir;
+  UInt64 Size;
+};
+
+class IVirtualDragProvider
+{
+public:
+  virtual ~IVirtualDragProvider() {}
+  virtual HRESULT ExtractToTemp(const UString &outDir, HWND ownerHwnd) = 0;
+};
+
 class IModernEventSink
 {
 public:
@@ -17,6 +31,7 @@ public:
   virtual HWND GetOwnerHwnd() const = 0;
   virtual void SetDarkMode(bool isDark) = 0;
   virtual void StartDragOutFiles(const UStringVector &filePaths) = 0;
+  virtual void StartVirtualDrag(const CObjectVector<CVirtualDragItem> &items, IVirtualDragProvider *provider) = 0;
 };
 
 class CModernService

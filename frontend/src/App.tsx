@@ -1293,7 +1293,7 @@ export default function App() {
                   canGoUp={!search && arcDir !== ''}
                   selected={selectedItems}
                   activePreviewPath={previewItem?.fullPath}
-                  onToggleSelect={toggleSelectItem}
+                  onSelectChange={setSelectedItems}
                   onGoUp={() => {
                     const parts = arcDir.split('/').filter(Boolean)
                     parts.pop()
@@ -1306,26 +1306,8 @@ export default function App() {
                     ipcCall('archive.preview', { fullPath }).catch(() => {})
                   }}
                   onQuickPreview={openQuickPreview}
-                  onDragOut={async (fullPath) => {
-                    if (arcInfo?.encrypted && !arcInfo.pwSource && !pwInput) {
-                      try {
-                        const clip = await ipcCall<{ found: boolean; password?: string }>('archive.tryClipboard')
-                        if (clip.found && clip.password) {
-                          setPwInput(clip.password)
-                          setArcInfo((prev) => (prev ? { ...prev, pwSource: 'clipboard' } : prev))
-                        } else {
-                          loadVault()
-                          setShowPwModalAdv(false)
-                          setClipSuggestion(null)
-                          setExtractPwPrompt({ pickDir: false })
-                          return
-                        }
-                      } catch { /* ignore */ }
-                    }
-                    const dragPaths = selectedItems.has(fullPath) && selectedItems.size > 1
-                      ? Array.from(selectedItems)
-                      : [fullPath]
-                    ipcCall('archive.dragOut', { paths: dragPaths }).catch((e) => {
+                  onDragOut={(dragPaths) => {
+                    ipcCall('archive.dragOut', { paths: dragPaths, baseDir: arcDir }).catch((e) => {
                       setArcErr(e instanceof Error ? e.message : '拖出失败')
                     })
                   }}
