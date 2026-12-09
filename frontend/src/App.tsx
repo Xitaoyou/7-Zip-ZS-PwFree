@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type CSSProperties } from 'react'
 import {
   Archive, ArrowLeft, CheckCircle2, ChevronDown, ChevronRight, ChevronUp,
-  FolderOpen, KeyRound, Minus, Moon, PackagePlus, Plus, Search, Settings,
+  Eye, EyeOff, FolderOpen, KeyRound, Minus, Moon, PackagePlus, Plus, Search, Settings,
   ShieldAlert, ShieldCheck, Square, Sun, Trash2, X
 } from 'lucide-react'
 import {
@@ -84,6 +84,8 @@ export default function App() {
   const [needPwPath, setNeedPwPath] = useState<string | null>(null)
   const [extractPwPrompt, setExtractPwPrompt] = useState<{ pickDir: boolean } | null>(null)
   const [pwInput, setPwInput] = useState('')
+  const [showPw, setShowPw] = useState(false)
+  const [openingArc, setOpeningArc] = useState<string | null>(null)
   const [savePwToVault, setSavePwToVault] = useState(true)
   const [communityUploadEnabled, setCommunityUploadEnabled] = useState(false)
   const [skipContribute, setSkipContribute] = useState(false)
@@ -176,6 +178,7 @@ export default function App() {
     setNeedPwPath(null)
     setExtractPwPrompt(null)
     if (!password) setPwInput('')
+    setOpeningArc(path)
     try {
       const res = await ipcCall<OpenArchiveResult & { needPassword?: boolean }>('archive.open', {
         path,
@@ -210,6 +213,8 @@ export default function App() {
     } catch (e) {
       setArcErr(e instanceof Error ? e.message : '无法打开压缩包')
       setFailedArcPath(path)
+    } finally {
+      setOpeningArc(null)
     }
   }, [loadVault])
 
@@ -767,15 +772,27 @@ export default function App() {
                   <KeyRound className="h-4 w-4 text-amber-500" />
                   输入解压密码
                 </div>
-                <input
-                  type="password"
-                  autoFocus
-                  value={pwInput}
-                  onChange={(e) => setPwInput(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && openArchive(needPwPath, pwInput, arcCodepage, savePwToVault, skipContribute)}
-                  placeholder="密码..."
-                  className="mt-3 w-full rounded-xl border border-black/[0.1] bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
-                />
+                <div className="relative mt-3 flex items-center">
+                  <input
+                    type="text"
+                    autoComplete="off"
+                    autoFocus
+                    value={pwInput}
+                    onChange={(e) => setPwInput(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && openArchive(needPwPath, pwInput, arcCodepage, savePwToVault, skipContribute)}
+                    placeholder="支持中文/英文密码..."
+                    style={showPw ? undefined : ({ WebkitTextSecurity: 'disc' } as CSSProperties)}
+                    className="w-full rounded-xl border border-black/[0.1] bg-white py-2 pl-3 pr-9 text-sm outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPw(!showPw)}
+                    title={showPw ? '隐藏密码' : '显示密码'}
+                    className="absolute right-2 flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                  >
+                    {showPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
                 {clipSuggestion && (
                   <button
                     type="button"
@@ -1386,14 +1403,26 @@ export default function App() {
               </div>
 
               <div>
-                <label className="mb-1.5 block text-xs text-neutral-500 dark:text-neutral-400">密码（可选）</label>
-                <input
-                  type="password"
-                  value={compPw}
-                  onChange={(e) => setCompPw(e.target.value)}
-                  placeholder="留空不加密"
-                  className="w-full rounded-xl border border-black/[0.09] bg-transparent px-3 py-2 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1]"
-                />
+                <label className="mb-1.5 block text-xs text-neutral-500 dark:text-neutral-400">密码（可选，支持中文）</label>
+                <div className="relative flex items-center">
+                  <input
+                    type="text"
+                    autoComplete="off"
+                    value={compPw}
+                    onChange={(e) => setCompPw(e.target.value)}
+                    placeholder="留空不加密，支持中英文密码"
+                    style={showPw ? undefined : ({ WebkitTextSecurity: 'disc' } as CSSProperties)}
+                    className="w-full rounded-xl border border-black/[0.09] bg-transparent py-2 pl-3 pr-9 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPw(!showPw)}
+                    title={showPw ? '隐藏密码' : '显示密码'}
+                    className="absolute right-1.5 flex h-7 w-7 items-center justify-center rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                  >
+                    {showPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
                 {vaultEntries.length > 0 && (
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     {vaultEntries.slice(0, 5).map((v) => (
@@ -1659,21 +1688,33 @@ export default function App() {
               此压缩包已加密
             </div>
             <p className="mt-1 text-xs text-neutral-400">请输入解压密码以继续</p>
-            <input
-              type="password"
-              autoFocus
-              value={pwInput}
-              onChange={(e) => setPwInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  const pick = extractPwPrompt.pickDir
-                  setExtractPwPrompt(null)
-                  runExtractNow(pick, pwInput)
-                }
-              }}
-              placeholder="输入密码..."
-              className="mt-3 w-full rounded-xl border border-black/[0.1] bg-transparent px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-white/[0.12]"
-            />
+            <div className="relative mt-3 flex items-center">
+              <input
+                type="text"
+                autoComplete="off"
+                autoFocus
+                value={pwInput}
+                onChange={(e) => setPwInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const pick = extractPwPrompt.pickDir
+                    setExtractPwPrompt(null)
+                    runExtractNow(pick, pwInput)
+                  }
+                }}
+                placeholder="输入密码（支持中文）..."
+                style={showPw ? undefined : ({ WebkitTextSecurity: 'disc' } as CSSProperties)}
+                className="w-full rounded-xl border border-black/[0.1] bg-transparent py-2 pl-3 pr-9 text-sm outline-none focus:border-blue-500 dark:border-white/[0.12]"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPw(!showPw)}
+                title={showPw ? '隐藏密码' : '显示密码'}
+                className="absolute right-2 flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+              >
+                {showPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
             {clipSuggestion && (
               <button
                 type="button"
@@ -1768,6 +1809,24 @@ export default function App() {
                 开始解压
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* OPENING & SMART UNLOCK OVERLAY */}
+      {openingArc && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/25 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-xs rounded-2xl bg-white p-5 text-center shadow-xl ring-1 ring-black/[0.08] dark:bg-neutral-900 dark:ring-white/[0.1]">
+            <div className="mx-auto h-6 w-6 animate-spin rounded-full border-2 border-blue-600 border-t-transparent" />
+            <div className="mt-3 text-sm font-medium">正在打开并尝试智能解锁</div>
+            <div className="mt-1 truncate text-xs text-neutral-400">{openingArc.split(/[\\/]/).pop()}</div>
+            <button
+              type="button"
+              onClick={() => ipcCall('archive.cancelOpen').catch(() => {})}
+              className="mt-4 rounded-lg bg-black/[0.05] px-3 py-1.5 text-xs font-medium text-neutral-600 transition hover:bg-black/[0.1] dark:bg-white/[0.08] dark:text-neutral-300"
+            >
+              跳过自动解锁，直接输入密码
+            </button>
           </div>
         </div>
       )}

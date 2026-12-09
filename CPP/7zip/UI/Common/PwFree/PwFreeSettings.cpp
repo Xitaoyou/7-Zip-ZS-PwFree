@@ -30,7 +30,7 @@ CSettings::CSettings():
     AllowHttpFallback(false),
     CommunityUpload(true),
     CloudBudgetMs(3000),
-    DictBudgetMs(120000),
+    DictBudgetMs(4000),
     // Off by default: a digits walk is only worth its time on a short numeric
     // password, and it would otherwise run for a minute on every archive the
     // other providers fail to open.

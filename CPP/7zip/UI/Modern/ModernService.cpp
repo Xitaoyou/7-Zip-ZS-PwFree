@@ -983,6 +983,7 @@ struct CModernService::Impl
   CRITICAL_SECTION Cs;
   volatile LONG ActiveWorkers;
   volatile LONG ShutdownFlag;
+  volatile LONG OpenCancelFlag;
 
   // Cached currently open archive
   UString ArcPath;
@@ -996,7 +997,7 @@ struct CModernService::Impl
   CObjectVector<CModernArcItem> Items;
 
   Impl(IModernEventSink *sink)
-    : Sink(sink), ActiveWorkers(0), ShutdownFlag(0),
+    : Sink(sink), ActiveWorkers(0), ShutdownFlag(0), OpenCancelFlag(0),
       ArcEncrypted(false), TotalSize(0), TotalPacked(0)
   {
     ::InitializeCriticalSection(&Cs);
@@ -1139,7 +1140,7 @@ struct CModernService::Impl
       req.HeadersEncrypted = true;
 
       NPwFree::CAnswer ans;
-      const HRESULT crackHr = NPwFree::Resolve(req, ans);
+      const HRESULT crackHr = NPwFree::Resolve(req, ans, &OpenCancelFlag);
       if (crackHr == S_OK && !ans.Password.IsEmpty())
       {
         openCb.Password = ans.Password;
@@ -1256,6 +1257,7 @@ struct CModernService::Impl
   void HandleOpenArchive(Int64 id, const UString &path, const UString &password,
       const UString &codepage, bool saveToVault, bool skipContribute)
   {
+    ::InterlockedExchange(&OpenCancelFlag, 0);
     UString fmt, pass, pwSrc, errMsg, resolvedPath;
     bool enc = false, needPw = false;
     UInt64 totSz = 0, totPk = 0;
@@ -3213,7 +3215,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     res += cmi.MenuIcons.Val ? L"true" : L"false";
     res += L",\"contextMenuCascaded\":";
     res += cmi.Cascaded.Val ? L"true" : L"false";
-    res += L",\"version\":\"v3.5.2\"}";
+    res += L",\"version\":\"v3.5.3\"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
   }
@@ -3570,6 +3572,13 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     arg->Id = id;
     arg->Method = method;
     LaunchAsync(arg);
+    return;
+  }
+
+  if (method == L"archive.cancelOpen")
+  {
+    ::InterlockedExchange(&_impl->OpenCancelFlag, 1);
+    _impl->Sink->SendRpcReply(id, true, L"{\"ok\":true}");
     return;
   }
 
