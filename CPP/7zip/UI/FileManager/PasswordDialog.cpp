@@ -44,6 +44,7 @@ struct CUnlockThreadRes
 {
   int Mode;
   bool Found;
+  bool FromCommunity;
   DWORD ElapsedMs;
   UString Password;
 };
@@ -55,6 +56,7 @@ static DWORD WINAPI UnlockDialogWorkerProc(LPVOID lp)
   CUnlockThreadRes *res = new CUnlockThreadRes();
   res->Mode = arg->Mode;
   res->Found = false;
+  res->FromCommunity = false;
   res->ElapsedMs = 0;
   const DWORD t0 = ::GetTickCount();
 
@@ -75,6 +77,7 @@ static DWORD WINAPI UnlockDialogWorkerProc(LPVOID lp)
           if (ver && ver->Check((const Byte *)(const char *)utf8, utf8.Len()))
           {
             res->Found = true;
+            res->FromCommunity = true;
             res->Password = cands[i];
             break;
           }
@@ -101,6 +104,7 @@ static DWORD WINAPI UnlockDialogWorkerProc(LPVOID lp)
         if (NPwFree::Resolve(req, ans, arg->CancelFlag) == S_OK && !ans.Password.IsEmpty())
         {
           res->Found = true;
+          res->FromCommunity = (ans.ProviderName == "Community");
           res->Password = ans.Password;
         }
       }
@@ -429,7 +433,7 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
         if (res->Found && !res->Password.IsEmpty())
         {
           Password = res->Password;
-          UnlockedFromCloud = (res->Mode == 1);
+          UnlockedFromCloud = res->FromCommunity;
           delete res;
           End(IDOK);
           return true;

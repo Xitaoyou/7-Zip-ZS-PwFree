@@ -2168,6 +2168,8 @@ struct CModernService::Impl
         {
           found = true;
           foundPw = ans.Password;
+          if (ans.ProviderName != "Community")
+            NPwFree::Community_ContributeAsync(us2fs(path), foundPw);
         }
       }
     }
