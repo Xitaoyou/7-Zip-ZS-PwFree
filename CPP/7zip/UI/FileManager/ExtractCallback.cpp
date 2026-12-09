@@ -708,41 +708,14 @@ Z7_COM7F_IMF(CExtractCallbackImp::CryptoGetTextPassword(BSTR *password))
   PasswordWasAsked = true;
   if (!PasswordIsDefined)
   {
-    #ifdef Z7_PWFREE
     #ifndef Z7_SFX
-    if (!_currentArchivePath.IsEmpty() && ::OpenClipboard(NULL))
+    if (CPasswordDialog::TryClipboardUnlock(_currentArchivePath, Password))
     {
-      HANDLE hClip = ::GetClipboardData(CF_UNICODETEXT);
-      UString clipPw;
-      if (hClip)
-      {
-        const wchar_t *ws = (const wchar_t *)::GlobalLock(hClip);
-        if (ws)
-        {
-          clipPw = ws;
-          ::GlobalUnlock(hClip);
-        }
-      }
-      ::CloseClipboard();
-      clipPw.Trim();
-      if (!clipPw.IsEmpty() && clipPw.Len() <= 128)
-      {
-        AString utf8;
-        ConvertUnicodeToUTF8(clipPw, utf8);
-        NPwFree::IVerify *ver = NPwFree::CreateVerifier(_currentArchivePath, (UInt32)(Int32)-1);
-        const bool ok = (ver && ver->Check((const Byte *)(const char *)utf8, utf8.Len()));
-        delete ver;
-        if (ok)
-        {
-          Password = clipPw;
-          PasswordIsDefined = true;
-          if (ProgressDialog)
-            ProgressDialog->Sync.Set_Status(L"\x5DF2\x4ECE\x526A\x8D34\x677F\x81EA\x52A8\x89E3\x9501");
-          return StringToBstr(Password, password);
-        }
-      }
+      PasswordIsDefined = true;
+      if (ProgressDialog)
+        ProgressDialog->Sync.Set_Status(L"\x5DF2\x4ECE\x526A\x8D34\x677F\x81EA\x52A8\x89E3\x9501");
+      return StringToBstr(Password, password);
     }
-    #endif
     #endif
 
     CPasswordDialog dialog;
@@ -760,15 +733,7 @@ Z7_COM7F_IMF(CExtractCallbackImp::CryptoGetTextPassword(BSTR *password))
     #ifndef Z7_SFX
     if (dialog.ShowPassword != showPassword)
       NExtract::Save_ShowPassword(dialog.ShowPassword);
-    #ifdef Z7_PWFREE
-    if (!Password.IsEmpty())
-    {
-      if (dialog.SaveToVault)
-        NPwFree::Vault_Add(Password, L"");
-      if (!dialog.SkipContribute && !_currentArchivePath.IsEmpty())
-        NPwFree::Community_ContributeAsync(_currentArchivePath, Password);
-    }
-    #endif
+    CPasswordDialog::HandlePostUnlock(_currentArchivePath, Password, dialog.SaveToVault, dialog.SkipContribute, dialog.UnlockedFromCloud);
     #endif
   }
   return StringToBstr(Password, password);

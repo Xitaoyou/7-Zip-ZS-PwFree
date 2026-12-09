@@ -12,6 +12,7 @@
 #include "../Common/PwFree/PwFree.h"
 #include "../Common/PwFree/PwFreeVault.h"
 #include "../Common/PwFree/PwFreeCommunity.h"
+#include "../Common/PwFree/PwFreeSettings.h"
 #include "../Common/PwFree/PwFreeVerify.h"
 #endif
 #endif
@@ -188,7 +189,10 @@ void CPasswordDialog::ComputeLayout(int w, int h, int dpi)
     const int advY = cardsY + cardsH + NModernWin32::ScalePx(28, dpi);
     const int rowH = NModernWin32::ScalePx(22, dpi);
     _rcSaveVault   = { pad, advY, w - pad, advY + rowH };
-    _rcSkipContrib = { pad, advY + rowH + NModernWin32::ScalePx(4, dpi), w - pad, advY + rowH * 2 + NModernWin32::ScalePx(4, dpi) };
+    if (_communityEnabled)
+      _rcSkipContrib = { pad, advY + rowH + NModernWin32::ScalePx(4, dpi), w - pad, advY + rowH * 2 + NModernWin32::ScalePx(4, dpi) };
+    else
+      _rcSkipContrib = { 0, 0, 0, 0 };
   }
   else
   {
@@ -212,7 +216,8 @@ void CPasswordDialog::ToggleAdvanced()
   RECT r;
   ::GetWindowRect(*this, &r);
   const int w = r.right - r.left;
-  const int h = NModernWin32::ScalePx(_advOpen ? 332 : 276, dpi);
+  const int expH = _communityEnabled ? 332 : 308;
+  const int h = NModernWin32::ScalePx(_advOpen ? expH : 276, dpi);
   ::SetWindowPos(*this, NULL, r.left, r.top, w, h, SWP_NOZORDER | SWP_NOMOVE);
   ComputeLayout(w, h, dpi);
   ::InvalidateRect(*this, NULL, FALSE);
@@ -231,8 +236,72 @@ int CPasswordDialog::HitTestBtn(int x, int y) const
   if (::PtInRect(&_rcOk, pt)) return 9;
   if (::PtInRect(&_rcAdvToggle, pt)) return 10;
   if (_advOpen && ::PtInRect(&_rcSaveVault, pt)) return 11;
-  if (_advOpen && ::PtInRect(&_rcSkipContrib, pt)) return 12;
+  if (_advOpen && _communityEnabled && ::PtInRect(&_rcSkipContrib, pt)) return 12;
   return 0;
+}
+
+bool CPasswordDialog::TryClipboardUnlock(const FString &arcPath, UString &outPw)
+{
+  #ifdef Z7_PWFREE
+  if (arcPath.IsEmpty() || !::OpenClipboard(NULL))
+    return false;
+  HANDLE hClip = ::GetClipboardData(CF_UNICODETEXT);
+  UString clipPw;
+  if (hClip)
+  {
+    const wchar_t *ws = (const wchar_t *)::GlobalLock(hClip);
+    if (ws)
+    {
+      clipPw = ws;
+      ::GlobalUnlock(hClip);
+    }
+  }
+  ::CloseClipboard();
+  clipPw.Trim();
+  if (clipPw.IsEmpty() || clipPw.Len() > 128)
+    return false;
+  AString utf8;
+  ConvertUnicodeToUTF8(clipPw, utf8);
+  NPwFree::IVerify *ver = NPwFree::CreateVerifier(arcPath, (UInt32)(Int32)-1);
+  const bool ok = (ver && ver->Check((const Byte *)(const char *)utf8, utf8.Len()));
+  delete ver;
+  if (!ok)
+    return false;
+  outPw = clipPw;
+  NPwFree::Community_ContributeAsync(arcPath, outPw);
+  return true;
+  #else
+  (void)arcPath; (void)outPw;
+  return false;
+  #endif
+}
+
+void CPasswordDialog::HandlePostUnlock(const FString &arcPath, const UString &pw,
+    bool saveToVault, bool skipContribute, bool unlockedFromCloud)
+{
+  #ifdef Z7_PWFREE
+  if (pw.IsEmpty())
+    return;
+  if (!arcPath.IsEmpty())
+  {
+    AString utf8;
+    ConvertUnicodeToUTF8(pw, utf8);
+    NPwFree::IVerify *ver = NPwFree::CreateVerifier(arcPath, (UInt32)(Int32)-1);
+    if (ver)
+    {
+      const bool valid = ver->Check((const Byte *)(const char *)utf8, utf8.Len());
+      delete ver;
+      if (!valid)
+        return;
+    }
+  }
+  if (saveToVault)
+    NPwFree::Vault_Add(pw, L"");
+  if (!skipContribute && !unlockedFromCloud && !arcPath.IsEmpty())
+    NPwFree::Community_ContributeAsync(arcPath, pw);
+  #else
+  (void)arcPath; (void)pw; (void)saveToVault; (void)skipContribute; (void)unlockedFromCloud;
+  #endif
 }
 
 void CPasswordDialog::ShowVaultMenu()
@@ -360,6 +429,7 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
         if (res->Found && !res->Password.IsEmpty())
         {
           Password = res->Password;
+          UnlockedFromCloud = (res->Mode == 1);
           delete res;
           End(IDOK);
           return true;
@@ -607,7 +677,8 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
                 &sfLeft, &secBr);
           };
           drawChk(_rcSaveVault, L"\x8BB0\x4F4F\x5230\x5E38\x7528\x5BC6\x7801\x672C", SaveToVault, _hoverBtn == 11);
-          drawChk(_rcSkipContrib, L"\x672C\x6B21\x4E0D\x8D21\x732E\x5230\x4E91\x7AEF\x5BC6\x7801\x672C", SkipContribute, _hoverBtn == 12);
+          if (_communityEnabled)
+            drawChk(_rcSkipContrib, L"\x672C\x6B21\x4E0D\x8D21\x732E\x5230\x4E91\x7AEF\x5BC6\x7801\x672C", SkipContribute, _hoverBtn == 12);
         }
 
         g.DrawString(_advOpen ? L"\x9AD8\x7EA7 \x25B4" : L"\x9AD8\x7EA7 \x25BE", -1, &subFont,
@@ -641,6 +712,13 @@ bool CPasswordDialog::OnInit()
   #ifndef Z7_SFX
   NModernWin32::EnsureGdiPlus();
   _modernDark = NModernWin32::ResolveDarkMode();
+  #ifdef Z7_PWFREE
+  {
+    NPwFree::CSettings pws;
+    pws.Load();
+    _communityEnabled = pws.CommunityUpload;
+  }
+  #endif
 
   LONG_PTR st = ::GetWindowLongPtrW(*this, GWL_STYLE);
   st &= ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME);

@@ -71,24 +71,19 @@ HRESULT COpenArchiveCallback::Open_CryptoGetTextPassword(BSTR *password)
   PasswordWasAsked = true;
   if (!PasswordIsDefined)
   {
-    #ifdef Z7_PWFREE
-    // Ask the recovery chain first. FindPassword_ForArc() only reports success
-    // for a password it has actually verified against the archive, so a
-    // failure here falls through to the normal dialog with no side effects.
-    if (!ArcPath.IsEmpty())
+    #ifndef Z7_SFX
+    if (CPasswordDialog::TryClipboardUnlock(ArcPath, Password))
     {
-      UString note;
-      if (NPwFree::FindPassword_ForArc2(ArcPath, true, Password, note) == S_OK)
-      {
-        PasswordIsDefined = true;
-        if (!note.IsEmpty())
-          ProgressDialog.Sync.Set_Status(note);
-        return StringToBstr(Password, password);
-      }
+      PasswordIsDefined = true;
+      ProgressDialog.Sync.Set_Status(L"\x5DF2\x4ECE\x526A\x8D34\x677F\x81EA\x52A8\x89E3\x9501");
+      return StringToBstr(Password, password);
     }
     #endif
 
     CPasswordDialog dialog;
+    #ifndef Z7_SFX
+    dialog.ArchivePath = ArcPath;
+    #endif
     bool showPassword = NExtract::Read_ShowPassword();
     dialog.ShowPassword = showPassword;
    
@@ -100,6 +95,9 @@ HRESULT COpenArchiveCallback::Open_CryptoGetTextPassword(BSTR *password)
     PasswordIsDefined = true;
     if (dialog.ShowPassword != showPassword)
       NExtract::Save_ShowPassword(dialog.ShowPassword);
+    #ifndef Z7_SFX
+    CPasswordDialog::HandlePostUnlock(ArcPath, Password, dialog.SaveToVault, dialog.SkipContribute, dialog.UnlockedFromCloud);
+    #endif
   }
   return StringToBstr(Password, password);
   // COM_TRY_END

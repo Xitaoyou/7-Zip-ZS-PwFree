@@ -20,6 +20,7 @@ class CPasswordDialog: public NWindows::NControl::CModalDialog
   UString _inlineStatus;
   bool _inlineOk;
   bool _advOpen;
+  bool _communityEnabled;
   int _hoverBtn;   // 0=none, 1=close, 2=eye, 3=vault, 5=cloud, 6=local, 7=recover, 8=cancel, 9=ok, 10=adv, 11=saveVault, 12=skipContrib
   int _pressedBtn;
   RECT _rcClose, _rcInputBox, _rcEye, _rcVault;
@@ -45,14 +46,20 @@ public:
   bool ShowPassword;
   bool SaveToVault;
   bool SkipContribute;
+  bool UnlockedFromCloud;
+
+  #ifndef Z7_SFX
+  static bool TryClipboardUnlock(const FString &arcPath, UString &outPw);
+  static void HandlePostUnlock(const FString &arcPath, const UString &pw, bool saveToVault, bool skipContribute, bool unlockedFromCloud);
+  #endif
   
   CPasswordDialog():
     #ifndef Z7_SFX
     _modernDark(false), _editBrush(NULL), _editFont(NULL),
-    _unlockBusy(0), _unlockCancel(0), _inlineOk(false), _advOpen(false),
+    _unlockBusy(0), _unlockCancel(0), _inlineOk(false), _advOpen(false), _communityEnabled(false),
     _hoverBtn(0), _pressedBtn(0),
     #endif
-    ShowPassword(false), SaveToVault(false), SkipContribute(false) {}
+    ShowPassword(false), SaveToVault(false), SkipContribute(false), UnlockedFromCloud(false) {}
   INT_PTR Create(HWND parentWindow = NULL) { return CModalDialog::Create(IDD_PASSWORD, parentWindow); }
 };
 
