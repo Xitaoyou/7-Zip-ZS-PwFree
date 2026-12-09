@@ -27,6 +27,7 @@
 #include "../Common/ArchiveOpenCallback.h"
 #include "../Common/AutoUpdate.h"
 #include "../Common/Extract.h"
+#include "../../Common/FilePathAutoRename.h"
 #include "../Common/LoadCodecs.h"
 #include "../Common/OpenArchive.h"
 #include "../Common/PropIDUtils.h"
@@ -1908,8 +1909,25 @@ struct CModernService::Impl
       const UString &methodName, Int64 threads, const UString &solidMode,
       const UString &volumeSize, bool skipContribute,
       const UString &dictSize, const UString &wordSize, const UString &encMethod,
-      bool sfxMode, const UString &updateMode, const UString &extraParams)
+      bool sfxMode, const UString &updateMode, const UString &extraParams,
+      bool overwriteExisting)
   {
+    if (overwriteExisting && updateMode == L"add")
+    {
+      if (NFind::DoesFileOrDirExist(us2fs(outPath)))
+        NDir::DeleteFileAlways(us2fs(outPath));
+      if (ParseVolumeSizeBytes(volumeSize) >= 1024ULL)
+      {
+        for (unsigned vi = 1; vi <= 999; vi++)
+        {
+          wchar_t vb[8];
+          wsprintfW(vb, L".%03u", vi);
+          FString vf = us2fs(outPath + vb);
+          if (!NFind::DoesFileOrDirExist(vf)) break;
+          NDir::DeleteFileAlways(vf);
+        }
+      }
+    }
     // Evihcra archive expansion (2x-10x) runs directly via headless expander
     if (NArchiveExpander::IsExpandLevel((UInt32)level))
     {
@@ -3050,7 +3068,7 @@ static THREAD_FUNC_DECL AsyncWorkerProc(void *p)
   else if (a->Method == L"compress.start")
     a->Svc->HandleCompress(a->Str1, a->Vec1, a->Str2, a->Str3, a->Int1, a->Str4, a->Bool1, a->Bool2,
         a->Str5, a->Int2, a->Str6, a->Str7, a->Bool3,
-        a->Str8, a->Str9, a->Str10, a->Bool4, a->Str11, a->Str12);
+        a->Str8, a->Str9, a->Str10, a->Bool4, a->Str11, a->Str12, a->Bool5);
   else if (a->Method == L"archive.tryClipboard")
     a->Svc->HandleTryClipboard(a->Id);
   else if (a->Method == L"archive.unlockCloud")
@@ -3789,6 +3807,94 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     return;
   }
 
+  if (method == L"compress.checkConflict")
+  {
+    const UString path = params.GetStr(L"path");
+    const bool hasVol = (ParseVolumeSizeBytes(params.GetStr(L"volumeSize")) >= 1024ULL);
+    FString probeFs = us2fs(path);
+    if (hasVol) probeFs += FTEXT(".001");
+    NFind::CFileInfo fi;
+    const bool exists = (!path.IsEmpty() && fi.Find(probeFs));
+    UString suggested = path;
+    UInt64 existSize = 0;
+    if (exists)
+    {
+      existSize = fi.Size;
+      FString ren = us2fs(path);
+      if (AutoRenamePath(ren))
+        suggested = fs2us(ren);
+      if (hasVol)
+      {
+        UString baseU = path, extU;
+        const int dotP = baseU.ReverseFind_Dot();
+        const int slP = baseU.ReverseFind_PathSepar();
+        if (dotP > slP + 1)
+        {
+          extU = baseU.Ptr((unsigned)dotP);
+          baseU.DeleteFrom((unsigned)dotP);
+        }
+        for (unsigned n = 2; n < 10000; n++)
+        {
+          wchar_t nb[16];
+          wsprintfW(nb, L" (%u)", n);
+          UString cand = baseU; cand += nb; cand += extU;
+          if (!NFind::DoesFileOrDirExist(us2fs(cand)) &&
+              !NFind::DoesFileOrDirExist(us2fs(cand + L".001")))
+          {
+            suggested = cand;
+            break;
+          }
+        }
+      }
+    }
+    UString res = L"{\"exists\":";
+    res += exists ? L"true" : L"false";
+    res += L",\"suggestedPath\":";
+    NModernJson::AppendEscapedW(res, suggested);
+    res += L",\"existingSize\":";
+    res += NModernJson::UInt64ToW(existSize);
+    res += L"}";
+    _impl->Sink->SendRpcReply(id, true, res);
+    return;
+  }
+
+  if (method == L"archive.checkAddConflict")
+  {
+    UStringVector conflicts;
+    const NModernJson::CVal *arr = params.Get(L"paths");
+    if (arr && arr->Type == NModernJson::kArray)
+    {
+      ::EnterCriticalSection(&_impl->Cs);
+      for (unsigned i = 0; i < arr->Arr.Size(); i++)
+      {
+        if (arr->Arr[i].Type != NModernJson::kString) continue;
+        UString p = arr->Arr[i].StrVal;
+        const int sl = p.ReverseFind_PathSepar();
+        UString leaf = (sl >= 0) ? p.Ptr((unsigned)(sl + 1)) : p;
+        for (unsigned j = 0; j < _impl->Items.Size(); j++)
+        {
+          if (_impl->Items[j].FullPath.IsEqualTo_NoCase(leaf))
+          {
+            conflicts.Add(leaf);
+            break;
+          }
+        }
+      }
+      ::LeaveCriticalSection(&_impl->Cs);
+    }
+    UString res = L"{\"hasConflict\":";
+    res += conflicts.IsEmpty() ? L"false" : L"true";
+    res += L",\"conflicts\":[";
+    for (unsigned k = 0; k < conflicts.Size(); k++)
+    {
+      if (k > 0) res += L",";
+      NModernJson::AppendEscapedW(res, conflicts[k]);
+    }
+    res += L"]}";
+    _impl->Sink->SendRpcReply(id, true, res);
+    return;
+  }
+
   if (method == L"compress.start")
   {
     const UString taskId = params.GetStr(L"taskId", L"compress-1");
@@ -3814,6 +3920,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     arg->Bool2 = params.GetBool(L"deleteAfter", false);
     arg->Bool3 = params.GetBool(L"skipContribute", false);
     arg->Bool4 = params.GetBool(L"sfx", false);
+    arg->Bool5 = params.GetBool(L"overwriteExisting", false);
     const NModernJson::CVal *arr = params.Get(L"inputs");
     if (arr && arr->Type == NModernJson::kArray)
     {

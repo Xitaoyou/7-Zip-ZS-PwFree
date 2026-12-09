@@ -8,9 +8,11 @@
 #include "../../../Common/StringConvert.h"
 
 #include "../../../Windows/FileDir.h"
+#include "../../../Windows/FileFind.h"
 #include "../../../Windows/FileName.h"
 #include "../../../Windows/System.h"
 
+#include "../../Common/FilePathAutoRename.h"
 #include "../../Common/MethodProps.h"
 
 #include "../FileManager/BrowseDialog.h"
@@ -28,6 +30,7 @@
 #include "../Common/ArchiveExpander.h"
 #include "../Common/UiLang.h"
 #include "../FileManager/ModernTheme.h"
+#include "../FileManager/OverwriteDialog.h"
 
 #ifndef _UNICODE
 extern bool g_IsNT;
@@ -1423,6 +1426,77 @@ void CCompressDialog::OnOK()
         if (::MessageBoxW(*this, MyFormatNew(IDS_SPLIT_CONFIRM, s),
             L"7-Zip", MB_YESNOCANCEL | MB_ICONQUESTION) != IDYES)
           return;
+      }
+    }
+  }
+
+  if (Info.UpdateMode == NCompressDialog::NUpdateMode::kAdd)
+  {
+    const bool hasVol = !Info.VolumeSizes.IsEmpty();
+    FString probeFs = us2fs(Info.ArcPath);
+    if (hasVol) probeFs += FTEXT(".001");
+    NWindows::NFile::NFind::CFileInfo existFi;
+    if (existFi.Find(probeFs))
+    {
+      FString renFs = us2fs(Info.ArcPath);
+      AutoRenamePath(renFs);
+      if (hasVol)
+      {
+        UString baseU = Info.ArcPath, extU;
+        const int dotP = baseU.ReverseFind_Dot();
+        const int slP = baseU.ReverseFind_PathSepar();
+        if (dotP > slP + 1)
+        {
+          extU = baseU.Ptr((unsigned)dotP);
+          baseU.DeleteFrom((unsigned)dotP);
+        }
+        for (unsigned n = 2; n < 10000; n++)
+        {
+          wchar_t nb[16];
+          wsprintfW(nb, L" (%u)", n);
+          UString cand = baseU; cand += nb; cand += extU;
+          if (!NWindows::NFile::NFind::DoesFileOrDirExist(us2fs(cand)) &&
+              !NWindows::NFile::NFind::DoesFileOrDirExist(us2fs(cand + L".001")))
+          {
+            renFs = us2fs(cand);
+            break;
+          }
+        }
+      }
+
+      COverwriteDialog ov;
+      ov.ArchiveConflictMode = true;
+      ov.OldFileInfo.Is_FileSystemFile = true;
+      ov.OldFileInfo.Path = fs2us(probeFs);
+      ov.OldFileInfo.SetSize(existFi.Size);
+      ov.OldFileInfo.SetTime(existFi.MTime);
+      ov.NewFileInfo.Path = fs2us(renFs);
+      const INT_PTR ovRes = ov.Create(*this);
+      if (ovRes == IDB_AUTO_RENAME)
+      {
+        Info.ArcPath = fs2us(renFs);
+        arcPaths.Clear();
+        AddUniqueString(arcPaths, Info.ArcPath);
+      }
+      else if (ovRes == IDYES)
+      {
+        NWindows::NFile::NDir::DeleteFileAlways(us2fs(Info.ArcPath));
+        if (hasVol)
+        {
+          for (unsigned vi = 1; vi <= 999; vi++)
+          {
+            wchar_t vb[8];
+            wsprintfW(vb, L".%03u", vi);
+            FString vf = us2fs(Info.ArcPath + vb);
+            if (!NWindows::NFile::NFind::DoesFileOrDirExist(vf))
+              break;
+            NWindows::NFile::NDir::DeleteFileAlways(vf);
+          }
+        }
+      }
+      else
+      {
+        return;
       }
     }
   }

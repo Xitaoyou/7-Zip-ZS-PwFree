@@ -43,6 +43,35 @@ export function VirtualArchiveList({
   const containerRef = useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = useState(0)
   const [viewportH, setViewportH] = useState(480)
+  const dragPendingRef = useRef<{ x: number; y: number; fullPath: string } | null>(null)
+  const dragSuppressClickRef = useRef(false)
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      const pend = dragPendingRef.current
+      if (!pend) return
+      if ((e.buttons & 1) === 0) {
+        dragPendingRef.current = null
+        return
+      }
+      if (Math.hypot(e.clientX - pend.x, e.clientY - pend.y) >= 6) {
+        const fp = pend.fullPath
+        dragPendingRef.current = null
+        dragSuppressClickRef.current = true
+        onDragOut(fp)
+      }
+    }
+    const onUp = () => {
+      dragPendingRef.current = null
+      setTimeout(() => { dragSuppressClickRef.current = false }, 50)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+  }, [onDragOut])
 
   useEffect(() => {
     const el = containerRef.current
@@ -114,7 +143,13 @@ export function VirtualArchiveList({
             return (
               <div
                 key={row.key}
+                onMouseDown={(e) => {
+                  if (e.button === 0) {
+                    dragPendingRef.current = { x: e.clientX, y: e.clientY, fullPath: it.fullPath }
+                  }
+                }}
                 onClick={(e) => {
+                  if (dragSuppressClickRef.current) return
                   if (e.ctrlKey || e.metaKey) {
                     onToggleSelect(it.fullPath)
                   } else if (it.isDir) {
@@ -124,9 +159,9 @@ export function VirtualArchiveList({
                   }
                 }}
                 onDoubleClick={() => { if (!it.isDir) onPreviewFile(it.fullPath) }}
-                title={it.isDir ? it.name : `${it.name}（单击内置预览 · 双击外部打开 · 拖手柄拖出解压）`}
+                title={it.isDir ? `${it.name}（双击/单击打开 · 按住拖出到桌面解压）` : `${it.name}（单击预览 · 双击打开 · 按住直接拖出解压）`}
                 style={{ top, height: ROW_H }}
-                className={`group absolute left-0 right-0 flex cursor-pointer items-center justify-between rounded-lg px-3 text-[13px] transition-colors ${
+                className={`group absolute left-0 right-0 flex cursor-pointer select-none items-center justify-between rounded-lg px-3 text-[13px] transition-colors ${
                   isSel || isPrev
                     ? 'bg-blue-500/[0.1] dark:bg-blue-500/[0.16]'
                     : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'

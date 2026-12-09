@@ -95,6 +95,19 @@ export default function App() {
   const [communityUploadEnabled, setCommunityUploadEnabled] = useState(false)
   const [skipContribute, setSkipContribute] = useState(false)
   const [showPwModalAdv, setShowPwModalAdv] = useState(false)
+  const [conflictModal, setConflictModal] = useState<{
+    title: string
+    existTitle: string
+    existName: string
+    existMeta: string
+    newTitle: string
+    newName: string
+    newMeta: string
+    overwriteLabel: string
+    renameLabel?: string
+    onOverwrite: () => void
+    onRename?: () => void
+  } | null>(null)
   const [vaultEntries, setVaultEntries] = useState<VaultEntry[]>([])
   const [arcCodepage, setArcCodepage] = useState<string>('auto')
   const [arcErr, setArcErr] = useState('')
@@ -509,15 +522,15 @@ export default function App() {
     await runExtractNow(pickDir, undefined, onlySelected)
   }
 
-  const triggerCompress = async () => {
-    if (!compInputs.length || !compOutPath) return
+  const runCompressNow = async (outPath: string, overwriteExisting: boolean) => {
+    if (!compInputs.length || !outPath) return
     if (compLevel >= 1002) {
       setProgress({ taskId: 'cmp', phase: 'compress', percent: 0, currentFile: '正在膨胀生成...', done: false })
     }
     await ipcCall('compress.start', {
       taskId: 'cmp',
       inputs: compInputs,
-      outPath: compOutPath,
+      outPath,
       format: compFormat,
       level: compLevel,
       password: compPw,
@@ -534,7 +547,46 @@ export default function App() {
       sfx: compSfx,
       updateMode: compUpdateMode,
       extraParams: compExtraParams.trim(),
+      overwriteExisting,
     })
+  }
+
+  const triggerCompress = async () => {
+    if (!compInputs.length || !compOutPath) return
+    if (compUpdateMode === 'add') {
+      try {
+        const chk = await ipcCall<{ exists: boolean; suggestedPath: string; existingSize: number }>('compress.checkConflict', {
+          path: compOutPath,
+          volumeSize: compVolumeSize.trim(),
+        })
+        if (chk.exists) {
+          const existLeaf = compOutPath.split(/[\\/]/).pop() || compOutPath
+          const renLeaf = chk.suggestedPath.split(/[\\/]/).pop() || chk.suggestedPath
+          setConflictModal({
+            title: '目标压缩包已存在，如何处理？',
+            existTitle: '已有压缩包',
+            existName: existLeaf,
+            existMeta: `大小：${formatTotalBytes(chk.existingSize || 0)}`,
+            newTitle: '建议自动重命名',
+            newName: renLeaf,
+            newMeta: '保留原有压缩包不覆盖',
+            overwriteLabel: '覆盖重建',
+            renameLabel: '自动重命名 (2)',
+            onOverwrite: () => {
+              setConflictModal(null)
+              runCompressNow(compOutPath, true)
+            },
+            onRename: () => {
+              setConflictModal(null)
+              setCompOutPath(chk.suggestedPath)
+              runCompressNow(chk.suggestedPath, false)
+            },
+          })
+          return
+        }
+      } catch { /* ignore */ }
+    }
+    await runCompressNow(compOutPath, false)
   }
 
   const isWritableArc = !!arcInfo && ['zip', '7z', 'tar', 'wim'].includes(arcInfo.format.toLowerCase())
@@ -1043,6 +1095,26 @@ export default function App() {
                       onClick={async () => {
                         const res = await ipcCall<{ paths: string[] }>('dialog.openFiles')
                         if (!res.paths?.length) return
+                        try {
+                          const chk = await ipcCall<{ hasConflict: boolean; conflicts: string[] }>('archive.checkAddConflict', { paths: res.paths })
+                          if (chk.hasConflict && chk.conflicts.length > 0) {
+                            setConflictModal({
+                              title: '压缩包内已存在同名文件，是否覆盖？',
+                              existTitle: '包内已有文件',
+                              existName: chk.conflicts[0] + (chk.conflicts.length > 1 ? ` 等 ${chk.conflicts.length} 项` : ''),
+                              existMeta: '继续添加将替换压缩包内原有文件',
+                              newTitle: '待添加文件',
+                              newName: res.paths[0].split(/[\\/]/).pop() || res.paths[0],
+                              newMeta: `共选择 ${res.paths.length} 项`,
+                              overwriteLabel: '覆盖包内文件',
+                              onOverwrite: () => {
+                                setConflictModal(null)
+                                ipcCall('archive.addFiles', { taskId: 'add', paths: res.paths })
+                              },
+                            })
+                            return
+                          }
+                        } catch { /* ignore */ }
                         await ipcCall('archive.addFiles', { taskId: 'add', paths: res.paths })
                       }}
                       className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-neutral-500 transition hover:bg-black/[0.04] hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/[0.07]"
@@ -1234,7 +1306,22 @@ export default function App() {
                     ipcCall('archive.preview', { fullPath }).catch(() => {})
                   }}
                   onQuickPreview={openQuickPreview}
-                  onDragOut={(fullPath) => {
+                  onDragOut={async (fullPath) => {
+                    if (arcInfo?.encrypted && !arcInfo.pwSource && !pwInput) {
+                      try {
+                        const clip = await ipcCall<{ found: boolean; password?: string }>('archive.tryClipboard')
+                        if (clip.found && clip.password) {
+                          setPwInput(clip.password)
+                          setArcInfo((prev) => (prev ? { ...prev, pwSource: 'clipboard' } : prev))
+                        } else {
+                          loadVault()
+                          setShowPwModalAdv(false)
+                          setClipSuggestion(null)
+                          setExtractPwPrompt({ pickDir: false })
+                          return
+                        }
+                      } catch { /* ignore */ }
+                    }
                     const dragPaths = selectedItems.has(fullPath) && selectedItems.size > 1
                       ? Array.from(selectedItems)
                       : [fullPath]
@@ -1857,6 +1944,59 @@ export default function App() {
             </div>
           </div>
         </main>
+      )}
+
+      {/* UNIFIED CONFLICT / OVERWRITE MODAL (shared across compress, expand, SFX, volume & in-archive add) */}
+      {conflictModal && (
+        <div
+          onClick={(e) => { if (e.target === e.currentTarget) setConflictModal(null) }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-lg rounded-2xl bg-white p-5 shadow-2xl ring-1 ring-black/[0.08] dark:bg-neutral-900 dark:ring-white/[0.1]">
+            <div className="text-sm font-semibold">{conflictModal.title}</div>
+            <div className="mt-4 grid grid-cols-2 gap-3">
+              <div className="rounded-xl border border-black/[0.08] bg-neutral-50 p-3 dark:border-white/[0.08] dark:bg-neutral-800/60">
+                <div className="text-[11px] font-semibold text-neutral-400">{conflictModal.existTitle}</div>
+                <div className="mt-1 truncate text-xs font-semibold">{conflictModal.existName}</div>
+                <div className="mt-1 text-[11px] text-neutral-500">{conflictModal.existMeta}</div>
+              </div>
+              <div className="rounded-xl border border-blue-500/40 bg-blue-500/[0.04] p-3">
+                <div className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">{conflictModal.newTitle}</div>
+                <div className="mt-1 truncate text-xs font-semibold">{conflictModal.newName}</div>
+                <div className="mt-1 text-[11px] text-neutral-500">{conflictModal.newMeta}</div>
+              </div>
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConflictModal(null)}
+                className="rounded-lg px-3 py-1.5 text-xs text-neutral-500 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={conflictModal.onOverwrite}
+                className={`rounded-lg px-3.5 py-1.5 text-xs font-medium ${
+                  conflictModal.onRename
+                    ? 'border border-black/[0.1] hover:bg-black/[0.04] dark:border-white/[0.12] dark:hover:bg-white/[0.06]'
+                    : 'bg-blue-600 text-white hover:bg-blue-700'
+                }`}
+              >
+                {conflictModal.overwriteLabel}
+              </button>
+              {conflictModal.onRename && conflictModal.renameLabel && (
+                <button
+                  type="button"
+                  onClick={conflictModal.onRename}
+                  className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                >
+                  {conflictModal.renameLabel}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* PASSWORD MODAL FOR ENCRYPTED NON-HEADER ARCHIVES (E.G. ZIP) */}

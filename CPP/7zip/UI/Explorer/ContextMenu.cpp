@@ -1008,7 +1008,7 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
       for (unsigned n = 2; n < 1000; n++)
       {
         wchar_t numBuf[16];
-        wsprintfW(numBuf, L" %u", n);
+        wsprintfW(numBuf, L" (%u)", n);
         UString cand = base; cand += numBuf; cand += ext;
         if (::GetFileAttributesW(probeDir + cand) == INVALID_FILE_ATTRIBUTES)
         {

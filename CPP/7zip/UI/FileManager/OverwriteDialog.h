@@ -80,6 +80,7 @@ class COverwriteDialog: public NWindows::NControl::CModalDialog
 public:
   bool ShowExtraButtons;
   bool DefaultButton_is_NO;
+  bool ArchiveConflictMode;
   NOverwriteDialog::CFileInfo OldFileInfo;
   NOverwriteDialog::CFileInfo NewFileInfo;
 
@@ -87,7 +88,7 @@ public:
     #ifndef Z7_SFX
     _modernDark(false), _hoverBtn(0), _pressedBtn(0),
     #endif
-    ShowExtraButtons(true), DefaultButton_is_NO(false) {}
+    ShowExtraButtons(true), DefaultButton_is_NO(false), ArchiveConflictMode(false) {}
 
   INT_PTR Create(HWND parent = NULL)
   {

@@ -12,7 +12,9 @@ static bool MakeAutoName(const FString &name,
     const FString &extension, UInt32 value, FString &path)
 {
   path = name;
+  path += FTEXT(" (");
   path.Add_UInt32(value);
+  path += FTEXT(")");
   path += extension;
   return NFile::NFind::DoesFileOrDirExist(path);
 }
@@ -29,11 +31,10 @@ bool AutoRenamePath(FString &path)
     name.DeleteFrom((unsigned)dotPos);
     extension = path.Ptr((unsigned)dotPos);
   }
-  name.Add_Char('_');
   
   FString temp;
 
-  UInt32 left = 1, right = (UInt32)1 << 30;
+  UInt32 left = 2, right = (UInt32)1 << 30;
   while (left != right)
   {
     const UInt32 mid = (left + right) / 2;

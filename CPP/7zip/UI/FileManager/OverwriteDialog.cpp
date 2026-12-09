@@ -308,7 +308,20 @@ void COverwriteDialog::ComputeModernLayout(int w, int h, int dpi)
 
   const int btnH = NModernWin32::ScalePx(32, dpi);
   const int btnY = h - NModernWin32::ScalePx(18, dpi) - btnH;
-  const int gap = NModernWin32::ScalePx(7, dpi);
+  const int gap = NModernWin32::ScalePx(8, dpi);
+  if (ArchiveConflictMode)
+  {
+    const int wRename = NModernWin32::ScalePx(124, dpi);
+    const int wYes    = NModernWin32::ScalePx(84, dpi);
+    const int wCancel = NModernWin32::ScalePx(68, dpi);
+    _rcRename = { w - pad - wRename, btnY, w - pad, btnY + btnH };
+    _rcYes    = { _rcRename.left - gap - wYes, btnY, _rcRename.left - gap, btnY + btnH };
+    _rcCancel = { _rcYes.left - gap - wCancel, btnY, _rcYes.left - gap, btnY + btnH };
+    _rcYesAll = { 0, 0, 0, 0 };
+    _rcNo     = { 0, 0, 0, 0 };
+    _rcNoAll  = { 0, 0, 0, 0 };
+    return;
+  }
   const int wCancel = NModernWin32::ScalePx(60, dpi);
   const int wRename = NModernWin32::ScalePx(84, dpi);
   const int wNoAll  = NModernWin32::ScalePx(76, dpi);
@@ -317,10 +330,10 @@ void COverwriteDialog::ComputeModernLayout(int w, int h, int dpi)
   const int wYesAll = NModernWin32::ScalePx(76, dpi);
 
   _rcCancel = { w - pad - wCancel, btnY, w - pad, btnY + btnH };
-  _rcRename = { _rcCancel.left - gap - wRename, btnY, _rcCancel.left - gap, btnY + btnH };
-  _rcNoAll  = { _rcRename.left - gap - wNoAll, btnY, _rcRename.left - gap, btnY + btnH };
-  _rcNo     = { _rcNoAll.left - gap - wNo, btnY, _rcNoAll.left - gap, btnY + btnH };
-  _rcYes    = { _rcNo.left - gap - wYes, btnY, _rcNo.left - gap, btnY + btnH };
+  _rcRename = { _rcCancel.left - NModernWin32::ScalePx(7, dpi) - wRename, btnY, _rcCancel.left - NModernWin32::ScalePx(7, dpi), btnY + btnH };
+  _rcNoAll  = { _rcRename.left - NModernWin32::ScalePx(7, dpi) - wNoAll, btnY, _rcRename.left - NModernWin32::ScalePx(7, dpi), btnY + btnH };
+  _rcNo     = { _rcNoAll.left - NModernWin32::ScalePx(7, dpi) - wNo, btnY, _rcNoAll.left - NModernWin32::ScalePx(7, dpi), btnY + btnH };
+  _rcYes    = { _rcNo.left - NModernWin32::ScalePx(7, dpi) - wYes, btnY, _rcNo.left - NModernWin32::ScalePx(7, dpi), btnY + btnH };
   _rcYesAll = { pad, btnY, pad + wYesAll, btnY + btnH };
 }
 
@@ -328,6 +341,13 @@ int COverwriteDialog::HitTestModernBtn(int x, int y) const
 {
   POINT pt = { x, y };
   if (::PtInRect(&_rcClose, pt)) return 1;
+  if (ArchiveConflictMode)
+  {
+    if (::PtInRect(&_rcYes, pt)) return 3;
+    if (::PtInRect(&_rcRename, pt)) return 6;
+    if (::PtInRect(&_rcCancel, pt)) return 7;
+    return 0;
+  }
   if (ShowExtraButtons && ::PtInRect(&_rcYesAll, pt)) return 2;
   if (::PtInRect(&_rcYes, pt)) return 3;
   if (::PtInRect(&_rcNo, pt)) return 4;
@@ -433,7 +453,10 @@ bool COverwriteDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
         // Header
         NModernWin32::DrawBrandBadge(g, (float)pad, (float)NModernWin32::ScalePx(14, dpi), (float)NModernWin32::ScalePx(20, dpi));
         Gdiplus::SolidBrush primBr(pal.TextPrimary);
-        g.DrawString(L"\x76EE\x6807\x6587\x4EF6\x5DF2\x5B58\x5728\xFF0C\x662F\x5426\x8986\x76D6\xFF1F", -1, &titleFont,
+        const wchar_t *hdrText = ArchiveConflictMode
+            ? L"\x76EE\x6807\x538B\x7F29\x5305\x5DF2\x5B58\x5728\xFF0C\x5982\x4F55\x5904\x7406\xFF1F"
+            : L"\x76EE\x6807\x6587\x4EF6\x5DF2\x5B58\x5728\xFF0C\x662F\x5426\x8986\x76D6\xFF1F";
+        g.DrawString(hdrText, -1, &titleFont,
             Gdiplus::RectF((float)(pad + NModernWin32::ScalePx(28, dpi)), (float)NModernWin32::ScalePx(10, dpi),
                 (float)(W - pad * 2 - NModernWin32::ScalePx(60, dpi)), (float)NModernWin32::ScalePx(28, dpi)),
             &sfLeft, &primBr);
@@ -479,40 +502,67 @@ bool COverwriteDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
               Gdiplus::RectF(x + ip, (float)(cardY + NModernWin32::ScalePx(36, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(20, dpi)),
               &sfLeft, &primBr);
 
-          UString szLine = L"\x5927\x5C0F\xFF1A";
-          szLine += fi.Size_IsDefined ? NModernWin32::FormatBytesShort(fi.Size) : UString(L"--");
-          Gdiplus::SolidBrush secBr(pal.TextSecondary);
-          g.DrawString(szLine, -1, &bodyFont,
-              Gdiplus::RectF(x + ip, (float)(cardY + NModernWin32::ScalePx(66, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(18, dpi)),
-              &sfLeft, &secBr);
-
-          UString tmLine = L"\x65F6\x95F4\xFF1A";
-          if (fi.Time_IsDefined)
+          if (ArchiveConflictMode && accent)
           {
-            char tbuf[64];
-            ConvertUtcFileTimeToString(fi.Time, tbuf);
-            tmLine += GetUnicodeString(tbuf);
+            Gdiplus::SolidBrush secBr(pal.TextSecondary);
+            g.DrawString(L"\x4FDD\x7559\x539F\x6709\x538B\x7F29\x5305\x4E0D\x8986\x76D6", -1, &bodyFont,
+                Gdiplus::RectF(x + ip, (float)(cardY + NModernWin32::ScalePx(66, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(18, dpi)),
+                &sfLeft, &secBr);
+            Gdiplus::SolidBrush mutBr(pal.TextMuted);
+            g.DrawString(L"\x65B0\x5EFA\x65F6\x81EA\x52A8\x987A\x5EF6\x62EC\x53F7\x7F16\x53F7", -1, &bodyFont,
+                Gdiplus::RectF(x + ip, (float)(cardY + NModernWin32::ScalePx(90, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(18, dpi)),
+                &sfLeft, &mutBr);
           }
-          else tmLine += L"--";
-          Gdiplus::SolidBrush mutBr(pal.TextMuted);
-          g.DrawString(tmLine, -1, &bodyFont,
-              Gdiplus::RectF(x + ip, (float)(cardY + NModernWin32::ScalePx(90, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(18, dpi)),
-              &sfLeft, &mutBr);
+          else
+          {
+            UString szLine = L"\x5927\x5C0F\xFF1A";
+            szLine += fi.Size_IsDefined ? NModernWin32::FormatBytesShort(fi.Size) : UString(L"--");
+            Gdiplus::SolidBrush secBr(pal.TextSecondary);
+            g.DrawString(szLine, -1, &bodyFont,
+                Gdiplus::RectF(x + ip, (float)(cardY + NModernWin32::ScalePx(66, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(18, dpi)),
+                &sfLeft, &secBr);
+
+            UString tmLine = L"\x65F6\x95F4\xFF1A";
+            if (fi.Time_IsDefined)
+            {
+              char tbuf[64];
+              ConvertUtcFileTimeToString(fi.Time, tbuf);
+              tmLine += GetUnicodeString(tbuf);
+            }
+            else tmLine += L"--";
+            Gdiplus::SolidBrush mutBr(pal.TextMuted);
+            g.DrawString(tmLine, -1, &bodyFont,
+                Gdiplus::RectF(x + ip, (float)(cardY + NModernWin32::ScalePx(90, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(18, dpi)),
+                &sfLeft, &mutBr);
+          }
         };
 
-        drawFileCard((float)pad, L"\x5DF2\x6709\x6587\x4EF6", false, OldFileInfo);
-        drawFileCard((float)pad + cardW + cGap, L"\x538B\x7F29\x5305\x4E2D\x6587\x4EF6", true, NewFileInfo);
+        drawFileCard((float)pad,
+            ArchiveConflictMode ? L"\x5DF2\x6709\x538B\x7F29\x5305" : L"\x5DF2\x6709\x6587\x4EF6",
+            false, OldFileInfo);
+        drawFileCard((float)pad + cardW + cGap,
+            ArchiveConflictMode ? L"\x5EFA\x8BAE\x81EA\x52A8\x91CD\x547D\x540D" : L"\x538B\x7F29\x5305\x4E2D\x6587\x4EF6",
+            true, NewFileInfo);
 
         const float bFont = (float)NModernWin32::ScalePx(11, dpi);
-        if (ShowExtraButtons)
-          NModernWin32::DrawPillButton(g, _rcYesAll, L"\x5168\x90E8\x8986\x76D6", pal, 0, _hoverBtn == 2, _pressedBtn == 2, bFont);
-        NModernWin32::DrawPillButton(g, _rcYes, L"\x8986\x76D6", pal, 1, _hoverBtn == 3, _pressedBtn == 3, bFont);
-        NModernWin32::DrawPillButton(g, _rcNo, L"\x8DF3\x8FC7", pal, 0, _hoverBtn == 4, _pressedBtn == 4, bFont);
-        if (ShowExtraButtons)
-          NModernWin32::DrawPillButton(g, _rcNoAll, L"\x5168\x90E8\x8DF3\x8FC7", pal, 0, _hoverBtn == 5, _pressedBtn == 5, bFont);
-        if (ShowExtraButtons)
-          NModernWin32::DrawPillButton(g, _rcRename, L"\x81EA\x52A8\x91CD\x547D\x540D", pal, 0, _hoverBtn == 6, _pressedBtn == 6, bFont);
-        NModernWin32::DrawPillButton(g, _rcCancel, L"\x53D6\x6D88", pal, 2, _hoverBtn == 7, _pressedBtn == 7, bFont);
+        if (ArchiveConflictMode)
+        {
+          NModernWin32::DrawPillButton(g, _rcCancel, L"\x53D6\x6D88", pal, 2, _hoverBtn == 7, _pressedBtn == 7, bFont);
+          NModernWin32::DrawPillButton(g, _rcYes, L"\x8986\x76D6\x91CD\x5EFA", pal, 0, _hoverBtn == 3, _pressedBtn == 3, bFont);
+          NModernWin32::DrawPillButton(g, _rcRename, L"\x81EA\x52A8\x91CD\x547D\x540D (2)", pal, 1, _hoverBtn == 6, _pressedBtn == 6, bFont);
+        }
+        else
+        {
+          if (ShowExtraButtons)
+            NModernWin32::DrawPillButton(g, _rcYesAll, L"\x5168\x90E8\x8986\x76D6", pal, 0, _hoverBtn == 2, _pressedBtn == 2, bFont);
+          NModernWin32::DrawPillButton(g, _rcYes, L"\x8986\x76D6", pal, 1, _hoverBtn == 3, _pressedBtn == 3, bFont);
+          NModernWin32::DrawPillButton(g, _rcNo, L"\x8DF3\x8FC7", pal, 0, _hoverBtn == 4, _pressedBtn == 4, bFont);
+          if (ShowExtraButtons)
+            NModernWin32::DrawPillButton(g, _rcNoAll, L"\x5168\x90E8\x8DF3\x8FC7", pal, 0, _hoverBtn == 5, _pressedBtn == 5, bFont);
+          if (ShowExtraButtons)
+            NModernWin32::DrawPillButton(g, _rcRename, L"\x81EA\x52A8\x91CD\x547D\x540D", pal, 0, _hoverBtn == 6, _pressedBtn == 6, bFont);
+          NModernWin32::DrawPillButton(g, _rcCancel, L"\x53D6\x6D88", pal, 2, _hoverBtn == 7, _pressedBtn == 7, bFont);
+        }
 
         Gdiplus::Graphics screenG(hdc);
         screenG.DrawImage(&bmp, 0, 0);
