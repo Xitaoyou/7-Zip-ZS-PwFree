@@ -14,7 +14,7 @@
 #include "FormatUtils.h"
 #include "LangUtils.h"
 #ifndef Z7_SFX
-#include "ModernTheme.h"
+#include "ModernWin32Style.h"
 #endif
 #include "OverwriteDialog.h"
 
@@ -264,10 +264,260 @@ bool COverwriteDialog::OnInit()
   }
 
 #ifndef Z7_SFX
-  NModernUI::StyleDialog(*this);
-#endif
+  NModernWin32::EnsureGdiPlus();
+  _modernDark = NModernWin32::ResolveDarkMode();
+
+  LONG_PTR st = ::GetWindowLongPtrW(*this, GWL_STYLE);
+  st &= ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME);
+  st |= WS_POPUP | WS_CLIPCHILDREN;
+  ::SetWindowLongPtrW(*this, GWL_STYLE, st);
+  NModernWin32::ApplyWin11Frame(*this, _modernDark);
+
+  const UINT hideIds[] = {
+    IDT_OVERWRITE_HEADER, IDT_OVERWRITE_QUESTION_BEGIN, IDT_OVERWRITE_QUESTION_END,
+    IDT_OVERWRITE_OLD_FILE_SIZE_TIME, IDT_OVERWRITE_NEW_FILE_SIZE_TIME,
+    IDI_OVERWRITE_OLD_FILE, IDI_OVERWRITE_OLD_FILE_2,
+    IDI_OVERWRITE_NEW_FILE, IDI_OVERWRITE_NEW_FILE_2,
+    IDYES, IDNO, IDB_YES_TO_ALL, IDB_NO_TO_ALL, IDB_AUTO_RENAME, IDCANCEL
+  };
+  for (unsigned i = 0; i < Z7_ARRAY_SIZE(hideIds); i++)
+    HideItem((int)hideIds[i]);
+
+  const int dpi = NModernWin32::GetDpiForWnd(*this);
+  const int w = NModernWin32::ScalePx(496, dpi);
+  const int h = NModernWin32::ScalePx(256, dpi);
+  RECT wa = { 0, 0, 1280, 800 };
+  ::SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+  const int x = wa.left + (wa.right - wa.left - w) / 2;
+  const int y = wa.top + (wa.bottom - wa.top - h) / 2;
+  ::SetWindowPos(*this, NULL, x, y, w, h, SWP_NOZORDER | SWP_FRAMECHANGED);
+  ComputeModernLayout(w, h, dpi);
   return CModalDialog::OnInit();
+#else
+  return CModalDialog::OnInit();
+#endif
 }
+
+#ifndef Z7_SFX
+void COverwriteDialog::ComputeModernLayout(int w, int h, int dpi)
+{
+  const int pad = NModernWin32::ScalePx(20, dpi);
+  const int topBtn = NModernWin32::ScalePx(28, dpi);
+  const int topY = NModernWin32::ScalePx(10, dpi);
+  _rcClose = { w - pad - topBtn, topY, w - pad, topY + topBtn };
+
+  const int btnH = NModernWin32::ScalePx(32, dpi);
+  const int btnY = h - NModernWin32::ScalePx(18, dpi) - btnH;
+  const int gap = NModernWin32::ScalePx(8, dpi);
+  const int wCancel = NModernWin32::ScalePx(68, dpi);
+  const int wRename = NModernWin32::ScalePx(84, dpi);
+  const int wNo     = NModernWin32::ScalePx(68, dpi);
+  const int wYes    = NModernWin32::ScalePx(74, dpi);
+  const int wYesAll = NModernWin32::ScalePx(84, dpi);
+
+  _rcCancel = { w - pad - wCancel, btnY, w - pad, btnY + btnH };
+  _rcRename = { _rcCancel.left - gap - wRename, btnY, _rcCancel.left - gap, btnY + btnH };
+  _rcNo     = { _rcRename.left - gap - wNo, btnY, _rcRename.left - gap, btnY + btnH };
+  _rcYes    = { _rcNo.left - gap - wYes, btnY, _rcNo.left - gap, btnY + btnH };
+  _rcYesAll = { pad, btnY, pad + wYesAll, btnY + btnH };
+}
+
+int COverwriteDialog::HitTestModernBtn(int x, int y) const
+{
+  POINT pt = { x, y };
+  if (::PtInRect(&_rcClose, pt)) return 1;
+  if (ShowExtraButtons && ::PtInRect(&_rcYesAll, pt)) return 2;
+  if (::PtInRect(&_rcYes, pt)) return 3;
+  if (::PtInRect(&_rcNo, pt)) return 4;
+  if (ShowExtraButtons && ::PtInRect(&_rcRename, pt)) return 5;
+  if (::PtInRect(&_rcCancel, pt)) return 6;
+  return 0;
+}
+
+bool COverwriteDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
+{
+  switch (message)
+  {
+    case WM_ERASEBKGND:
+      return true;
+
+    case WM_NCHITTEST:
+    {
+      POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
+      ::ScreenToClient(*this, &pt);
+      const int dpi = NModernWin32::GetDpiForWnd(*this);
+      if (pt.y < NModernWin32::ScalePx(46, dpi) && HitTestModernBtn(pt.x, pt.y) == 0)
+      {
+        ::SetWindowLongPtrW(*this, DWLP_MSGRESULT, HTCAPTION);
+        return true;
+      }
+      return false;
+    }
+
+    case WM_MOUSEMOVE:
+    {
+      const int hit = HitTestModernBtn((int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam));
+      if (hit != _hoverBtn) { _hoverBtn = hit; ::InvalidateRect(*this, NULL, FALSE); }
+      TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, *this, 0 };
+      ::TrackMouseEvent(&tme);
+      return true;
+    }
+
+    case WM_MOUSELEAVE:
+      if (_hoverBtn || _pressedBtn) { _hoverBtn = 0; _pressedBtn = 0; ::InvalidateRect(*this, NULL, FALSE); }
+      return true;
+
+    case WM_LBUTTONDOWN:
+    {
+      _pressedBtn = HitTestModernBtn((int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam));
+      if (_pressedBtn) { ::SetCapture(*this); ::InvalidateRect(*this, NULL, FALSE); return true; }
+      return false;
+    }
+
+    case WM_LBUTTONUP:
+    {
+      const int was = _pressedBtn;
+      _pressedBtn = 0;
+      if (::GetCapture() == *this) ::ReleaseCapture();
+      const int hit = HitTestModernBtn((int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam));
+      ::InvalidateRect(*this, NULL, FALSE);
+      if (was != 0 && was == hit)
+      {
+        if (hit == 1 || hit == 6) End(IDCANCEL);
+        else if (hit == 2) End(IDB_YES_TO_ALL);
+        else if (hit == 3) End(IDYES);
+        else if (hit == 4) End(IDNO);
+        else if (hit == 5) End(IDB_AUTO_RENAME);
+        return true;
+      }
+      return false;
+    }
+
+    case WM_PAINT:
+    {
+      PAINTSTRUCT ps;
+      HDC hdc = ::BeginPaint(*this, &ps);
+      RECT rc;
+      ::GetClientRect(*this, &rc);
+      const int W = rc.right, H = rc.bottom;
+      if (W > 0 && H > 0)
+      {
+        const int dpi = NModernWin32::GetDpiForWnd(*this);
+        const NModernWin32::CThemePalette pal = NModernWin32::GetPalette(_modernDark);
+        const int pad = NModernWin32::ScalePx(20, dpi);
+
+        Gdiplus::Bitmap bmp(W, H, PixelFormat32bppPARGB);
+        Gdiplus::Graphics g(&bmp);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+
+        g.Clear(pal.Bg);
+        Gdiplus::Pen outerPen(pal.Border, 1.0f);
+        NModernWin32::DrawRoundRect(g, 0.5f, 0.5f, (float)(W - 1), (float)(H - 1), (float)NModernWin32::ScalePx(10, dpi), outerPen);
+
+        Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
+        Gdiplus::Font titleFont(&ff, (float)NModernWin32::ScalePx(14, dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font lblFont(&ff, (float)NModernWin32::ScalePx(11, dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font bodyFont(&ff, (float)NModernWin32::ScalePx(11, dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+
+        Gdiplus::StringFormat sfLeft;
+        sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
+        sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisPath);
+        sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        // Header
+        NModernWin32::DrawBrandBadge(g, (float)pad, (float)NModernWin32::ScalePx(14, dpi), (float)NModernWin32::ScalePx(20, dpi));
+        Gdiplus::SolidBrush primBr(pal.TextPrimary);
+        g.DrawString(L"\x76EE\x6807\x6587\x4EF6\x5DF2\x5B58\x5728\xFF0C\x662F\x5426\x8986\x76D6\xFF1F", -1, &titleFont,
+            Gdiplus::RectF((float)(pad + NModernWin32::ScalePx(28, dpi)), (float)NModernWin32::ScalePx(10, dpi),
+                (float)(W - pad * 2 - NModernWin32::ScalePx(60, dpi)), (float)NModernWin32::ScalePx(28, dpi)),
+            &sfLeft, &primBr);
+
+        if (_hoverBtn == 1)
+        {
+          Gdiplus::SolidBrush hb(Gdiplus::Color(220, 232, 17, 35));
+          NModernWin32::FillRoundRect(g, (float)_rcClose.left, (float)_rcClose.top,
+              (float)(_rcClose.right - _rcClose.left), (float)(_rcClose.bottom - _rcClose.top),
+              (float)NModernWin32::ScalePx(6, dpi), hb);
+        }
+        {
+          Gdiplus::Pen cp(_hoverBtn == 1 ? Gdiplus::Color(255, 255, 255, 255) : pal.TextSecondary, 1.4f);
+          const float cx = (_rcClose.left + _rcClose.right) * 0.5f;
+          const float cy = (_rcClose.top + _rcClose.bottom) * 0.5f;
+          const float hs = (float)NModernWin32::ScalePx(4, dpi);
+          g.DrawLine(&cp, cx - hs, cy - hs, cx + hs, cy + hs);
+          g.DrawLine(&cp, cx + hs, cy - hs, cx - hs, cy + hs);
+        }
+
+        // Side-by-side comparison cards
+        const int cardY = NModernWin32::ScalePx(56, dpi);
+        const int cardH = NModernWin32::ScalePx(124, dpi);
+        const int cGap = NModernWin32::ScalePx(12, dpi);
+        const float cardW = (float)(W - pad * 2 - cGap) * 0.5f;
+        const float cardR = (float)NModernWin32::ScalePx(10, dpi);
+
+        auto drawFileCard = [&](float x, const wchar_t *badge, bool accent, const NOverwriteDialog::CFileInfo &fi) {
+          Gdiplus::SolidBrush cbr(pal.Surface);
+          Gdiplus::Pen cpen(accent ? pal.Accent : pal.Border, 1.0f);
+          NModernWin32::FillRoundRect(g, x, (float)cardY, cardW, (float)cardH, cardR, cbr);
+          NModernWin32::DrawRoundRect(g, x + 0.5f, (float)cardY + 0.5f, cardW - 1.0f, (float)cardH - 1.0f, cardR, cpen);
+
+          const float ip = (float)NModernWin32::ScalePx(12, dpi);
+          Gdiplus::SolidBrush tagBr(accent ? pal.Accent : pal.TextMuted);
+          g.DrawString(badge, -1, &lblFont,
+              Gdiplus::RectF(x + ip, (float)(cardY + NModernWin32::ScalePx(12, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(18, dpi)),
+              &sfLeft, &tagBr);
+
+          const int sl = fi.Path.ReverseFind_PathSepar();
+          const UString name = (sl >= 0) ? fi.Path.Ptr((unsigned)(sl + 1)) : fi.Path;
+          g.DrawString(name, -1, &lblFont,
+              Gdiplus::RectF(x + ip, (float)(cardY + NModernWin32::ScalePx(36, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(20, dpi)),
+              &sfLeft, &primBr);
+
+          UString szLine = L"\x5927\x5C0F\xFF1A";
+          szLine += fi.Size_IsDefined ? NModernWin32::FormatBytesShort(fi.Size) : UString(L"--");
+          Gdiplus::SolidBrush secBr(pal.TextSecondary);
+          g.DrawString(szLine, -1, &bodyFont,
+              Gdiplus::RectF(x + ip, (float)(cardY + NModernWin32::ScalePx(66, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(18, dpi)),
+              &sfLeft, &secBr);
+
+          UString tmLine = L"\x65F6\x95F4\xFF1A";
+          if (fi.Time_IsDefined)
+          {
+            char tbuf[64];
+            ConvertUtcFileTimeToString(fi.Time, tbuf);
+            tmLine += GetUnicodeString(tbuf);
+          }
+          else tmLine += L"--";
+          Gdiplus::SolidBrush mutBr(pal.TextMuted);
+          g.DrawString(tmLine, -1, &bodyFont,
+              Gdiplus::RectF(x + ip, (float)(cardY + NModernWin32::ScalePx(90, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(18, dpi)),
+              &sfLeft, &mutBr);
+        };
+
+        drawFileCard((float)pad, L"\x5DF2\x6709\x6587\x4EF6", false, OldFileInfo);
+        drawFileCard((float)pad + cardW + cGap, L"\x538B\x7F29\x5305\x4E2D\x6587\x4EF6", true, NewFileInfo);
+
+        const float bFont = (float)NModernWin32::ScalePx(12, dpi);
+        if (ShowExtraButtons)
+          NModernWin32::DrawPillButton(g, _rcYesAll, L"\x5168\x90E8\x8986\x76D6", pal, 0, _hoverBtn == 2, _pressedBtn == 2, bFont);
+        NModernWin32::DrawPillButton(g, _rcYes, L"\x8986\x76D6", pal, 1, _hoverBtn == 3, _pressedBtn == 3, bFont);
+        NModernWin32::DrawPillButton(g, _rcNo, L"\x8DF3\x8FC7", pal, 0, _hoverBtn == 4, _pressedBtn == 4, bFont);
+        if (ShowExtraButtons)
+          NModernWin32::DrawPillButton(g, _rcRename, L"\x81EA\x52A8\x91CD\x547D\x540D", pal, 0, _hoverBtn == 5, _pressedBtn == 5, bFont);
+        NModernWin32::DrawPillButton(g, _rcCancel, L"\x53D6\x6D88", pal, 2, _hoverBtn == 6, _pressedBtn == 6, bFont);
+
+        Gdiplus::Graphics screenG(hdc);
+        screenG.DrawImage(&bmp, 0, 0);
+      }
+      ::EndPaint(*this, &ps);
+      return true;
+    }
+  }
+  return CModalDialog::OnMessage(message, wParam, lParam);
+}
+#endif
 
 bool COverwriteDialog::OnDestroy()
 {

@@ -694,7 +694,7 @@ public:
     }
     if (method == L"app.ping")
     {
-      PostRpcReply(id, true, L"{\"version\":\"v3.6.0\"}");
+      PostRpcReply(id, true, L"{\"version\":\"v3.7.0\"}");
       return;
     }
     if (method == L"app.takeInitialLaunch")

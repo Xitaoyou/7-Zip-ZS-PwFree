@@ -22,6 +22,7 @@
 
 #ifndef Z7_SFX
 #include "ModernTheme.h"
+#include "ModernWin32Style.h"
 #include "../Common/UiLang.h"
 #endif
 
@@ -35,6 +36,9 @@ extern HINSTANCE g_hInstance;
 extern bool g_DisableUserQuestions;
 
 static const UINT_PTR kTimerID = 3;
+#ifndef Z7_SFX
+static const UINT_PTR kAnimTimerID = 4;
+#endif
 
 static const UINT kCloseMessage = WM_APP + 1;
 // we can't use WM_USER, since WM_USER can be used by standard Windows procedure for Dialog
@@ -53,7 +57,7 @@ static const UINT kCreateDelay =
   #ifdef UNDER_CE
   2500
   #elif !defined(Z7_SFX)
-  120
+  180
   #else
   500
   #endif
@@ -273,6 +277,17 @@ CProgressDialog::CProgressDialog():
     _externalCloseMessageWasReceived(false),
     _background(false),
     _completedSuccess(false),
+    #ifndef Z7_SFX
+    _modernDark(false),
+    _detailsExpanded(false),
+    _closingFade(false),
+    _openTick(0),
+    _closeFadeTick(0),
+    _animFrac(0.0f),
+    _shimmerPos(0.0f),
+    _hoverBtn(0),
+    _pressedBtn(0),
+    #endif
     WaitMode(false),
     MessagesDisplayed(false),
     CompressingMode(true),
@@ -453,7 +468,28 @@ bool CProgressDialog::OnInit()
 
   #ifndef Z7_SFX
   {
-    NModernUI::ApplyWindowChrome(*this);
+    NModernWin32::EnsureGdiPlus();
+    _modernDark = NModernWin32::ResolveDarkMode();
+    _detailsExpanded = false;
+    _closingFade = false;
+    _openTick = ::GetTickCount();
+    _closeFadeTick = 0;
+    _animFrac = 0.0f;
+    _shimmerPos = 0.0f;
+    _hoverBtn = 0;
+    _pressedBtn = 0;
+
+    // Borderless rounded Win11 Mica chrome + layered alpha for smooth fade-in / fade-out
+    LONG_PTR st = ::GetWindowLongPtrW(*this, GWL_STYLE);
+    st &= ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME);
+    st |= WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
+    ::SetWindowLongPtrW(*this, GWL_STYLE, st);
+    LONG_PTR ex = ::GetWindowLongPtrW(*this, GWL_EXSTYLE);
+    ex |= WS_EX_LAYERED;
+    ::SetWindowLongPtrW(*this, GWL_EXSTYLE, ex);
+    ::SetLayeredWindowAttributes(*this, 0, 0, LWA_ALPHA);
+    NModernWin32::ApplyWin11Frame(*this, _modernDark);
+
     const UINT hideIds[] = {
       IDT_PROGRESS_ELAPSED,   IDT_PROGRESS_ELAPSED_VAL,
       IDT_PROGRESS_REMAINING, IDT_PROGRESS_REMAINING_VAL,
@@ -466,22 +502,15 @@ bool CProgressDialog::OnInit()
       IDT_PROGRESS_PACKED,    IDT_PROGRESS_PACKED_VAL,
       IDT_PROGRESS_RATIO,     IDT_PROGRESS_RATIO_VAL,
       IDT_PROGRESS_STATUS,    IDT_PROGRESS_FILE_NAME,
-      IDC_PROGRESS1
+      IDC_PROGRESS1,
+      IDB_PROGRESS_BACKGROUND, IDB_PAUSE, IDCANCEL
     };
     for (unsigned i = 0; i < Z7_ARRAY_SIZE(hideIds); i++)
       HideItem((int)hideIds[i]);
 
-    const UINT dpi = NModernUI::GetDpiForHwnd(*this);
-    HFONT uiFont = NModernUI::GetCachedUiFont(dpi, 90, FW_NORMAL);
-    if (uiFont)
-    {
-      ::SendMessageW(GetItem(IDB_PROGRESS_BACKGROUND), WM_SETFONT, (WPARAM)uiFont, FALSE);
-      ::SendMessageW(GetItem(IDB_PAUSE), WM_SETFONT, (WPARAM)uiFont, FALSE);
-      ::SendMessageW(GetItem(IDCANCEL), WM_SETFONT, (WPARAM)uiFont, FALSE);
-    }
-
-    const int w = NModernUI::ScaleDip(480, dpi);
-    const int h = NModernUI::ScaleDip(206, dpi);
+    const int dpi = NModernWin32::GetDpiForWnd(*this);
+    const int w = NModernWin32::ScalePx(468, dpi);
+    const int h = NModernWin32::ScalePx(232, dpi);
     RECT workArea = { 0, 0, 1280, 800 };
     ::SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
     int x = workArea.left + (workArea.right - workArea.left - w) / 2;
@@ -496,7 +525,9 @@ bool CProgressDialog::OnInit()
         y = pr.top + (pr.bottom - pr.top - h) / 2;
       }
     }
-    ::SetWindowPos(*this, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    ::SetWindowPos(*this, NULL, x, y, w, h, SWP_NOZORDER | SWP_FRAMECHANGED);
+    ComputeModernLayout(w, h, dpi);
+    SetTimer(kAnimTimerID, 16); // 60fps silky animation timer
   }
   #endif
 
@@ -531,25 +562,14 @@ bool CProgressDialog::OnSize(WPARAM /* wParam */, int xSize, int ySize)
 {
   #ifndef Z7_SFX
   {
-    const UINT dpi = NModernUI::GetDpiForHwnd(*this);
-    const int pad = NModernUI::ScaleDip(18, dpi);
-    const int btnW = NModernUI::ScaleDip(82, dpi);
-    const int btnH = NModernUI::ScaleDip(28, dpi);
-    const int gap = NModernUI::ScaleDip(8, dpi);
-    const int btnY = ySize - pad - btnH;
-
-    int xPos = xSize - pad - btnW;
-    MoveItem(IDCANCEL, xPos, btnY, btnW, btnH);
-    xPos -= (btnW + gap);
-    MoveItem(IDB_PAUSE, xPos, btnY, btnW, btnH);
-    xPos -= (btnW + gap);
-    MoveItem(IDB_PROGRESS_BACKGROUND, xPos, btnY, btnW, btnH);
-
-    const int msgTop = NModernUI::ScaleDip(122, dpi);
-    const int msgH = btnY - NModernUI::ScaleDip(10, dpi) - msgTop;
-    if (msgH > 20)
+    const int dpi = NModernWin32::GetDpiForWnd(*this);
+    ComputeModernLayout(xSize, ySize, dpi);
+    const int pad = NModernWin32::ScalePx(20, dpi);
+    const int msgTop = NModernWin32::ScalePx(224, dpi);
+    const int btnH = NModernWin32::ScalePx(30, dpi);
+    const int msgH = ySize - pad - btnH - NModernWin32::ScalePx(12, dpi) - msgTop;
+    if (msgH > 20 && _errorsWereDisplayed)
       _messageList.Move(pad, msgTop, xSize - pad * 2, msgH);
-
     ::InvalidateRect(*this, NULL, FALSE);
     return false;
   }
@@ -1063,8 +1083,65 @@ void CProgressDialog::UpdateStatInfo(bool showAll)
   #endif
 }
 
-bool CProgressDialog::OnTimer(WPARAM /* timerID */, LPARAM /* callback */)
+bool CProgressDialog::OnTimer(WPARAM timerID, LPARAM /* callback */)
 {
+  #ifndef Z7_SFX
+  if (timerID == kAnimTimerID)
+  {
+    const DWORD now = ::GetTickCount();
+    // Smooth fade-in over 120ms
+    if (!_closingFade)
+    {
+      const DWORD dt = now - _openTick;
+      BYTE alpha = (dt >= 120) ? 255 : (BYTE)((dt * 255) / 120);
+      ::SetLayeredWindowAttributes(*this, 0, alpha, LWA_ALPHA);
+    }
+    else
+    {
+      // 250ms emerald completion hold + 150ms smooth fade-out
+      const DWORD dt = now - _closeFadeTick;
+      if (dt >= 400)
+      {
+        KillTimer(kAnimTimerID);
+        End(0);
+        return true;
+      }
+      if (dt > 250)
+      {
+        BYTE alpha = (BYTE)(255 - ((dt - 250) * 255) / 150);
+        ::SetLayeredWindowAttributes(*this, 0, alpha, LWA_ALPHA);
+      }
+      else
+      {
+        ::SetLayeredWindowAttributes(*this, 0, 255, LWA_ALPHA);
+      }
+    }
+
+    float target = 0.0f;
+    if (_completedSuccess || _closingFade)
+      target = 1.0f;
+    else if (IS_DEFINED_VAL(_progressBar_Range) && _progressBar_Range > 0 && IS_DEFINED_VAL(_progressBar_Pos))
+      target = (float)((double)_progressBar_Pos / (double)_progressBar_Range);
+    else if (IS_DEFINED_VAL(_prevPercentValue))
+      target = (float)((double)_prevPercentValue / 100.0);
+    if (target < 0.0f) target = 0.0f;
+    if (target > 1.0f) target = 1.0f;
+
+    _animFrac += (target - _animFrac) * 0.22f;
+    if (target == 1.0f && _animFrac > 0.992f) _animFrac = 1.0f;
+
+    if (!Sync.Get_Paused() && !_completedSuccess && !_closingFade)
+    {
+      _shimmerPos += 0.025f;
+      if (_shimmerPos > 1.6f) _shimmerPos = -0.6f;
+    }
+
+    ::InvalidateRect(*this, NULL, FALSE);
+    return true;
+  }
+  #else
+  (void)timerID;
+  #endif
   if (Sync.Get_Paused())
     return true;
   CheckNeedClose();
@@ -1211,35 +1288,67 @@ bool CProgressDialog::OnExternalCloseMessage()
     return true;
   }
 
+  #ifndef Z7_SFX
+  if (!_cancelWasPressed && !thereAreMessages && fm.ErrorMessage.Message.IsEmpty() && fm.OkMessage.Message.IsEmpty())
+  {
+    _completedSuccess = true;
+    _prevPercentValue = 100u;
+    _animFrac = 1.0f;
+    _closingFade = true;
+    _closeFadeTick = ::GetTickCount();
+    ::InvalidateRect(*this, NULL, FALSE);
+    return true;
+  }
+  #endif
   End(0);
   return true;
 }
 
 #ifndef Z7_SFX
-static UString FormatHumanBytes(UInt64 v)
+void CProgressDialog::ComputeModernLayout(int w, int h, int dpi)
 {
-  wchar_t buf[64];
-  if (v >= ((UInt64)1 << 30))
-  {
-    const UInt64 whole = v >> 30;
-    const UInt64 frac = ((v & (((UInt64)1 << 30) - 1)) * 10) >> 30;
-    wsprintfW(buf, L"%I64u.%u GB", whole, (unsigned)frac);
-  }
-  else if (v >= ((UInt64)1 << 20))
-  {
-    const UInt64 whole = v >> 20;
-    const UInt64 frac = ((v & (((UInt64)1 << 20) - 1)) * 10) >> 20;
-    wsprintfW(buf, L"%I64u.%u MB", whole, (unsigned)frac);
-  }
-  else if (v >= ((UInt64)1 << 10))
-  {
-    wsprintfW(buf, L"%I64u KB", v >> 10);
-  }
-  else
-  {
-    wsprintfW(buf, L"%I64u B", v);
-  }
-  return UString(buf);
+  const int pad = NModernWin32::ScalePx(20, dpi);
+  const int topBtn = NModernWin32::ScalePx(28, dpi);
+  const int topY = NModernWin32::ScalePx(10, dpi);
+  _rcClose = { w - pad - topBtn, topY, w - pad, topY + topBtn };
+  _rcMin   = { _rcClose.left - NModernWin32::ScalePx(4, dpi) - topBtn, topY, _rcClose.left - NModernWin32::ScalePx(4, dpi), topY + topBtn };
+
+  const int btnH = NModernWin32::ScalePx(30, dpi);
+  const int btnY = h - NModernWin32::ScalePx(18, dpi) - btnH;
+  const int gap = NModernWin32::ScalePx(8, dpi);
+  const int bCancelW = NModernWin32::ScalePx(72, dpi);
+  const int bPauseW  = NModernWin32::ScalePx(74, dpi);
+  const int bBgW     = NModernWin32::ScalePx(68, dpi);
+  const int bDetW    = NModernWin32::ScalePx(76, dpi);
+
+  _rcCancel  = { w - pad - bCancelW, btnY, w - pad, btnY + btnH };
+  _rcPause   = { _rcCancel.left - gap - bPauseW, btnY, _rcCancel.left - gap, btnY + btnH };
+  _rcBg      = { _rcPause.left - gap - bBgW, btnY, _rcPause.left - gap, btnY + btnH };
+  _rcDetails = { pad, btnY, pad + bDetW, btnY + btnH };
+}
+
+int CProgressDialog::HitTestModernBtn(int x, int y) const
+{
+  POINT pt = { x, y };
+  if (::PtInRect(&_rcClose, pt)) return 2;
+  if (::PtInRect(&_rcMin, pt)) return 1;
+  if (::PtInRect(&_rcDetails, pt)) return 3;
+  if (!_completedSuccess && !_closingFade && ::PtInRect(&_rcBg, pt)) return 4;
+  if (!_closingFade && ::PtInRect(&_rcPause, pt)) return 5;
+  if (!_closingFade && ::PtInRect(&_rcCancel, pt)) return 6;
+  return 0;
+}
+
+void CProgressDialog::ResizeForDetails()
+{
+  const int dpi = NModernWin32::GetDpiForWnd(*this);
+  RECT wr;
+  if (!::GetWindowRect(*this, &wr)) return;
+  const int w = wr.right - wr.left;
+  const int h = NModernWin32::ScalePx(_detailsExpanded ? 310 : 232, dpi);
+  ::SetWindowPos(*this, NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER);
+  ComputeModernLayout(w, h, dpi);
+  ::InvalidateRect(*this, NULL, FALSE);
 }
 #endif
 
@@ -1251,160 +1360,333 @@ bool CProgressDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_ERASEBKGND:
       return true;
 
+    case WM_NCHITTEST:
+    {
+      POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
+      ::ScreenToClient(*this, &pt);
+      const int dpi = NModernWin32::GetDpiForWnd(*this);
+      if (pt.y < NModernWin32::ScalePx(46, dpi) && HitTestModernBtn(pt.x, pt.y) == 0)
+      {
+        ::SetWindowLongPtrW(*this, DWLP_MSGRESULT, HTCAPTION);
+        return true;
+      }
+      return false;
+    }
+
+    case WM_MOUSEMOVE:
+    {
+      const int x = (int)(short)LOWORD(lParam);
+      const int y = (int)(short)HIWORD(lParam);
+      const int hit = HitTestModernBtn(x, y);
+      if (hit != _hoverBtn)
+      {
+        _hoverBtn = hit;
+        ::InvalidateRect(*this, NULL, FALSE);
+      }
+      TRACKMOUSEEVENT tme;
+      tme.cbSize = sizeof(tme);
+      tme.dwFlags = TME_LEAVE;
+      tme.hwndTrack = *this;
+      tme.dwHoverTime = 0;
+      ::TrackMouseEvent(&tme);
+      return true;
+    }
+
+    case WM_MOUSELEAVE:
+    {
+      if (_hoverBtn != 0 || _pressedBtn != 0)
+      {
+        _hoverBtn = 0;
+        _pressedBtn = 0;
+        ::InvalidateRect(*this, NULL, FALSE);
+      }
+      return true;
+    }
+
+    case WM_LBUTTONDOWN:
+    {
+      const int x = (int)(short)LOWORD(lParam);
+      const int y = (int)(short)HIWORD(lParam);
+      _pressedBtn = HitTestModernBtn(x, y);
+      if (_pressedBtn != 0)
+      {
+        ::SetCapture(*this);
+        ::InvalidateRect(*this, NULL, FALSE);
+        return true;
+      }
+      return false;
+    }
+
+    case WM_LBUTTONUP:
+    {
+      const int was = _pressedBtn;
+      _pressedBtn = 0;
+      if (::GetCapture() == *this) ::ReleaseCapture();
+      const int x = (int)(short)LOWORD(lParam);
+      const int y = (int)(short)HIWORD(lParam);
+      const int hit = HitTestModernBtn(x, y);
+      ::InvalidateRect(*this, NULL, FALSE);
+      if (was != 0 && was == hit)
+      {
+        if (hit == 1) ::ShowWindow(*this, SW_MINIMIZE);
+        else if (hit == 2 || hit == 6) OnButtonClicked(IDCANCEL, NULL);
+        else if (hit == 3) { _detailsExpanded = !_detailsExpanded; ResizeForDetails(); }
+        else if (hit == 4) OnPriorityButton();
+        else if (hit == 5) OnPauseButton();
+        return true;
+      }
+      return false;
+    }
+
     case WM_PAINT:
     {
       PAINTSTRUCT ps;
       HDC hdc = ::BeginPaint(*this, &ps);
       RECT rc;
       ::GetClientRect(*this, &rc);
-      if (rc.right > 0 && rc.bottom > 0)
+      const int W = rc.right;
+      const int H = rc.bottom;
+      if (W > 0 && H > 0)
       {
-        HDC memDC = ::CreateCompatibleDC(hdc);
-        HBITMAP memBmp = ::CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-        HGDIOBJ oldBmp = ::SelectObject(memDC, memBmp);
+        const int dpi = NModernWin32::GetDpiForWnd(*this);
+        const NModernWin32::CThemePalette pal = NModernWin32::GetPalette(_modernDark);
+        const int pad = NModernWin32::ScalePx(20, dpi);
 
-        const NModernUI::CPalette pal = NModernUI::GetPalette();
-        const UINT dpi = NModernUI::GetDpiForHwnd(*this);
-        const int pad = NModernUI::ScaleDip(18, dpi);
+        Gdiplus::Bitmap bmp(W, H, PixelFormat32bppPARGB);
+        Gdiplus::Graphics g(&bmp);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeHighQuality);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-        HBRUSH bgBr = ::CreateSolidBrush(pal.BgSurface);
-        ::FillRect(memDC, &rc, bgBr);
-        ::DeleteObject(bgBr);
+        g.Clear(pal.Bg);
+        Gdiplus::Pen outerPen(pal.Border, 1.0f);
+        NModernWin32::DrawRoundRect(g, 0.5f, 0.5f, (float)(W - 1), (float)(H - 1), (float)NModernWin32::ScalePx(10, dpi), outerPen);
 
-        ::SetBkMode(memDC, TRANSPARENT);
+        Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
+        Gdiplus::Font titleFont(&ff, (float)NModernWin32::ScalePx(13, dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font pctFont(&ff, (float)NModernWin32::ScalePx(24, dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font fileFont(&ff, (float)NModernWin32::ScalePx(12, dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font lblFont(&ff, (float)NModernWin32::ScalePx(10, dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font valFont(&ff, (float)NModernWin32::ScalePx(12, dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
 
-        // 1. Header row: Status label (left) + Big Percentage (right)
-        UString headerText = !_status.IsEmpty() ? _status : _title;
-        if (Sync.Get_Paused())
+        Gdiplus::StringFormat sfLeft;
+        sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
+        sfLeft.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisPath);
+        sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        Gdiplus::StringFormat sfRight;
+        sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
+        sfRight.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sfRight.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        const float badgeS = (float)NModernWin32::ScalePx(20, dpi);
+        NModernWin32::DrawBrandBadge(g, (float)pad, (float)NModernWin32::ScalePx(14, dpi), badgeS);
+
+        UString topTitle = !_status.IsEmpty() ? _status : _title;
+        if (_completedSuccess || _closingFade)
+          topTitle = L"\x2713  \x5DF2\x5B8C\x6210";
+        else
         {
-          headerText += L"  (";
-          headerText += _paused_String;
-          headerText += L")";
+          if (topTitle == L"Adding" || topTitle == L"Compressing")
+            topTitle = L"\x6B63\x5728\x9AD8\x901F\x538B\x7F29";
+          else if (topTitle == L"Extracting")
+            topTitle = L"\x6B63\x5728\x9AD8\x901F\x89E3\x538B";
+          else if (topTitle == L"Testing")
+            topTitle = L"\x6B63\x5728\x6821\x9A8C\x5B8C\x6574\x6027";
+          else if (topTitle == L"Deleting")
+            topTitle = L"\x6B63\x5728\x66F4\x65B0\x538B\x7F29\x5305";
+          if (Sync.Get_Paused())
+            topTitle += L"  \x00B7  \x5DF2\x6682\x505C";
         }
+        Gdiplus::SolidBrush primaryBr(pal.TextPrimary);
+        Gdiplus::RectF titleRc((float)(pad + NModernWin32::ScalePx(28, dpi)), (float)NModernWin32::ScalePx(10, dpi),
+            (float)(_rcMin.left - pad - NModernWin32::ScalePx(36, dpi)), (float)NModernWin32::ScalePx(28, dpi));
+        g.DrawString(topTitle, -1, &titleFont, titleRc, &sfLeft, &primaryBr);
 
-        HFONT titleFont = NModernUI::GetCachedUiFont(dpi, 105, FW_SEMIBOLD);
-        HFONT pctFont = NModernUI::GetCachedUiFont(dpi, 170, FW_BOLD);
-        HFONT fileFont = NModernUI::GetCachedUiFont(dpi, 92, FW_NORMAL);
-        HFONT statFont = NModernUI::GetCachedUiFont(dpi, 86, FW_NORMAL);
+        auto drawChromeBtn = [&](const RECT &brc, bool isClose, bool hov) {
+          if (hov)
+          {
+            Gdiplus::SolidBrush hb(isClose ? Gdiplus::Color(220, 232, 17, 35) : pal.SurfaceHover);
+            NModernWin32::FillRoundRect(g, (float)brc.left, (float)brc.top, (float)(brc.right - brc.left),
+                (float)(brc.bottom - brc.top), (float)NModernWin32::ScalePx(6, dpi), hb);
+          }
+          Gdiplus::Pen ip(isClose && hov ? Gdiplus::Color(255, 255, 255, 255) : pal.TextSecondary, 1.4f);
+          const float cx = (brc.left + brc.right) * 0.5f;
+          const float cy = (brc.top + brc.bottom) * 0.5f;
+          const float hs = (float)NModernWin32::ScalePx(4, dpi);
+          if (isClose)
+          {
+            g.DrawLine(&ip, cx - hs, cy - hs, cx + hs, cy + hs);
+            g.DrawLine(&ip, cx + hs, cy - hs, cx - hs, cy + hs);
+          }
+          else
+          {
+            g.DrawLine(&ip, cx - hs, cy, cx + hs, cy);
+          }
+        };
+        drawChromeBtn(_rcMin, false, _hoverBtn == 1);
+        drawChromeBtn(_rcClose, true, _hoverBtn == 2);
 
-        HGDIOBJ oldFont = titleFont ? ::SelectObject(memDC, titleFont) : NULL;
-
-        RECT hdrLeft = { pad, NModernUI::ScaleDip(16, dpi), rc.right - pad - NModernUI::ScaleDip(80, dpi), NModernUI::ScaleDip(44, dpi) };
-        ::SetTextColor(memDC, pal.TextPrimary);
-        ::DrawTextW(memDC, headerText, -1, &hdrLeft, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        const int heroY = NModernWin32::ScalePx(50, dpi);
+        const int heroH = NModernWin32::ScalePx(32, dpi);
+        const wchar_t *curFile = (_completedSuccess || _closingFade)
+            ? L"\x6240\x6709\x6587\x4EF6\x5DF2\x5904\x7406\x5B8C\x6BD5"
+            : (_filePath.IsEmpty() ? L"\x6B63\x5728\x51C6\x5907..." : (const wchar_t *)_filePath);
+        Gdiplus::SolidBrush secBr(pal.TextSecondary);
+        g.DrawString(curFile, -1, &fileFont,
+            Gdiplus::RectF((float)pad, (float)heroY, (float)(W - pad * 2 - NModernWin32::ScalePx(92, dpi)), (float)heroH),
+            &sfLeft, &secBr);
 
         wchar_t pctBuf[32];
-        const UInt64 pctVal = IS_DEFINED_VAL(_prevPercentValue) ? _prevPercentValue : 0u;
+        const UInt64 pctVal = (_completedSuccess || _closingFade) ? 100u : (IS_DEFINED_VAL(_prevPercentValue) ? _prevPercentValue : 0u);
         wsprintfW(pctBuf, L"%I64u%%", pctVal);
-        if (pctFont)
-          ::SelectObject(memDC, pctFont);
-        RECT hdrRight = { rc.right - pad - NModernUI::ScaleDip(90, dpi), NModernUI::ScaleDip(12, dpi), rc.right - pad, NModernUI::ScaleDip(46, dpi) };
-        ::SetTextColor(memDC, _errorsWereDisplayed ? pal.Danger : (_completedSuccess ? pal.Success : pal.Accent));
-        ::DrawTextW(memDC, pctBuf, -1, &hdrRight, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        Gdiplus::Color pctColor = _errorsWereDisplayed ? pal.Danger
+            : ((_completedSuccess || _closingFade) ? pal.Success
+            : (Sync.Get_Paused() ? pal.Warning : pal.Accent));
+        Gdiplus::SolidBrush pctBr(pctColor);
+        g.DrawString(pctBuf, -1, &pctFont,
+            Gdiplus::RectF((float)(W - pad - NModernWin32::ScalePx(96, dpi)), (float)(heroY - NModernWin32::ScalePx(3, dpi)),
+                (float)NModernWin32::ScalePx(96, dpi), (float)(heroH + NModernWin32::ScalePx(4, dpi))),
+            &sfRight, &pctBr);
 
-        // 2. Smooth rounded progress bar
-        const int barTop = NModernUI::ScaleDip(52, dpi);
-        const int barH = NModernUI::ScaleDip(10, dpi);
-        const int barRad = barH / 2;
-        RECT trackRc = { pad, barTop, rc.right - pad, barTop + barH };
-        NModernUI::FillRoundRectGdi(memDC, trackRc, barRad, pal.BorderSubtle, pal.BorderSubtle, false);
+        const float barX = (float)pad;
+        const float barY = (float)NModernWin32::ScalePx(90, dpi);
+        const float barW = (float)(W - pad * 2);
+        const float barH = (float)NModernWin32::ScalePx(9, dpi);
+        const float barR = barH * 0.5f;
 
-        double frac = 0.0;
-        if (_completedSuccess)
-        {
-          frac = 1.0;
-        }
-        else if (IS_DEFINED_VAL(_progressBar_Range) && _progressBar_Range > 0 && IS_DEFINED_VAL(_progressBar_Pos))
-        {
-          frac = (double)_progressBar_Pos / (double)_progressBar_Range;
-          if (frac < 0.0) frac = 0.0;
-          if (frac > 1.0) frac = 1.0;
-        }
-        else if (IS_DEFINED_VAL(_prevPercentValue))
-        {
-          frac = (double)_prevPercentValue / 100.0;
-          if (frac > 1.0) frac = 1.0;
-        }
+        Gdiplus::SolidBrush trackBr(pal.TrackBg);
+        NModernWin32::FillRoundRect(g, barX, barY, barW, barH, barR, trackBr);
 
-        const int fillW = (int)((double)(trackRc.right - trackRc.left) * frac + 0.5);
-        if (fillW > 2)
+        const float fillW = barW * _animFrac;
+        if (fillW >= 2.0f)
         {
-          RECT fillRc = trackRc;
-          fillRc.right = trackRc.left + ((fillW < barH) ? barH : fillW);
-          if (fillRc.right > trackRc.right)
-            fillRc.right = trackRc.right;
-          COLORREF fillClr = pal.Accent;
-          if (_errorsWereDisplayed)
-            fillClr = pal.Danger;
-          else if (_completedSuccess)
-            fillClr = pal.Success;
-          else if (Sync.Get_Paused())
-            fillClr = RGB(217, 119, 6);
-          NModernUI::FillRoundRectGdi(memDC, fillRc, barRad, fillClr, fillClr, false);
-        }
+          const float effW = (fillW < barH) ? barH : fillW;
+          Gdiplus::Color c1 = pal.Accent;
+          Gdiplus::Color c2(255, 56, 189, 248);
+          if (_errorsWereDisplayed) { c1 = pal.Danger; c2 = pal.Danger; }
+          else if (_completedSuccess || _closingFade) { c1 = pal.Success; c2 = Gdiplus::Color(255, 52, 211, 153); }
+          else if (Sync.Get_Paused()) { c1 = pal.Warning; c2 = Gdiplus::Color(255, 251, 191, 36); }
 
-        // 3. Rapidly skipping current file path (30fps Bandizip feel)
-        if (fileFont)
-          ::SelectObject(memDC, fileFont);
-        RECT fileRc = { pad, NModernUI::ScaleDip(72, dpi), rc.right - pad, NModernUI::ScaleDip(92, dpi) };
-        ::SetTextColor(memDC, pal.TextPrimary);
-        const wchar_t *curFile = _completedSuccess
-            ? (!CompleteOpenDir.IsEmpty() ? (const wchar_t *)CompleteOpenDir : NUiLang::Tr(L"Done", L"\x5DF2\x5B8C\x6210"))
-            : (_filePath.IsEmpty()
-                ? NUiLang::Tr(L"Preparing...", L"\x6B63\x5728\x51C6\x5907...")
-                : (const wchar_t *)_filePath);
-        ::DrawTextW(memDC, curFile, -1, &fileRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_PATH_ELLIPSIS | DT_NOPREFIX);
+          Gdiplus::LinearGradientBrush fbr(Gdiplus::PointF(barX, barY), Gdiplus::PointF(barX + effW, barY), c1, c2);
+          NModernWin32::FillRoundRect(g, barX, barY, effW, barH, barR, fbr);
 
-        // 4. Compact single-line stats: Processed / Total · Speed · Remaining
-        UString stats;
-        if (IS_DEFINED_VAL(_processed_Prev) && IS_DEFINED_VAL(_totalBytes_Prev) && _totalBytes_Prev > 0)
-        {
-          stats += FormatHumanBytes(_processed_Prev);
-          stats += L" / ";
-          stats += FormatHumanBytes(_totalBytes_Prev);
-        }
-        else if (IS_DEFINED_VAL(_processed_Prev))
-        {
-          stats += FormatHumanBytes(_processed_Prev);
+          if (!_completedSuccess && !_closingFade && !Sync.Get_Paused() && effW > barH * 2.0f)
+          {
+            Gdiplus::GraphicsPath clipPath;
+            NModernWin32::AddRoundRect(clipPath, barX, barY, effW, barH, barR);
+            g.SetClip(&clipPath);
+            const float shimW = barW * 0.28f;
+            const float shimX = barX + _shimmerPos * effW - shimW * 0.5f;
+            Gdiplus::LinearGradientBrush sbr(
+                Gdiplus::PointF(shimX, barY), Gdiplus::PointF(shimX + shimW, barY),
+                Gdiplus::Color(0, 255, 255, 255), Gdiplus::Color(0, 255, 255, 255));
+            Gdiplus::Color cols[3] = {
+              Gdiplus::Color(0, 255, 255, 255),
+              Gdiplus::Color(110, 255, 255, 255),
+              Gdiplus::Color(0, 255, 255, 255)
+            };
+            Gdiplus::REAL pos[3] = { 0.0f, 0.5f, 1.0f };
+            sbr.SetInterpolationColors(cols, pos, 3);
+            g.FillRectangle(&sbr, shimX, barY, shimW, barH);
+            g.ResetClip();
+          }
         }
 
+        const int cardY = NModernWin32::ScalePx(112, dpi);
+        const int cardH = NModernWin32::ScalePx(52, dpi);
+        const int cardGap = NModernWin32::ScalePx(10, dpi);
+        const float availW = (float)(W - pad * 2 - cardGap * 2);
+        const float cardWs[3] = { availW * 0.28f, availW * 0.28f, availW * 0.44f };
+        const float cardR = (float)NModernWin32::ScalePx(10, dpi);
+
+        UString spStr = L"--";
         if (IS_DEFINED_VAL(_prevSpeed) && _prevSpeed > 0)
         {
-          if (!stats.IsEmpty())
-            stats += L"  \x00B7  ";
           wchar_t sp[48];
-          if (_prevSpeed_MoveBits == 20)
-            wsprintfW(sp, L"%I64u MB/s", _prevSpeed);
-          else if (_prevSpeed_MoveBits == 10)
-            wsprintfW(sp, L"%I64u KB/s", _prevSpeed);
-          else
-            wsprintfW(sp, L"%I64u B/s", _prevSpeed);
-          stats += sp;
+          if (_prevSpeed_MoveBits == 20) wsprintfW(sp, L"%I64u MB/s", _prevSpeed);
+          else if (_prevSpeed_MoveBits == 10) wsprintfW(sp, L"%I64u KB/s", _prevSpeed);
+          else wsprintfW(sp, L"%I64u B/s", _prevSpeed);
+          spStr = sp;
         }
+        UString remStr = (_completedSuccess || _closingFade) ? L"00:00"
+            : (IS_DEFINED_VAL(_prevRemainingSec) ? NModernWin32::FormatTimeShort(_prevRemainingSec) : L"--:--");
+        UString szStr = L"--";
+        if (IS_DEFINED_VAL(_processed_Prev) && IS_DEFINED_VAL(_totalBytes_Prev) && _totalBytes_Prev > 0)
+          szStr = NModernWin32::FormatBytesShort(_processed_Prev) + L" / " + NModernWin32::FormatBytesShort(_totalBytes_Prev);
+        else if (IS_DEFINED_VAL(_processed_Prev))
+          szStr = NModernWin32::FormatBytesShort(_processed_Prev);
 
-        if (IS_DEFINED_VAL(_prevRemainingSec))
+        const wchar_t *mLabels[3] = { L"\x901F\x5EA6", L"\x5269\x4F59\x65F6\x95F4", L"\x5DF2\x5904\x7406" };
+        const wchar_t *mVals[3]   = { spStr, remStr, szStr };
+        Gdiplus::SolidBrush cardBr(pal.Surface);
+        Gdiplus::Pen cardPen(pal.Border, 1.0f);
+        Gdiplus::SolidBrush mutBr(pal.TextMuted);
+
+        float cx = (float)pad;
+        for (int ci = 0; ci < 3; ci++)
         {
-          if (!stats.IsEmpty())
-            stats += L"  \x00B7  ";
-          stats += NUiLang::Tr(L"Remaining ", L"\x5269\x4F59 ");
-          wchar_t rem[40];
-          GetTimeString(_prevRemainingSec, rem);
-          stats += rem;
+          const float cardW = cardWs[ci];
+          NModernWin32::FillRoundRect(g, cx, (float)cardY, cardW, (float)cardH, cardR, cardBr);
+          NModernWin32::DrawRoundRect(g, cx + 0.5f, (float)cardY + 0.5f, cardW - 1.0f, (float)cardH - 1.0f, cardR, cardPen);
+          const float ip = (float)NModernWin32::ScalePx(10, dpi);
+          g.DrawString(mLabels[ci], -1, &lblFont,
+              Gdiplus::RectF(cx + ip, (float)(cardY + NModernWin32::ScalePx(7, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(15, dpi)),
+              &sfLeft, &mutBr);
+          g.DrawString(mVals[ci], -1, &valFont,
+              Gdiplus::RectF(cx + ip, (float)(cardY + NModernWin32::ScalePx(24, dpi)), cardW - ip * 2, (float)NModernWin32::ScalePx(20, dpi)),
+              &sfLeft, &primaryBr);
+          cx += cardW + cardGap;
         }
 
-        if (statFont)
-          ::SelectObject(memDC, statFont);
-        RECT statRc = { pad, NModernUI::ScaleDip(96, dpi), rc.right - pad, NModernUI::ScaleDip(116, dpi) };
-        ::SetTextColor(memDC, pal.TextSecondary);
-        ::DrawTextW(memDC, stats, -1, &statRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (_detailsExpanded)
+        {
+          const int detY = cardY + cardH + NModernWin32::ScalePx(10, dpi);
+          const int detH = NModernWin32::ScalePx(68, dpi);
+          NModernWin32::FillRoundRect(g, (float)pad, (float)detY, (float)(W - pad * 2), (float)detH, cardR, cardBr);
+          NModernWin32::DrawRoundRect(g, (float)pad + 0.5f, (float)detY + 0.5f, (float)(W - pad * 2) - 1.0f, (float)detH - 1.0f, cardR, cardPen);
 
-        if (oldFont)
-          ::SelectObject(memDC, oldFont);
+          UString elStr = IS_DEFINED_VAL(_prevElapsedSec) ? NModernWin32::FormatTimeShort(_prevElapsedSec) : L"00:00";
+          UString flStr = _filesStr_Prev.IsEmpty() ? L"0" : _filesStr_Prev;
+          if (!_filesTotStr_Prev.IsEmpty()) { flStr += L" / "; flStr += _filesTotStr_Prev; }
+          UString ratStr = IS_DEFINED_VAL(_ratio_Prev) ? NModernWin32::FormatBytesShort(_packed_Prev) : L"--";
 
-        ::BitBlt(hdc, 0, 0, rc.right, rc.bottom, memDC, 0, 0, SRCCOPY);
-        ::SelectObject(memDC, oldBmp);
-        ::DeleteObject(memBmp);
-        ::DeleteDC(memDC);
+          UString line1 = L"\x5DF2\x7528\x65F6\x95F4\xFF1A" + elStr + L"    \x00B7    \x6587\x4EF6\x6570\xFF1A" + flStr;
+          UString line2 = L"\x538B\x7F29\x540E\x4F53\x79EF\xFF1A" + ratStr + (_errorsWereDisplayed ? L"    \x00B7    \x5B58\x5728\x8B66\x544A/\x9519\x8BEF" : L"    \x00B7    \x72B6\x6001\x6B63\x5E38");
+          const float ip = (float)NModernWin32::ScalePx(12, dpi);
+          g.DrawString(line1, -1, &fileFont,
+              Gdiplus::RectF((float)pad + ip, (float)(detY + NModernWin32::ScalePx(10, dpi)), (float)(W - pad * 2) - ip * 2, (float)NModernWin32::ScalePx(22, dpi)),
+              &sfLeft, &secBr);
+          g.DrawString(line2, -1, &fileFont,
+              Gdiplus::RectF((float)pad + ip, (float)(detY + NModernWin32::ScalePx(36, dpi)), (float)(W - pad * 2) - ip * 2, (float)NModernWin32::ScalePx(22, dpi)),
+              &sfLeft, &mutBr);
+        }
+
+        const float bFont = (float)NModernWin32::ScalePx(12, dpi);
+        NModernWin32::DrawPillButton(g, _rcDetails,
+            _detailsExpanded ? L"\x6536\x8D77 \x25B4" : L"\x8BE6\x60C5 \x25BE",
+            pal, 0, _hoverBtn == 3, _pressedBtn == 3, bFont);
+        if (!_completedSuccess && !_closingFade)
+        {
+          NModernWin32::DrawPillButton(g, _rcBg,
+              _background ? L"\x524D\x53F0" : L"\x540E\x53F0",
+              pal, 0, _hoverBtn == 4, _pressedBtn == 4, bFont);
+          NModernWin32::DrawPillButton(g, _rcPause,
+              Sync.Get_Paused() ? L"\x7EE7\x7EED" : L"\x6682\x505C",
+              pal, Sync.Get_Paused() ? 1 : 0, _hoverBtn == 5, _pressedBtn == 5, bFont);
+          NModernWin32::DrawPillButton(g, _rcCancel,
+              L"\x53D6\x6D88",
+              pal, 2, _hoverBtn == 6, _pressedBtn == 6, bFont);
+        }
+        else
+        {
+          NModernWin32::DrawPillButton(g, _rcCancel,
+              L"\x5173\x95ED",
+              pal, 1, _hoverBtn == 6, _pressedBtn == 6, bFont);
+        }
+
+        Gdiplus::Graphics screenG(hdc);
+        screenG.DrawImage(&bmp, 0, 0);
       }
       ::EndPaint(*this, &ps);
       return true;

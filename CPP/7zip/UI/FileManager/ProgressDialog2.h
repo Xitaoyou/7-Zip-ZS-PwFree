@@ -115,6 +115,21 @@ class CProgressDialog: public NWindows::NControl::CModalDialog
   bool _externalCloseMessageWasReceived;
   bool _background;
   bool _completedSuccess;
+  #ifndef Z7_SFX
+  bool _modernDark;
+  bool _detailsExpanded;
+  bool _closingFade;
+  DWORD _openTick;
+  DWORD _closeFadeTick;
+  float _animFrac;
+  float _shimmerPos;
+  int _hoverBtn;   // 0=none, 1=min, 2=close, 3=details, 4=bg, 5=pause, 6=cancel
+  int _pressedBtn;
+  RECT _rcMin, _rcClose, _rcDetails, _rcBg, _rcPause, _rcCancel;
+  void ComputeModernLayout(int w, int h, int dpi);
+  int HitTestModernBtn(int x, int y) const;
+  void ResizeForDetails();
+  #endif
 public:
   bool WaitMode;
   bool MessagesDisplayed; // = true if user pressed OK on all messages or there are no messages.

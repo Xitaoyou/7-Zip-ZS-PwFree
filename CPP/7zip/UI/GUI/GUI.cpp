@@ -27,6 +27,7 @@
 
 #include "../FileManager/StringUtils.h"
 #include "../FileManager/LangUtils.h"
+#include "../FileManager/ModernWin32Style.h"
 
 #include "BenchmarkDialog.h"
 #include "ExtractGUI.h"
@@ -99,7 +100,7 @@ DECLARE_AND_SET_CLIENT_VERSION_VAR
 static void ErrorMessage(LPCWSTR message)
 {
   if (!g_DisableUserQuestions)
-    MessageBoxW(NULL, message, L"7-Zip ZS", MB_ICONERROR | MB_OK);
+    MessageBoxW(NULL, message, L"UnlockZip", MB_ICONERROR | MB_OK);
 }
 
 static void ErrorMessage(const char *s)
@@ -422,6 +423,8 @@ int APIENTRY WinMain(HINSTANCE  hInstance, HINSTANCE /* hPrevInstance */,
   /* lpCmdLine */, int /* nCmdShow */)
 {
   g_hInstance = hInstance;
+  NModernWin32::EnablePerMonitorDpiV2();
+  NModernWin32::EnsureGdiPlus();
   
   #ifdef _WIN32
   NT_CHECK
