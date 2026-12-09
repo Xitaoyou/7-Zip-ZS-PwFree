@@ -312,6 +312,22 @@ HRESULT CompressFiles(
     }
   }
 
+  if (!showDialog)
+  {
+    bool fastMode = true;
+    HKEY hk = NULL;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\UnlockZip", 0, KEY_READ, &hk) == ERROR_SUCCESS && hk)
+    {
+      DWORD val = 1, sz = sizeof(val), type = 0;
+      if (::RegQueryValueExW(hk, L"FastRightClickCompress", NULL, &type, (LPBYTE)&val, &sz) == ERROR_SUCCESS && type == REG_DWORD)
+        fastMode = (val != 0);
+      ::RegCloseKey(hk);
+    }
+    if (fastMode)
+      params += " -mx=1";
+    params += " -mmt=on";
+  }
+
   if (email)
     params += kEmailSwitch;
 

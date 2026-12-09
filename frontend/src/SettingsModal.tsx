@@ -530,6 +530,21 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                           className="h-4 w-4 shrink-0 accent-blue-600"
                         />
                       </label>
+                      <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-black/[0.06] pt-2.5 dark:border-white/[0.07]">
+                        <div>
+                          <div className="flex items-center gap-1.5">
+                            <span>右键直接压缩启用快速模式</span>
+                            <span className="rounded bg-blue-500/12 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">推荐</span>
+                          </div>
+                          <div className="text-[11px] text-neutral-400">右键「添加到 xxx.zip / .7z」自动启用极速档 (-mx1) 与全核多线程，提速 3~5 倍</div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={cfg.fastRightClickCompress !== false}
+                          onChange={(e) => save({ ...cfg, fastRightClickCompress: e.target.checked })}
+                          className="h-4 w-4 shrink-0 accent-blue-600"
+                        />
+                      </label>
                       <div className="rounded-lg bg-black/[0.03] px-2.5 py-2 text-[11px] leading-relaxed text-neutral-500 dark:bg-white/[0.04] dark:text-neutral-400">
                         <div>• <strong>右键压缩包</strong>：智能解压（自动防炸弹）/ 解压到指定位置 / 用 UnlockZip 打开 / 预览内容</div>
                         <div>• <strong>右键文件或文件夹</strong>：添加到 .zip / 添加到 .7z / 添加到压缩包（现代工作台）</div>
@@ -594,61 +609,113 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                 )}
 
                 {tab === 'pwfree' && (
-                  <div className="space-y-4">
-                    <div className="space-y-3 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
-                      <div className="flex items-center gap-2 text-xs font-semibold text-blue-600 dark:text-blue-400">
-                        <Shield className="h-4 w-4" />
-                        PwFree 智能解密引擎
+                  <div className="space-y-3.5">
+                    {/* Card 1: Instant Layer (<30ms) */}
+                    <div className="space-y-2.5 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                          <Shield className="h-3.5 w-3.5" />
+                          瞬时解锁（开包即试 · &lt;30ms）
+                        </div>
+                        <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                          零延迟开包
+                        </span>
                       </div>
                       <label className="flex cursor-pointer items-center justify-between gap-3">
-                        <span>自动尝试解锁加密压缩包</span>
+                        <div>
+                          <div>剪贴板短密码智能识别</div>
+                          <div className="text-[11px] text-neutral-400">开包自动尝试剪贴板 1~32 位短密码，永不上传未验证内容</div>
+                        </div>
                         <input
                           type="checkbox"
-                          checked={cfg.pwFreeEnabled}
-                          onChange={(e) => save({ ...cfg, pwFreeEnabled: e.target.checked })}
-                          className="h-4 w-4 accent-blue-600"
+                          checked={cfg.clipboardAutoTry !== false}
+                          onChange={(e) => save({ ...cfg, clipboardAutoTry: e.target.checked })}
+                          className="h-4 w-4 shrink-0 accent-blue-600"
                         />
                       </label>
+                      <div className="flex items-center justify-between rounded-lg bg-black/[0.03] px-2.5 py-1.5 text-[11px] text-neutral-500 dark:bg-white/[0.04] dark:text-neutral-400">
+                        <span>个人加密密码本（已存 {vault.length} 条）默认参与瞬时匹配，并在密码框右侧下拉一键选用</span>
+                        <button
+                          type="button"
+                          onClick={() => setTab('vault')}
+                          className="shrink-0 font-medium text-blue-600 hover:underline dark:text-blue-400"
+                        >
+                          管理 →
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Card 2: Silent Background Unlock & Recovery Switches */}
+                    <div className="space-y-3 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-600 dark:text-blue-400">
+                          <KeyRound className="h-3.5 w-3.5" />
+                          后台静默解密与恢复（零打扰）
+                        </div>
+                        <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-neutral-500">
+                          <span>总开关</span>
+                          <input
+                            type="checkbox"
+                            checked={cfg.pwFreeEnabled}
+                            onChange={(e) => save({ ...cfg, pwFreeEnabled: e.target.checked })}
+                            className="h-3.5 w-3.5 accent-blue-600"
+                          />
+                        </label>
+                      </div>
                       <label className="flex cursor-pointer items-center justify-between gap-3">
-                        <span>查询云端密码库</span>
+                        <div>
+                          <div className="flex items-center gap-1.5">
+                            <span>云端匿名密码库</span>
+                            <span className="rounded bg-black/[0.05] px-1.5 py-0.5 text-[10px] text-neutral-500 dark:bg-white/[0.08]">~200ms</span>
+                          </div>
+                          <div className="text-[11px] text-neutral-400">仅查询单向指纹前 6 位（k-匿名），后台静默匹配，绝不上传文件</div>
+                        </div>
                         <input
                           type="checkbox"
                           disabled={!cfg.pwFreeEnabled}
                           checked={cfg.pwFreeCloud}
                           onChange={(e) => save({ ...cfg, pwFreeCloud: e.target.checked })}
-                          className="h-4 w-4 accent-blue-600 disabled:opacity-40"
+                          className="h-4 w-4 shrink-0 accent-blue-600 disabled:opacity-40"
                         />
                       </label>
                       <label className="flex cursor-pointer items-center justify-between gap-3">
-                        <span>启用本地离线字典</span>
+                        <div>
+                          <div className="flex items-center gap-1.5">
+                            <span>本地离线高频字典</span>
+                            <span className="rounded bg-black/[0.05] px-1.5 py-0.5 text-[10px] text-neutral-500 dark:bg-white/[0.08]">&lt;4s</span>
+                          </div>
+                          <div className="text-[11px] text-neutral-400">断网可用，多线程 SHA-NI 后台静默匹配常用密码字典</div>
+                        </div>
                         <input
                           type="checkbox"
                           disabled={!cfg.pwFreeEnabled}
                           checked={cfg.pwFreeLocal}
                           onChange={(e) => save({ ...cfg, pwFreeLocal: e.target.checked })}
-                          className="h-4 w-4 accent-blue-600 disabled:opacity-40"
+                          className="h-4 w-4 shrink-0 accent-blue-600 disabled:opacity-40"
                         />
                       </label>
-                      <label className="flex cursor-pointer items-center justify-between gap-3">
-                        <span>显示密码匹配来源</span>
+                      <label className="flex cursor-pointer items-center justify-between gap-3 border-t border-black/[0.06] pt-2.5 dark:border-white/[0.07]">
+                        <div>
+                          <div>密码弹窗显示「忘记密码恢复」引导</div>
+                          <div className="text-[11px] text-neutral-400">遇到未知密码时可在弹窗一键跳转多线程数字掩码/字典恢复工具</div>
+                        </div>
                         <input
                           type="checkbox"
-                          disabled={!cfg.pwFreeEnabled}
-                          checked={cfg.pwFreeShowSource}
-                          onChange={(e) => save({ ...cfg, pwFreeShowSource: e.target.checked })}
-                          className="h-4 w-4 accent-blue-600 disabled:opacity-40"
+                          checked={cfg.showRecoveryHint !== false}
+                          onChange={(e) => save({ ...cfg, showRecoveryHint: e.target.checked })}
+                          className="h-4 w-4 shrink-0 accent-blue-600"
                         />
                       </label>
                     </div>
 
-                    {/* Collapsible Advanced section - hidden by default */}
+                    {/* Collapsible Advanced section */}
                     <div className="rounded-xl border border-black/[0.06] bg-neutral-50/60 dark:border-white/[0.08] dark:bg-neutral-800/30">
                       <button
                         type="button"
                         onClick={() => setShowPwFreeAdv(!showPwFreeAdv)}
                         className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-medium text-neutral-600 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-200"
                       >
-                        <span>高级设置（自有云端增量密码库）</span>
+                        <span>高级设置（云端密码共享与增量同步）</span>
                         {showPwFreeAdv ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                       </button>
                       {showPwFreeAdv && (
@@ -686,20 +753,6 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                           {commMsg && <div className="text-[11px] text-blue-600 dark:text-blue-400">{commMsg}</div>}
 
                           <div className="border-t border-black/[0.06] pt-3 space-y-3 dark:border-white/[0.08]">
-                            <label className="flex cursor-pointer items-start justify-between gap-3">
-                              <div>
-                                <div className="font-medium">剪贴板密码智能感知</div>
-                                <div className="mt-0.5 text-[11px] leading-relaxed text-neutral-400">
-                                  仅在打开加密压缩包需要密码时，自动尝试剪贴板中的短密码（1~32 字符），永不上传未验证的剪贴板内容。
-                                </div>
-                              </div>
-                              <input
-                                type="checkbox"
-                                checked={cfg.clipboardAutoTry !== false}
-                                onChange={(e) => save({ ...cfg, clipboardAutoTry: e.target.checked })}
-                                className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
-                              />
-                            </label>
                             <label className="flex cursor-pointer items-start justify-between gap-3">
                               <div>
                                 <div className="font-medium">自动增量上传压缩包密码（全局开关）</div>

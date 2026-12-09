@@ -66,6 +66,8 @@ export interface AppSettings {
   communityCachedWords?: number;
   contextMenuIcons: boolean;
   contextMenuCascaded: boolean;
+  fastRightClickCompress?: boolean;
+  showRecoveryHint?: boolean;
   version: string;
 }
 

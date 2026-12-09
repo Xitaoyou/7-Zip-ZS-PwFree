@@ -85,7 +85,9 @@ export default function App() {
   const [extractPwPrompt, setExtractPwPrompt] = useState<{ pickDir: boolean } | null>(null)
   const [pwInput, setPwInput] = useState('')
   const [showPw, setShowPw] = useState(false)
-  const [openingArc, setOpeningArc] = useState<string | null>(null)
+  const [pwDropOpen, setPwDropOpen] = useState<'open' | 'compress' | 'extract' | null>(null)
+  const [showRecoveryHint, setShowRecoveryHint] = useState(true)
+  const [toastMsg, setToastMsg] = useState<string | null>(null)
   const [savePwToVault, setSavePwToVault] = useState(true)
   const [communityUploadEnabled, setCommunityUploadEnabled] = useState(false)
   const [skipContribute, setSkipContribute] = useState(false)
@@ -164,6 +166,7 @@ export default function App() {
     setDeleteAfterExt(s.defaultDeleteAfter)
     setExtMotw(s.defaultMotw !== false)
     setCommunityUploadEnabled(!!s.communityUpload)
+    setShowRecoveryHint(s.showRecoveryHint !== false)
   }, [applyThemeClass])
 
   const loadVault = useCallback(() => {
@@ -177,8 +180,8 @@ export default function App() {
     setFailedArcPath('')
     setNeedPwPath(null)
     setExtractPwPrompt(null)
+    setPwDropOpen(null)
     if (!password) setPwInput('')
-    setOpeningArc(path)
     try {
       const res = await ipcCall<OpenArchiveResult & { needPassword?: boolean }>('archive.open', {
         path,
@@ -213,8 +216,6 @@ export default function App() {
     } catch (e) {
       setArcErr(e instanceof Error ? e.message : '无法打开压缩包')
       setFailedArcPath(path)
-    } finally {
-      setOpeningArc(null)
     }
   }, [loadVault])
 
@@ -275,7 +276,6 @@ export default function App() {
     } else if (mode === 'extract-to') {
       const pick = await ipcCall<{ path: string | null }>('dialog.selectFolder').catch(() => ({ path: null }))
       if (pick.path) {
-        setProgress({ taskId: 'extto', phase: 'extract', percent: 0, currentFile: '正在解压到指定位置...', done: false })
         await ipcCall('archive.batchExtract', {
           taskId: 'extto',
           paths,
@@ -300,6 +300,12 @@ export default function App() {
     const offProg = ipcOn<ProgressEvent>('task.progress', (ev) => {
       setProgress(ev)
     })
+    const offDelegated = ipcOn<{ phase?: string }>('task.delegated', (ev) => {
+      setProgress(null)
+      const label = ev?.phase === 'compress' ? '已交由原生 7zG 高速压缩' : ev?.phase === 'edit' ? '已交由原生 7zG 更新压缩包' : '已交由原生 7zG 高速解压'
+      setToastMsg(label)
+      setTimeout(() => setToastMsg((cur) => (cur === label ? null : cur)), 2400)
+    })
     const offLaunch = ipcOn<{ mode?: string; paths?: string[] }>('app.launchRequest', (req) => {
       if (req?.paths?.length) dispatchLaunch(req.mode || 'auto', req.paths)
     })
@@ -320,9 +326,30 @@ export default function App() {
       .catch(() => {})
     return () => {
       offProg()
+      offDelegated()
       offLaunch()
     }
   }, [applySettings, dispatchLaunch])
+
+  // Silent background unlock & in-archive edit refresh listeners
+  useEffect(() => {
+    const offUnlocked = ipcOn<{ path: string; password: string; pwSource: string }>('archive.unlocked', (ev) => {
+      if (!ev?.path || !ev?.password) return
+      if (needPwPath && needPwPath === ev.path) {
+        openArchive(ev.path, ev.password, arcCodepage, false, true)
+      } else if (arcInfo && arcInfo.path === ev.path) {
+        setPwInput(ev.password)
+        setArcInfo((prev) => (prev && prev.path === ev.path ? { ...prev, pwSource: ev.pwSource || 'cloud' } : prev))
+      }
+    })
+    const offEdited = ipcOn<{ ok: boolean }>('archive.edited', () => {
+      if (arcInfo) openArchive(arcInfo.path, pwInput, arcCodepage, false, true)
+    })
+    return () => {
+      offUnlocked()
+      offEdited()
+    }
+  }, [needPwPath, arcInfo, arcCodepage, pwInput, openArchive])
 
   useEffect(() => {
     const offDrop = ipcOn<{ paths: string[] }>('app.filesDropped', (p) => {
@@ -405,7 +432,6 @@ export default function App() {
       const slash = Math.max(arcInfo.path.lastIndexOf('\\'), arcInfo.path.lastIndexOf('/'))
       outDir = slash >= 0 ? arcInfo.path.slice(0, slash + 1) : '.'
     }
-    setProgress({ taskId: 'ext', phase: 'extract', percent: 0, currentFile: '正在准备...', done: false })
     await ipcCall('archive.extract', {
       taskId: 'ext',
       outDir,
@@ -439,7 +465,9 @@ export default function App() {
 
   const triggerCompress = async () => {
     if (!compInputs.length || !compOutPath) return
-    setProgress({ taskId: 'cmp', phase: 'compress', percent: 0, currentFile: '正在准备...', done: false })
+    if (compLevel >= 1002) {
+      setProgress({ taskId: 'cmp', phase: 'compress', percent: 0, currentFile: '正在膨胀生成...', done: false })
+    }
     await ipcCall('compress.start', {
       taskId: 'cmp',
       inputs: compInputs,
@@ -772,26 +800,64 @@ export default function App() {
                   <KeyRound className="h-4 w-4 text-amber-500" />
                   输入解压密码
                 </div>
-                <div className="relative mt-3 flex items-center">
-                  <input
-                    type="text"
-                    autoComplete="off"
-                    autoFocus
-                    value={pwInput}
-                    onChange={(e) => setPwInput(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && openArchive(needPwPath, pwInput, arcCodepage, savePwToVault, skipContribute)}
-                    placeholder="支持中文/英文密码..."
-                    style={showPw ? undefined : ({ WebkitTextSecurity: 'disc' } as CSSProperties)}
-                    className="w-full rounded-xl border border-black/[0.1] bg-white py-2 pl-3 pr-9 text-sm outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPw(!showPw)}
-                    title={showPw ? '隐藏密码' : '显示密码'}
-                    className="absolute right-2 flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
-                  >
-                    {showPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                  </button>
+                <div className="relative mt-3">
+                  <div className="relative flex items-center">
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      autoFocus
+                      value={pwInput}
+                      onChange={(e) => setPwInput(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && openArchive(needPwPath, pwInput, arcCodepage, savePwToVault, skipContribute)}
+                      placeholder="支持中文/英文密码..."
+                      style={showPw ? undefined : ({ WebkitTextSecurity: 'disc' } as CSSProperties)}
+                      className="w-full rounded-xl border border-black/[0.1] bg-white py-2 pl-3 pr-16 text-sm outline-none focus:border-blue-500 dark:border-white/[0.1] dark:bg-neutral-800"
+                    />
+                    <div className="absolute right-1.5 flex items-center gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowPw(!showPw)}
+                        title={showPw ? '隐藏密码' : '显示密码'}
+                        className="flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                      >
+                        {showPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { loadVault(); setPwDropOpen(pwDropOpen === 'open' ? null : 'open') }}
+                        title="从个人密码本选择"
+                        className="flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 hover:bg-black/[0.06] hover:text-blue-600 dark:hover:bg-white/[0.08]"
+                      >
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                  {pwDropOpen === 'open' && (
+                    <div className="absolute left-0 right-0 top-full z-20 mt-1 max-h-44 overflow-y-auto rounded-xl border border-black/10 bg-white p-1 shadow-xl dark:border-white/10 dark:bg-neutral-800">
+                      {vaultEntries.length === 0 ? (
+                        <div className="px-2.5 py-2 text-[11px] text-neutral-400">个人密码本为空</div>
+                      ) : (
+                        vaultEntries.map((v) => (
+                          <button
+                            key={v.password}
+                            type="button"
+                            onClick={() => { setPwDropOpen(null); openArchive(needPwPath, v.password, arcCodepage, false, skipContribute) }}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-blue-600 hover:text-white"
+                          >
+                            <span className="truncate font-medium">{v.note || v.password}</span>
+                            {v.note && <span className="shrink-0 text-[10px] opacity-60">••••</span>}
+                          </button>
+                        ))
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => { setPwDropOpen(null); setSettingsTab('vault'); setShowSettings(true) }}
+                        className="mt-0.5 flex w-full items-center justify-center rounded-lg border-t border-black/[0.06] px-2.5 py-1.5 text-[11px] text-blue-600 hover:bg-blue-500/10 dark:border-white/[0.08] dark:text-blue-400"
+                      >
+                        管理个人密码本…
+                      </button>
+                    </div>
+                  )}
                 </div>
                 {clipSuggestion && (
                   <button
@@ -801,20 +867,6 @@ export default function App() {
                   >
                     <span className="truncate">粘贴剪贴板「{clipSuggestion}」</span>
                   </button>
-                )}
-                {vaultEntries.length > 0 && (
-                  <div className="mt-2.5 flex flex-wrap gap-1.5">
-                    {vaultEntries.slice(0, 6).map((v) => (
-                      <button
-                        key={v.password}
-                        type="button"
-                        onClick={() => openArchive(needPwPath, v.password, arcCodepage, false, skipContribute)}
-                        className="rounded-lg bg-black/[0.05] px-2 py-0.5 text-[11px] text-neutral-600 hover:bg-blue-500/15 hover:text-blue-600 dark:bg-white/[0.07] dark:text-neutral-300"
-                      >
-                        {v.note || v.password}
-                      </button>
-                    ))}
-                  </div>
                 )}
                 <div className="mt-3 space-y-1.5">
                   <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
@@ -844,17 +896,19 @@ export default function App() {
                       )}
                     </div>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSettingsToolPath(needPwPath)
-                      setSettingsTab('tools')
-                      setShowSettings(true)
-                    }}
-                    className="block pt-0.5 text-[11px] text-blue-600 hover:underline dark:text-blue-400"
-                  >
-                    忘记密码？试试多线程密码恢复 →
-                  </button>
+                  {showRecoveryHint && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsToolPath(needPwPath)
+                        setSettingsTab('tools')
+                        setShowSettings(true)
+                      }}
+                      className="block pt-0.5 text-[11px] text-blue-600 hover:underline dark:text-blue-400"
+                    >
+                      忘记密码？试试多线程密码恢复 →
+                    </button>
+                  )}
                 </div>
                 <div className="mt-4 flex justify-end gap-2">
                   <button
@@ -902,7 +956,6 @@ export default function App() {
                       onClick={async () => {
                         const res = await ipcCall<{ paths: string[] }>('dialog.openFiles')
                         if (!res.paths?.length) return
-                        setProgress({ taskId: 'add', phase: 'edit', percent: 0, currentFile: '正在添加文件...', done: false })
                         await ipcCall('archive.addFiles', { taskId: 'add', paths: res.paths })
                       }}
                       className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-neutral-500 transition hover:bg-black/[0.04] hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/[0.07]"
@@ -979,7 +1032,6 @@ export default function App() {
                     {isWritableArc && (
                       <button
                         onClick={async () => {
-                          setProgress({ taskId: 'del', phase: 'edit', percent: 0, currentFile: '正在删除选中项...', done: false })
                           await ipcCall('archive.deleteItems', { taskId: 'del', paths: Array.from(selectedItems) })
                         }}
                         className="inline-flex items-center gap-1 rounded-md bg-red-500/15 px-2.5 py-1 text-[11px] font-medium text-red-600 hover:bg-red-500/25 dark:text-red-400"
@@ -1212,7 +1264,6 @@ export default function App() {
             <div className="mt-5 flex gap-2.5">
               <button
                 onClick={async () => {
-                  setProgress({ taskId: 'bat', phase: 'extract', percent: 0, currentFile: '正在批量解压...', done: false })
                   await ipcCall('archive.batchExtract', {
                     taskId: 'bat',
                     paths: batchArchives,
@@ -1404,39 +1455,63 @@ export default function App() {
 
               <div>
                 <label className="mb-1.5 block text-xs text-neutral-500 dark:text-neutral-400">密码（可选，支持中文）</label>
-                <div className="relative flex items-center">
-                  <input
-                    type="text"
-                    autoComplete="off"
-                    value={compPw}
-                    onChange={(e) => setCompPw(e.target.value)}
-                    placeholder="留空不加密，支持中英文密码"
-                    style={showPw ? undefined : ({ WebkitTextSecurity: 'disc' } as CSSProperties)}
-                    className="w-full rounded-xl border border-black/[0.09] bg-transparent py-2 pl-3 pr-9 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPw(!showPw)}
-                    title={showPw ? '隐藏密码' : '显示密码'}
-                    className="absolute right-1.5 flex h-7 w-7 items-center justify-center rounded-lg text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
-                  >
-                    {showPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                  </button>
-                </div>
-                {vaultEntries.length > 0 && (
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {vaultEntries.slice(0, 5).map((v) => (
+                <div className="relative">
+                  <div className="relative flex items-center">
+                    <input
+                      type="text"
+                      autoComplete="off"
+                      value={compPw}
+                      onChange={(e) => setCompPw(e.target.value)}
+                      placeholder="留空不加密，支持中英文密码"
+                      style={showPw ? undefined : ({ WebkitTextSecurity: 'disc' } as CSSProperties)}
+                      className="w-full rounded-xl border border-black/[0.09] bg-transparent py-2 pl-3 pr-16 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1]"
+                    />
+                    <div className="absolute right-1.5 flex items-center gap-0.5">
                       <button
-                        key={v.password}
                         type="button"
-                        onClick={() => setCompPw(v.password)}
-                        className="rounded-lg bg-black/[0.045] px-2 py-0.5 text-[11px] text-neutral-500 hover:bg-blue-500/15 hover:text-blue-600 dark:bg-white/[0.06] dark:text-neutral-400"
+                        onClick={() => setShowPw(!showPw)}
+                        title={showPw ? '隐藏密码' : '显示密码'}
+                        className="flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
                       >
-                        {v.note || v.password}
+                        {showPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        onClick={() => { loadVault(); setPwDropOpen(pwDropOpen === 'compress' ? null : 'compress') }}
+                        title="从个人密码本选择"
+                        className="flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 hover:bg-black/[0.06] hover:text-blue-600 dark:hover:bg-white/[0.08]"
+                      >
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
-                )}
+                  {pwDropOpen === 'compress' && (
+                    <div className="absolute left-0 right-0 top-full z-20 mt-1 max-h-40 overflow-y-auto rounded-xl border border-black/10 bg-white p-1 shadow-xl dark:border-white/10 dark:bg-neutral-800">
+                      {vaultEntries.length === 0 ? (
+                        <div className="px-2.5 py-2 text-[11px] text-neutral-400">个人密码本为空</div>
+                      ) : (
+                        vaultEntries.map((v) => (
+                          <button
+                            key={v.password}
+                            type="button"
+                            onClick={() => { setCompPw(v.password); setPwDropOpen(null) }}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-blue-600 hover:text-white"
+                          >
+                            <span className="truncate font-medium">{v.note || v.password}</span>
+                            {v.note && <span className="shrink-0 text-[10px] opacity-60">••••</span>}
+                          </button>
+                        ))
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => { setPwDropOpen(null); setSettingsTab('vault'); setShowSettings(true) }}
+                        className="mt-0.5 flex w-full items-center justify-center rounded-lg border-t border-black/[0.06] px-2.5 py-1.5 text-[11px] text-blue-600 hover:bg-blue-500/10 dark:border-white/[0.08] dark:text-blue-400"
+                      >
+                        管理个人密码本…
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="flex items-center justify-between pt-0.5 text-xs">
@@ -1669,7 +1744,7 @@ export default function App() {
                 onClick={triggerCompress}
                 className="w-full rounded-xl bg-blue-600 py-2.5 text-[13px] font-medium text-white transition hover:bg-blue-700 active:scale-[0.99] disabled:opacity-45"
               >
-                {compLevel >= 1002 ? '生成膨胀压缩包' : '开始压缩'}
+                {compLevel >= 1002 ? '生成膨胀压缩包' : '开始压缩（原生 7zG 多线程）'}
               </button>
             </div>
           </div>
@@ -1688,32 +1763,76 @@ export default function App() {
               此压缩包已加密
             </div>
             <p className="mt-1 text-xs text-neutral-400">请输入解压密码以继续</p>
-            <div className="relative mt-3 flex items-center">
-              <input
-                type="text"
-                autoComplete="off"
-                autoFocus
-                value={pwInput}
-                onChange={(e) => setPwInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    const pick = extractPwPrompt.pickDir
-                    setExtractPwPrompt(null)
-                    runExtractNow(pick, pwInput)
-                  }
-                }}
-                placeholder="输入密码（支持中文）..."
-                style={showPw ? undefined : ({ WebkitTextSecurity: 'disc' } as CSSProperties)}
-                className="w-full rounded-xl border border-black/[0.1] bg-transparent py-2 pl-3 pr-9 text-sm outline-none focus:border-blue-500 dark:border-white/[0.12]"
-              />
-              <button
-                type="button"
-                onClick={() => setShowPw(!showPw)}
-                title={showPw ? '隐藏密码' : '显示密码'}
-                className="absolute right-2 flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
-              >
-                {showPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-              </button>
+            <div className="relative mt-3">
+              <div className="relative flex items-center">
+                <input
+                  type="text"
+                  autoComplete="off"
+                  autoFocus
+                  value={pwInput}
+                  onChange={(e) => setPwInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      const pick = extractPwPrompt.pickDir
+                      setExtractPwPrompt(null)
+                      runExtractNow(pick, pwInput)
+                    }
+                  }}
+                  placeholder="输入密码（支持中文）..."
+                  style={showPw ? undefined : ({ WebkitTextSecurity: 'disc' } as CSSProperties)}
+                  className="w-full rounded-xl border border-black/[0.1] bg-transparent py-2 pl-3 pr-16 text-sm outline-none focus:border-blue-500 dark:border-white/[0.12]"
+                />
+                <div className="absolute right-1.5 flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowPw(!showPw)}
+                    title={showPw ? '隐藏密码' : '显示密码'}
+                    className="flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 hover:text-neutral-700 dark:hover:text-neutral-200"
+                  >
+                    {showPw ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { loadVault(); setPwDropOpen(pwDropOpen === 'extract' ? null : 'extract') }}
+                    title="从个人密码本选择"
+                    className="flex h-6 w-6 items-center justify-center rounded-md text-neutral-400 hover:bg-black/[0.06] hover:text-blue-600 dark:hover:bg-white/[0.08]"
+                  >
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+              {pwDropOpen === 'extract' && (
+                <div className="absolute left-0 right-0 top-full z-20 mt-1 max-h-44 overflow-y-auto rounded-xl border border-black/10 bg-white p-1 shadow-xl dark:border-white/10 dark:bg-neutral-800">
+                  {vaultEntries.length === 0 ? (
+                    <div className="px-2.5 py-2 text-[11px] text-neutral-400">个人密码本为空</div>
+                  ) : (
+                    vaultEntries.map((v) => (
+                      <button
+                        key={v.password}
+                        type="button"
+                        onClick={() => {
+                          const pick = extractPwPrompt.pickDir
+                          setPwDropOpen(null)
+                          setPwInput(v.password)
+                          setExtractPwPrompt(null)
+                          runExtractNow(pick, v.password)
+                        }}
+                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-blue-600 hover:text-white"
+                      >
+                        <span className="truncate font-medium">{v.note || v.password}</span>
+                        {v.note && <span className="shrink-0 text-[10px] opacity-60">••••</span>}
+                      </button>
+                    ))
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => { setPwDropOpen(null); setExtractPwPrompt(null); setSettingsTab('vault'); setShowSettings(true) }}
+                    className="mt-0.5 flex w-full items-center justify-center rounded-lg border-t border-black/[0.06] px-2.5 py-1.5 text-[11px] text-blue-600 hover:bg-blue-500/10 dark:border-white/[0.08] dark:text-blue-400"
+                  >
+                    管理个人密码本…
+                  </button>
+                </div>
+              )}
             </div>
             {clipSuggestion && (
               <button
@@ -1728,25 +1847,6 @@ export default function App() {
               >
                 <span className="truncate">粘贴剪贴板「{clipSuggestion}」</span>
               </button>
-            )}
-            {vaultEntries.length > 0 && (
-              <div className="mt-2.5 flex flex-wrap gap-1.5">
-                {vaultEntries.slice(0, 6).map((v) => (
-                  <button
-                    key={v.password}
-                    type="button"
-                    onClick={() => {
-                      const pick = extractPwPrompt.pickDir
-                      setPwInput(v.password)
-                      setExtractPwPrompt(null)
-                      runExtractNow(pick, v.password)
-                    }}
-                    className="rounded-lg bg-black/[0.05] px-2 py-0.5 text-[11px] text-neutral-600 hover:bg-blue-500/15 hover:text-blue-600 dark:bg-white/[0.07] dark:text-neutral-300"
-                  >
-                    {v.note || v.password}
-                  </button>
-                ))}
-              </div>
             )}
             <div className="mt-3 space-y-1.5">
               <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
@@ -1776,7 +1876,7 @@ export default function App() {
                   )}
                 </div>
               )}
-              {arcInfo?.path && (
+              {showRecoveryHint && arcInfo?.path && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1813,25 +1913,14 @@ export default function App() {
         </div>
       )}
 
-      {/* OPENING & SMART UNLOCK OVERLAY */}
-      {openingArc && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/25 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-xs rounded-2xl bg-white p-5 text-center shadow-xl ring-1 ring-black/[0.08] dark:bg-neutral-900 dark:ring-white/[0.1]">
-            <div className="mx-auto h-6 w-6 animate-spin rounded-full border-2 border-blue-600 border-t-transparent" />
-            <div className="mt-3 text-sm font-medium">正在打开并尝试智能解锁</div>
-            <div className="mt-1 truncate text-xs text-neutral-400">{openingArc.split(/[\\/]/).pop()}</div>
-            <button
-              type="button"
-              onClick={() => ipcCall('archive.cancelOpen').catch(() => {})}
-              className="mt-4 rounded-lg bg-black/[0.05] px-3 py-1.5 text-xs font-medium text-neutral-600 transition hover:bg-black/[0.1] dark:bg-white/[0.08] dark:text-neutral-300"
-            >
-              跳过自动解锁，直接输入密码
-            </button>
-          </div>
+      {/* SUBTLE NON-INTRUSIVE DELEGATED TOAST */}
+      {toastMsg && (
+        <div className="pointer-events-none fixed bottom-5 right-5 z-40 rounded-xl bg-neutral-900/90 px-3.5 py-2 text-xs font-medium text-white shadow-lg backdrop-blur-xs dark:bg-white/90 dark:text-neutral-900">
+          {toastMsg}
         </div>
       )}
 
-      {/* CLEAN PROGRESS MODAL */}
+      {/* CLEAN PROGRESS MODAL (Evihcra & Integrity Test) */}
       {progress && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/25 p-4 backdrop-blur-xs">
           <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl ring-1 ring-black/[0.08] dark:bg-neutral-900 dark:ring-white/[0.1]">

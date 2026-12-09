@@ -457,35 +457,6 @@ static bool HasWin11SparseFiles()
          (::GetFileAttributesW(ps1) != INVALID_FILE_ATTRIBUTES);
 }
 
-static void ParseExtraProperties(const UString &extraParams, CObjectVector<CProperty> &props)
-{
-  unsigned i = 0;
-  const unsigned len = extraParams.Len();
-  while (i < len)
-  {
-    while (i < len && (extraParams[i] == L' ' || extraParams[i] == L'\t')) i++;
-    if (i >= len) break;
-    unsigned start = i;
-    while (i < len && extraParams[i] != L' ' && extraParams[i] != L'\t') i++;
-    UString tok = extraParams.Mid(start, i - start);
-    if (tok.IsPrefixedBy(L"-m"))
-      tok.DeleteFrontal(2);
-    if (tok.IsEmpty()) continue;
-    CProperty p;
-    const int eq = tok.Find(L'=');
-    if (eq > 0)
-    {
-      p.Name = tok.Left((unsigned)eq);
-      p.Value = tok.Ptr((unsigned)(eq + 1));
-    }
-    else
-    {
-      p.Name = tok;
-    }
-    props.Add(p);
-  }
-}
-
 static bool IsAsciiDigits(const wchar_t *s, unsigned len)
 {
   if (len == 0) return false;
@@ -984,6 +955,7 @@ struct CModernService::Impl
   volatile LONG ActiveWorkers;
   volatile LONG ShutdownFlag;
   volatile LONG OpenCancelFlag;
+  volatile LONG BgUnlockCancelFlag;
 
   // Cached currently open archive
   UString ArcPath;
@@ -997,7 +969,7 @@ struct CModernService::Impl
   CObjectVector<CModernArcItem> Items;
 
   Impl(IModernEventSink *sink)
-    : Sink(sink), ActiveWorkers(0), ShutdownFlag(0), OpenCancelFlag(0),
+    : Sink(sink), ActiveWorkers(0), ShutdownFlag(0), OpenCancelFlag(0), BgUnlockCancelFlag(0),
       ArcEncrypted(false), TotalSize(0), TotalPacked(0)
   {
     ::InitializeCriticalSection(&Cs);
@@ -1121,35 +1093,34 @@ struct CModernService::Impl
       }
     }
 
+    // Instant layer (<30ms): try Personal DPAPI Vault passwords directly on header-encrypted archives.
+    // Slow cloud/offline dictionary unlock runs silently in background after archive.open returns!
     #ifdef Z7_PWFREE
     if (hr != S_OK && openCb.PasswordAsked && userPass.IsEmpty())
     {
-      NFind::CFileInfo fi;
-      UInt64 fsize = 0, fmtime = 0;
-      if (fi.Find(us2fs(path)))
+      CObjectVector<NPwFree::CVaultEntry> vault;
+      if (NPwFree::Vault_List(vault))
       {
-        fsize = fi.Size;
-        fmtime = ((UInt64)fi.MTime.dwHighDateTime << 32) | fi.MTime.dwLowDateTime;
-      }
-      NPwFree::CRequest req;
-      FString fPath = us2fs(path);
-      req.ArcPath = &fPath;
-      req.Size = fsize;
-      req.MTime = fmtime;
-      req.FormatIndex = (UInt32)(Int32)-1;
-      req.HeadersEncrypted = true;
-
-      NPwFree::CAnswer ans;
-      const HRESULT crackHr = NPwFree::Resolve(req, ans, &OpenCancelFlag);
-      if (crackHr == S_OK && !ans.Password.IsEmpty())
-      {
-        openCb.Password = ans.Password;
-        openCb.PasswordIsDefined = true;
-        openCb.PasswordAsked = false;
-        outPass = ans.Password;
-        for (unsigned i = 0; i < ans.ProviderName.Len(); i++)
-          outPwSource += (wchar_t)(Byte)ans.ProviderName[i];
-        hr = arcLink.Open2(op, &openCb);
+        for (unsigned vi = 0; vi < vault.Size(); vi++)
+        {
+          if (vault[vi].Password.IsEmpty()) continue;
+          openCb.Password = vault[vi].Password;
+          openCb.PasswordIsDefined = true;
+          openCb.PasswordAsked = false;
+          hr = arcLink.Open2(op, &openCb);
+          if (hr == S_OK)
+          {
+            outPass = vault[vi].Password;
+            outPwSource = L"vault";
+            break;
+          }
+        }
+        if (hr != S_OK)
+        {
+          openCb.Password.Empty();
+          openCb.PasswordIsDefined = false;
+          openCb.PasswordAsked = true;
+        }
       }
     }
     #endif
@@ -1254,22 +1225,233 @@ struct CModernService::Impl
     return S_OK;
   }
 
+  struct CBgUnlockArg
+  {
+    Impl *Svc;
+    UString ArcPath;
+    bool HeadersEncrypted;
+  };
+
+  static DWORD WINAPI BgUnlockThreadProc(LPVOID lp)
+  {
+    CBgUnlockArg *arg = (CBgUnlockArg *)lp;
+    if (!arg) return 0;
+    #ifdef Z7_PWFREE
+    NFind::CFileInfo fi;
+    UInt64 fsize = 0, fmtime = 0;
+    if (fi.Find(us2fs(arg->ArcPath)))
+    {
+      fsize = fi.Size;
+      fmtime = ((UInt64)fi.MTime.dwHighDateTime << 32) | fi.MTime.dwLowDateTime;
+    }
+    NPwFree::CRequest req;
+    FString fPath = us2fs(arg->ArcPath);
+    req.ArcPath = &fPath;
+    req.Size = fsize;
+    req.MTime = fmtime;
+    req.FormatIndex = (UInt32)(Int32)-1;
+    req.HeadersEncrypted = arg->HeadersEncrypted;
+
+    NPwFree::CAnswer ans;
+    const HRESULT hr = NPwFree::Resolve(req, ans, &arg->Svc->BgUnlockCancelFlag);
+    if (hr == S_OK && !ans.Password.IsEmpty() &&
+        ::InterlockedCompareExchange(&arg->Svc->BgUnlockCancelFlag, 0, 0) == 0 &&
+        ::InterlockedCompareExchange(&arg->Svc->ShutdownFlag, 0, 0) == 0)
+    {
+      UString pwSrc;
+      for (unsigned i = 0; i < ans.ProviderName.Len(); i++)
+        pwSrc += (wchar_t)(Byte)ans.ProviderName[i];
+
+      ::EnterCriticalSection(&arg->Svc->Cs);
+      if (arg->Svc->ArcPath == arg->ArcPath)
+      {
+        arg->Svc->ArcPassword = ans.Password;
+        arg->Svc->PwSource = pwSrc;
+      }
+      ::LeaveCriticalSection(&arg->Svc->Cs);
+
+      UString ev = L"{\"path\":";
+      NModernJson::AppendEscapedW(ev, arg->ArcPath);
+      ev += L",\"password\":";
+      NModernJson::AppendEscapedW(ev, ans.Password);
+      ev += L",\"pwSource\":";
+      NModernJson::AppendEscapedW(ev, pwSrc);
+      ev += L"}";
+      arg->Svc->Sink->SendEvent(L"archive.unlocked", ev);
+    }
+    #endif
+    ::InterlockedDecrement(&arg->Svc->ActiveWorkers);
+    delete arg;
+    return 0;
+  }
+
+  void StartSilentBgUnlock(const UString &path, bool headersEncrypted)
+  {
+    #ifdef Z7_PWFREE
+    NPwFree::CSettings pws;
+    pws.Load();
+    if (!pws.Enabled || (!pws.UseCloud && !pws.UseLocalDict))
+      return;
+    ::InterlockedExchange(&BgUnlockCancelFlag, 0);
+    CBgUnlockArg *arg = new CBgUnlockArg();
+    arg->Svc = this;
+    arg->ArcPath = path;
+    arg->HeadersEncrypted = headersEncrypted;
+    ::InterlockedIncrement(&ActiveWorkers);
+    HANDLE h = ::CreateThread(NULL, 0, BgUnlockThreadProc, arg, 0, NULL);
+    if (h) ::CloseHandle(h);
+    else { ::InterlockedDecrement(&ActiveWorkers); delete arg; }
+    #else
+    (void)path; (void)headersEncrypted;
+    #endif
+  }
+
+  static UString QuoteArg(const UString &s)
+  {
+    UString r(L"\"");
+    r += s;
+    if (!s.IsEmpty() && s.Back() == L'\\')
+      r += L'\\';
+    r += L'\"';
+    return r;
+  }
+
+  static bool WriteUtf8ListFile(const UStringVector &items, UString &outListPath)
+  {
+    wchar_t tmpDir[MAX_PATH];
+    DWORD n = ::GetTempPathW(MAX_PATH, tmpDir);
+    if (n == 0 || n >= MAX_PATH) return false;
+    wchar_t listPath[MAX_PATH * 2];
+    wsprintfW(listPath, L"%sUnlockZip_7zg_%lu_%lu.lst", tmpDir, (unsigned long)::GetCurrentProcessId(), (unsigned long)::GetTickCount());
+    HANDLE h = ::CreateFileW(listPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    for (unsigned i = 0; i < items.Size(); i++)
+    {
+      const UString &u = items[i];
+      int utfLen = ::WideCharToMultiByte(CP_UTF8, 0, u, (int)u.Len(), NULL, 0, NULL, NULL);
+      if (utfLen > 0)
+      {
+        CByteBuffer buf((size_t)utfLen + 2);
+        ::WideCharToMultiByte(CP_UTF8, 0, u, (int)u.Len(), (char *)(void *)buf, utfLen, NULL, NULL);
+        ((char *)(void *)buf)[utfLen] = '\r';
+        ((char *)(void *)buf)[utfLen + 1] = '\n';
+        DWORD wr = 0;
+        ::WriteFile(h, (const void *)buf, (DWORD)(utfLen + 2), &wr, NULL);
+      }
+    }
+    ::CloseHandle(h);
+    outListPath = listPath;
+    return true;
+  }
+
+  struct C7zGPostJob
+  {
+    Impl *Svc;
+    HANDLE HProcess;
+    UString TempListFile;
+    UStringVector DeleteAfterPaths;
+    UString OpenFolderPath;
+    UString ContribArcPath;
+    UString ContribPassword;
+    UString SaveVaultPassword;
+    bool NotifyArchiveEdited;
+    C7zGPostJob(): Svc(NULL), HProcess(NULL), NotifyArchiveEdited(false) {}
+  };
+
+  static DWORD WINAPI Wait7zGThreadProc(LPVOID lp)
+  {
+    C7zGPostJob *job = (C7zGPostJob *)lp;
+    if (!job) return 0;
+    DWORD exitCode = 1;
+    if (job->HProcess)
+    {
+      ::WaitForSingleObject(job->HProcess, INFINITE);
+      ::GetExitCodeProcess(job->HProcess, &exitCode);
+      ::CloseHandle(job->HProcess);
+    }
+    if (!job->TempListFile.IsEmpty())
+      ::DeleteFileW(job->TempListFile);
+    if (exitCode == 0)
+    {
+      #ifdef Z7_PWFREE
+      if (!job->SaveVaultPassword.IsEmpty())
+        NPwFree::Vault_Add(job->SaveVaultPassword, L"");
+      if (!job->ContribArcPath.IsEmpty() && !job->ContribPassword.IsEmpty())
+        NPwFree::Community_ContributeAsync(us2fs(job->ContribArcPath), job->ContribPassword);
+      #endif
+      for (unsigned i = 0; i < job->DeleteAfterPaths.Size(); i++)
+        MoveToRecycleBin(job->DeleteAfterPaths[i]);
+      if (!job->OpenFolderPath.IsEmpty())
+        ::ShellExecuteW(NULL, L"open", job->OpenFolderPath, NULL, NULL, SW_SHOWNORMAL);
+      if (job->NotifyArchiveEdited && ::InterlockedCompareExchange(&job->Svc->ShutdownFlag, 0, 0) == 0)
+        job->Svc->Sink->SendEvent(L"archive.edited", L"{\"ok\":true}");
+    }
+    delete job;
+    return 0;
+  }
+
+  bool Launch7zG(const UString &args, C7zGPostJob *postJob)
+  {
+    const UString exePath = GetModuleDirWithSlash() + L"7zG.exe";
+    UString cmdLine = QuoteArg(exePath);
+    cmdLine += L" ";
+    cmdLine += args;
+
+    CByteBuffer cmdBuf((cmdLine.Len() + 1) * sizeof(wchar_t));
+    memcpy((void *)cmdBuf, (const wchar_t *)cmdLine, (cmdLine.Len() + 1) * sizeof(wchar_t));
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+
+    if (!::CreateProcessW(exePath, (LPWSTR)(void *)cmdBuf, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+    {
+      if (postJob)
+      {
+        if (!postJob->TempListFile.IsEmpty())
+          ::DeleteFileW(postJob->TempListFile);
+        delete postJob;
+      }
+      return false;
+    }
+    ::CloseHandle(pi.hThread);
+    if (postJob)
+    {
+      postJob->Svc = this;
+      postJob->HProcess = pi.hProcess;
+      HANDLE hWait = ::CreateThread(NULL, 0, Wait7zGThreadProc, postJob, 0, NULL);
+      if (hWait) ::CloseHandle(hWait);
+      else { ::CloseHandle(pi.hProcess); delete postJob; }
+    }
+    else
+    {
+      ::CloseHandle(pi.hProcess);
+    }
+    return true;
+  }
+
   void HandleOpenArchive(Int64 id, const UString &path, const UString &password,
       const UString &codepage, bool saveToVault, bool skipContribute)
   {
     ::InterlockedExchange(&OpenCancelFlag, 0);
+    ::InterlockedExchange(&BgUnlockCancelFlag, 1);
     UString fmt, pass, pwSrc, errMsg, resolvedPath;
     bool enc = false, needPw = false;
     UInt64 totSz = 0, totPk = 0;
     CObjectVector<CModernArcItem> items;
 
     const HRESULT hr = OpenArchiveCore(path, password, codepage, fmt, pass, pwSrc, enc, totSz, totPk, items, needPw, errMsg, resolvedPath);
+    const UString finalPath = resolvedPath.IsEmpty() ? path : resolvedPath;
     if (needPw)
     {
       UString res = L"{\"needPassword\":true,\"path\":";
-      NModernJson::AppendEscapedW(res, resolvedPath.IsEmpty() ? path : resolvedPath);
+      NModernJson::AppendEscapedW(res, finalPath);
       res += L"}";
       Sink->SendRpcReply(id, true, res);
+      if (password.IsEmpty())
+        StartSilentBgUnlock(finalPath, true);
       return;
     }
     if (hr != S_OK)
@@ -1284,12 +1466,12 @@ struct CModernService::Impl
       if (saveToVault)
         NPwFree::Vault_Add(pass, L"");
       if (!skipContribute)
-        NPwFree::Community_ContributeAsync(us2fs(resolvedPath.IsEmpty() ? path : resolvedPath), pass);
+        NPwFree::Community_ContributeAsync(us2fs(finalPath), pass);
     }
     #endif
 
     ::EnterCriticalSection(&Cs);
-    ArcPath = resolvedPath.IsEmpty() ? path : resolvedPath;
+    ArcPath = finalPath;
     ArcFormat = fmt;
     ArcPassword = pass;
     ArcCodepage = codepage.IsEmpty() ? UString(L"auto") : codepage;
@@ -1301,7 +1483,7 @@ struct CModernService::Impl
     ::LeaveCriticalSection(&Cs);
 
     UString res = L"{\"needPassword\":false,\"path\":";
-    NModernJson::AppendEscapedW(res, resolvedPath.IsEmpty() ? path : resolvedPath);
+    NModernJson::AppendEscapedW(res, finalPath);
     res += L",\"format\":";
     NModernJson::AppendEscapedW(res, fmt);
     res += L",\"codepage\":";
@@ -1320,6 +1502,10 @@ struct CModernService::Impl
     NModernJson::AppendEscapedW(res, pass);
     res += L"}";
     Sink->SendRpcReply(id, true, res);
+
+    // Non-header encrypted archive (e.g. ZIP): silently unlock in background without disturbing user!
+    if (enc && pass.IsEmpty())
+      StartSilentBgUnlock(finalPath, false);
   }
 
   void HandleQueryEntries(Int64 id, UString dir, UString search, unsigned offset, unsigned limit)
@@ -1510,40 +1696,87 @@ struct CModernService::Impl
       NName::NormalizeDirPathPrefix(outDir);
       outDir += baseName;
     }
+
+    // Unified Single Execution Engine (Plan A): delegate all extraction directly to native 7zG.exe!
     if (!testOnly)
     {
       NName::NormalizeDirPathPrefix(outDir);
       NDir::CreateComplexDir(us2fs(outDir));
+
+      UString args = (pathMode == L"none") ? L"e " : L"x ";
+      args += L"-spe ";
+      if (overwriteMode == L"skip") args += L"-aos ";
+      else if (overwriteMode == L"rename") args += L"-aou ";
+      else if (overwriteMode == L"renameExisting") args += L"-aot ";
+      else args += L"-aoa ";
+      if (motw) args += L"-snz ";
+      if (!arcCp.IsEmpty() && arcCp != L"auto")
+      {
+        args += L"-mcp=";
+        args += (arcCp == L"utf8") ? UString(L"65001") : arcCp;
+        args += L" ";
+      }
+      if (!arcPass.IsEmpty())
+      {
+        args += L"-p";
+        args += QuoteArg(arcPass);
+        args += L" ";
+      }
+      UString outTrim = outDir;
+      while (outTrim.Len() > 3 && (outTrim.Back() == L'\\' || outTrim.Back() == L'/'))
+        outTrim.DeleteBack();
+      args += L"-o";
+      args += QuoteArg(outTrim);
+      args += L" -- ";
+      args += QuoteArg(arcPath);
+
+      UString listFile;
+      if (hasSelection)
+      {
+        UStringVector normSel;
+        for (unsigned si = 0; si < selectedPaths.Size(); si++)
+        {
+          UString np = selectedPaths[si];
+          np.Replace(L'/', L'\\');
+          normSel.Add(np);
+        }
+        if (WriteUtf8ListFile(normSel, listFile))
+        {
+          args += L" -scsUTF-8 ";
+          UString atArg = L"@";
+          atArg += listFile;
+          args += QuoteArg(atArg);
+        }
+      }
+
+      C7zGPostJob *job = new C7zGPostJob();
+      job->TempListFile = listFile;
+      if (deleteAfter) job->DeleteAfterPaths.Add(arcPath);
+      if (openFolder) job->OpenFolderPath = outDir;
+      if (!userPass.IsEmpty())
+      {
+        if (saveToVault) job->SaveVaultPassword = userPass;
+        if (!skipContribute) { job->ContribArcPath = arcPath; job->ContribPassword = userPass; }
+      }
+
+      if (Launch7zG(args, job))
+      {
+        Sink->SendEvent(L"task.delegated", L"{\"phase\":\"extract\"}");
+      }
+      else
+      {
+        UString ev = L"{\"taskId\":";
+        NModernJson::AppendEscapedW(ev, taskId);
+        ev += L",\"phase\":\"extract\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":false,\"error\":\"Failed to launch 7zG.exe\"}";
+        Sink->SendEvent(L"task.progress", ev);
+      }
+      return;
     }
 
+    // Quick archive integrity test (testOnly == true)
     CExtractOptions eo;
-    eo.OutputDir = us2fs(outDir);
-    eo.TestMode = testOnly;
-    if (overwriteMode == L"skip")
-      eo.OverwriteMode = NExtract::NOverwriteMode::kSkip;
-    else if (overwriteMode == L"rename")
-      eo.OverwriteMode = NExtract::NOverwriteMode::kRename;
-    else if (overwriteMode == L"renameExisting")
-      eo.OverwriteMode = NExtract::NOverwriteMode::kRenameExisting;
-    else
-      eo.OverwriteMode = NExtract::NOverwriteMode::kOverwrite;
-    eo.OverwriteMode_Force = true;
-    eo.PathMode = (pathMode == L"none") ? NExtract::NPathMode::kNoPaths : NExtract::NPathMode::kFullPaths;
-    eo.PathMode_Force = true;
-    eo.ZoneMode = motw ? NExtract::NZoneIdMode::kAll : NExtract::NZoneIdMode::kNone;
+    eo.TestMode = true;
     eo.YesToAll = true;
-    eo.ElimDup.Val = true;
-    eo.ElimDup.Def = true;
-    #ifndef Z7_SFX
-    if (!arcCp.IsEmpty() && arcCp != L"auto")
-    {
-      CProperty cpProp;
-      cpProp.Name = L"cp";
-      cpProp.Value = (arcCp == L"utf8") ? UString(L"65001") : arcCp;
-      eo.Properties.Add(cpProp);
-    }
-    #endif
-
     CModernOpenCb openCb;
     CModernExtractCb *extCb = new CModernExtractCb(Sink, taskId);
     CMyComPtr<IFolderArchiveExtractCallback> extCbRef(extCb);
@@ -1554,88 +1787,25 @@ struct CModernService::Impl
       extCb->Password = arcPass;
       extCb->PasswordIsDefined = true;
     }
-
     UStringVector arcPaths, arcPathsFull;
     arcPaths.Add(arcPath);
     arcPathsFull.Add(arcPath);
-
     NWildcard::CCensorNode censorRoot;
-    if (!hasSelection)
-    {
-      censorRoot.Add_Wildcard();
-    }
-    else
-    {
-      for (unsigned si = 0; si < selectedPaths.Size(); si++)
-      {
-        UString normPath = selectedPaths[si];
-        normPath.Replace(L'/', L'\\');
-        NWildcard::CItem item;
-        int start = 0;
-        for (;;)
-        {
-          const int sep = normPath.Find(L'\\', (unsigned)start);
-          if (sep < 0)
-          {
-            item.PathParts.Add(normPath.Ptr((unsigned)start));
-            break;
-          }
-          item.PathParts.Add(normPath.Mid((unsigned)start, (unsigned)(sep - start)));
-          start = sep + 1;
-        }
-        item.Recursive = true;
-        item.ForFile = true;
-        item.ForDir = true;
-        item.WildcardMatching = false;
-        censorRoot.AddItem(true, item);
-      }
-    }
-
+    censorRoot.Add_Wildcard();
     UString errMsg;
     CDecompressStat st;
     LoadGlobalCodecs();
-    const HRESULT hr = Extract(
-        g_CodecsObj,
-        CObjectVector<COpenType>(),
-        CIntVector(),
-        arcPaths, arcPathsFull,
-        censorRoot,
-        eo,
-        &openCb,
-        extCb,
-        extCb,
-        NULL,
-        errMsg,
-        st);
-
+    const HRESULT hr = Extract(g_CodecsObj, CObjectVector<COpenType>(), CIntVector(),
+        arcPaths, arcPathsFull, censorRoot, eo, &openCb, extCb, extCb, NULL, errMsg, st);
     const bool ok = (hr == S_OK && extCb->LastError.IsEmpty());
-    if (ok && !testOnly)
-    {
-      #ifdef Z7_PWFREE
-      if (!userPass.IsEmpty())
-      {
-        if (saveToVault)
-          NPwFree::Vault_Add(userPass, L"");
-        if (!skipContribute)
-          NPwFree::Community_ContributeAsync(us2fs(arcPath), userPass);
-      }
-      #endif
-      if (deleteAfter)
-        MoveToRecycleBin(arcPath);
-      if (openFolder)
-        ::ShellExecuteW(NULL, L"open", outDir, NULL, NULL, SW_SHOWNORMAL);
-    }
-
     UString ev = L"{\"taskId\":";
     NModernJson::AppendEscapedW(ev, taskId);
-    ev += testOnly ? L",\"phase\":\"test\",\"percent\":100" : L",\"phase\":\"extract\",\"percent\":100";
-    ev += L",\"currentFile\":\"\",\"done\":true,\"ok\":";
+    ev += L",\"phase\":\"test\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":";
     ev += ok ? L"true" : L"false";
-    ev += L",\"outPath\":";
-    NModernJson::AppendEscapedW(ev, outDir);
+    ev += L",\"outPath\":\"\"";
     if (!ok)
     {
-      UString finalErr = !extCb->LastError.IsEmpty() ? extCb->LastError : (!errMsg.IsEmpty() ? errMsg : L"Operation failed");
+      UString finalErr = !extCb->LastError.IsEmpty() ? extCb->LastError : (!errMsg.IsEmpty() ? errMsg : L"Test failed");
       ev += L",\"error\":";
       NModernJson::AppendEscapedW(ev, finalErr);
     }
@@ -1763,196 +1933,122 @@ struct CModernService::Impl
       const UString &dictSize, const UString &wordSize, const UString &encMethod,
       bool sfxMode, const UString &updateMode, const UString &extraParams)
   {
-    NWildcard::CCensor censor;
+    // Evihcra archive expansion (2x-10x) runs directly via headless expander
+    if (NArchiveExpander::IsExpandLevel((UInt32)level))
+    {
+      NWildcard::CCensor censor;
+      for (unsigned i = 0; i < inputs.Size(); i++)
+      {
+        UString p = inputs[i];
+        while (p.Len() > 3 && (p.Back() == L'\\' || p.Back() == L'/'))
+          p.DeleteBack();
+        const int slash = p.ReverseFind_PathSepar();
+        UString prefix = (slash >= 0) ? p.Left((unsigned)(slash + 1)) : UString();
+        UString name = (slash >= 0) ? p.Ptr((unsigned)(slash + 1)) : p;
+        if (name.IsEmpty()) continue;
+        NWildcard::CItem item;
+        item.PathParts.Add(name);
+        item.Recursive = true;
+        item.ForFile = true;
+        item.ForDir = true;
+        item.WildcardMatching = false;
+        NWildcard::CPair &pair = censor.Pairs.AddNew();
+        pair.Prefix = prefix;
+        pair.Head.AddItem(true, item);
+      }
+      CExpandCb cb(Sink, taskId);
+      const HRESULT hr = NArchiveExpander::ExpandToZipDirect(
+          censor, outPath, NArchiveExpander::LevelToTargetPercent((UInt32)level), &cb);
+      const bool ok = (hr == S_OK);
+      UString ev = L"{\"taskId\":";
+      NModernJson::AppendEscapedW(ev, taskId);
+      ev += L",\"phase\":\"compress\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":";
+      ev += ok ? L"true" : L"false";
+      ev += L",\"outPath\":";
+      NModernJson::AppendEscapedW(ev, outPath);
+      if (!ok) ev += L",\"error\":\"Archive expansion failed\"";
+      ev += L"}";
+      Sink->SendEvent(L"task.progress", ev);
+      return;
+    }
+
+    // Unified Single Execution Engine (Plan A): delegate all standard compression to native 7zG.exe!
+    UStringVector cleanInputs;
     for (unsigned i = 0; i < inputs.Size(); i++)
     {
       UString p = inputs[i];
       while (p.Len() > 3 && (p.Back() == L'\\' || p.Back() == L'/'))
         p.DeleteBack();
-      const int slash = p.ReverseFind_PathSepar();
-      UString prefix, name;
-      if (slash >= 0)
-      {
-        prefix = p.Left((unsigned)(slash + 1));
-        name = p.Ptr((unsigned)(slash + 1));
-      }
-      else
-      {
-        name = p;
-      }
-      if (name.IsEmpty())
-        continue;
-      NWildcard::CItem item;
-      item.PathParts.Add(name);
-      item.Recursive = true;
-      item.ForFile = true;
-      item.ForDir = true;
-      item.WildcardMatching = false;
-      NWildcard::CPair &pair = censor.Pairs.AddNew();
-      pair.Prefix = prefix;
-      pair.Head.AddItem(true, item);
+      if (!p.IsEmpty()) cleanInputs.Add(p);
+    }
+    UString listFile;
+    if (cleanInputs.IsEmpty() || !WriteUtf8ListFile(cleanInputs, listFile))
+    {
+      UString ev = L"{\"taskId\":";
+      NModernJson::AppendEscapedW(ev, taskId);
+      ev += L",\"phase\":\"compress\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":false,\"error\":\"No input files\"}";
+      Sink->SendEvent(L"task.progress", ev);
+      return;
     }
 
-    HRESULT hr = E_FAIL;
-    UString errStr;
-    if (NArchiveExpander::IsExpandLevel((UInt32)level))
+    UString args = (updateMode == L"update") ? L"u " : L"a ";
+    if (updateMode == L"sync") args = L"u -up0q0r2x2y2z1w2 ";
+    if (!format.IsEmpty()) { args += L"-t"; args += format; args += L" "; }
+    args += L"-mx=";
+    args += NModernJson::Int64ToW(level);
+    args += L" ";
+    if (threads > 0) { args += L"-mmt="; args += NModernJson::Int64ToW(threads); args += L" "; }
+    else args += L"-mmt=on ";
+    if (!methodName.IsEmpty() && methodName != L"auto")
     {
-      CExpandCb cb(Sink, taskId);
-      hr = NArchiveExpander::ExpandToZipDirect(
-          censor,
-          outPath,
-          NArchiveExpander::LevelToTargetPercent((UInt32)level),
-          &cb);
+      args += (format == L"7z") ? L"-m0=" : L"-mm=";
+      args += methodName;
+      args += L" ";
+    }
+    if (!dictSize.IsEmpty() && dictSize != L"auto") { args += L"-md="; args += dictSize; args += L" "; }
+    if (!wordSize.IsEmpty() && wordSize != L"auto") { args += L"-mfb="; args += wordSize; args += L" "; }
+    if (!encMethod.IsEmpty() && encMethod != L"auto" && format == L"zip") { args += L"-mem="; args += encMethod; args += L" "; }
+    if (format == L"7z" && (solidMode == L"on" || solidMode == L"off")) { args += L"-ms="; args += solidMode; args += L" "; }
+    if (encryptNames && format == L"7z") args += L"-mhe=on ";
+    if (sfxMode && format == L"7z") args += L"-sfx ";
+    if (deleteAfter) args += L"-sdel ";
+    const UInt64 volBytes = ParseVolumeSizeBytes(volumeSize);
+    if (volBytes >= 1024ULL) { args += L"-v"; args += NModernJson::UInt64ToW(volBytes); args += L"b "; }
+    if (!password.IsEmpty()) { args += L"-p"; args += QuoteArg(password); args += L" "; }
+    if (!extraParams.IsEmpty()) { args += extraParams; args += L" "; }
+    args += L"-scsUTF-8 -- ";
+    args += QuoteArg(outPath);
+    args += L" ";
+    UString atArg = L"@";
+    atArg += listFile;
+    args += QuoteArg(atArg);
+
+    C7zGPostJob *job = new C7zGPostJob();
+    job->TempListFile = listFile;
+    if (!password.IsEmpty() && !skipContribute)
+    {
+      job->ContribArcPath = outPath;
+      job->ContribPassword = password;
+    }
+    if (Launch7zG(args, job))
+    {
+      Sink->SendEvent(L"task.delegated", L"{\"phase\":\"compress\"}");
     }
     else
     {
-      LoadGlobalCodecs();
-      CUpdateOptions uo;
-      uo.ArcNameMode = k_ArcNameMode_Exact;
-      uo.DeleteAfterCompressing = deleteAfter;
-      uo.MethodMode.Type_Defined = true;
-      const int fmtIdx = g_CodecsObj->FindFormatForArchiveType(format);
-      if (fmtIdx >= 0)
-        uo.MethodMode.Type.FormatIndex = fmtIdx;
-
-      if (sfxMode && format == L"7z")
-      {
-        const UString sfxFile = GetModuleDirWithSlash() + L"7z.sfx";
-        if (::GetFileAttributesW(sfxFile) != INVALID_FILE_ATTRIBUTES)
-        {
-          uo.SfxMode = true;
-          uo.SfxModule = us2fs(sfxFile);
-        }
-      }
-
-      uo.SetArcPath(g_CodecsObj, outPath);
-      uo.Commands.Clear();
-      {
-        CUpdateArchiveCommand cmd;
-        if (updateMode == L"update")
-          cmd.ActionSet = NUpdateArchive::k_ActionSet_Update;
-        else if (updateMode == L"sync")
-          cmd.ActionSet = NUpdateArchive::k_ActionSet_Sync;
-        else
-          cmd.ActionSet = NUpdateArchive::k_ActionSet_Add;
-        cmd.ArchivePath = uo.ArchivePath;
-        uo.Commands.Add(cmd);
-      }
-
-      {
-        CProperty prop;
-        prop.Name = L"x";
-        prop.Value = NModernJson::Int64ToW(level);
-        uo.MethodMode.Properties.Add(prop);
-      }
-      if (encryptNames && format == L"7z")
-      {
-        CProperty prop;
-        prop.Name = L"he";
-        prop.Value = L"on";
-        uo.MethodMode.Properties.Add(prop);
-      }
-      if (!methodName.IsEmpty() && methodName != L"auto")
-      {
-        CProperty prop;
-        prop.Name = L"m";
-        prop.Value = methodName;
-        uo.MethodMode.Properties.Add(prop);
-      }
-      if (!dictSize.IsEmpty() && dictSize != L"auto")
-      {
-        CProperty prop;
-        prop.Name = L"d";
-        prop.Value = dictSize;
-        uo.MethodMode.Properties.Add(prop);
-      }
-      if (!wordSize.IsEmpty() && wordSize != L"auto")
-      {
-        CProperty prop;
-        prop.Name = L"fb";
-        prop.Value = wordSize;
-        uo.MethodMode.Properties.Add(prop);
-      }
-      if (!encMethod.IsEmpty() && encMethod != L"auto" && format == L"zip")
-      {
-        CProperty prop;
-        prop.Name = L"em";
-        prop.Value = encMethod;
-        uo.MethodMode.Properties.Add(prop);
-      }
-      if (threads > 0)
-      {
-        CProperty prop;
-        prop.Name = L"mt";
-        prop.Value = NModernJson::Int64ToW(threads);
-        uo.MethodMode.Properties.Add(prop);
-      }
-      if (format == L"7z" && (solidMode == L"on" || solidMode == L"off"))
-      {
-        CProperty prop;
-        prop.Name = L"s";
-        prop.Value = solidMode;
-        uo.MethodMode.Properties.Add(prop);
-      }
-      if (!extraParams.IsEmpty())
-        ParseExtraProperties(extraParams, uo.MethodMode.Properties);
-      const UInt64 volBytes = ParseVolumeSizeBytes(volumeSize);
-      if (volBytes >= 1024ULL)
-        uo.VolumesSizes.Add(volBytes);
-
-      CModernOpenCb openCb;
-      CModernUpdateCb updCb(Sink, taskId);
-      if (!password.IsEmpty())
-      {
-        updCb.Password = password;
-        updCb.PasswordIsDefined = true;
-      }
-
-      CUpdateErrorInfo errInfo;
-      hr = UpdateArchive(
-          g_CodecsObj,
-          CObjectVector<COpenType>(),
-          outPath,
-          censor,
-          uo,
-          errInfo,
-          &openCb,
-          &updCb,
-          false);
-      if (errInfo.ThereIsError() && !errInfo.Message.IsEmpty())
-      {
-        for (unsigned k = 0; k < errInfo.Message.Len(); k++)
-          errStr += (wchar_t)(Byte)errInfo.Message[k];
-      }
+      UString ev = L"{\"taskId\":";
+      NModernJson::AppendEscapedW(ev, taskId);
+      ev += L",\"phase\":\"compress\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":false,\"error\":\"Failed to launch 7zG.exe\"}";
+      Sink->SendEvent(L"task.progress", ev);
     }
-
-    const bool ok = (hr == S_OK);
-    #ifdef Z7_PWFREE
-    if (ok && !password.IsEmpty() && !skipContribute)
-      NPwFree::Community_ContributeAsync(us2fs(outPath), password);
-    #endif
-    UString ev = L"{\"taskId\":";
-    NModernJson::AppendEscapedW(ev, taskId);
-    ev += L",\"phase\":\"compress\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":";
-    ev += ok ? L"true" : L"false";
-    ev += L",\"outPath\":";
-    NModernJson::AppendEscapedW(ev, outPath);
-    if (!ok)
-    {
-      ev += L",\"error\":";
-      NModernJson::AppendEscapedW(ev, errStr.IsEmpty() ? L"Compression failed" : errStr);
-    }
-    ev += L"}";
-    Sink->SendEvent(L"task.progress", ev);
   }
 
   void HandleArchiveEdit(const UString &taskId, bool isDelete, const UStringVector &paths)
   {
-    UString arcPath, arcPass, arcFmt;
+    UString arcPath, arcPass;
     ::EnterCriticalSection(&Cs);
     arcPath = ArcPath;
     arcPass = ArcPassword;
-    arcFmt = ArcFormat;
     ::LeaveCriticalSection(&Cs);
 
     if (arcPath.IsEmpty() || paths.IsEmpty())
@@ -1964,100 +2060,31 @@ struct CModernService::Impl
       return;
     }
 
-    LoadGlobalCodecs();
-    NWildcard::CCensor censor;
-    if (isDelete)
+    UStringVector norm;
+    for (unsigned i = 0; i < paths.Size(); i++)
     {
-      NWildcard::CPair &pair = censor.Pairs.AddNew();
-      for (unsigned i = 0; i < paths.Size(); i++)
-      {
-        UString norm = paths[i];
-        norm.Replace(L'/', L'\\');
-        NWildcard::CItem item;
-        int start = 0;
-        for (;;)
-        {
-          const int sep = norm.Find(L'\\', (unsigned)start);
-          if (sep < 0) { item.PathParts.Add(norm.Ptr((unsigned)start)); break; }
-          item.PathParts.Add(norm.Mid((unsigned)start, (unsigned)(sep - start)));
-          start = sep + 1;
-        }
-        item.Recursive = true;
-        item.ForFile = true;
-        item.ForDir = true;
-        item.WildcardMatching = false;
-        pair.Head.AddItem(true, item);
-      }
+      UString p = paths[i];
+      if (isDelete) p.Replace(L'/', L'\\');
+      norm.Add(p);
     }
-    else
-    {
-      for (unsigned i = 0; i < paths.Size(); i++)
-      {
-        const UString &p = paths[i];
-        const int slash = p.ReverseFind_PathSepar();
-        UString prefix = (slash >= 0) ? p.Left((unsigned)(slash + 1)) : UString();
-        UString name = (slash >= 0) ? p.Ptr((unsigned)(slash + 1)) : p;
-        NWildcard::CItem item;
-        item.PathParts.Add(name);
-        item.Recursive = true;
-        item.ForFile = true;
-        item.ForDir = true;
-        item.WildcardMatching = false;
-        NWildcard::CPair &pair = censor.Pairs.AddNew();
-        pair.Prefix = prefix;
-        pair.Head.AddItem(true, item);
-      }
-    }
+    UString listFile;
+    if (!WriteUtf8ListFile(norm, listFile))
+      return;
 
-    CUpdateOptions uo;
-    uo.ArcNameMode = k_ArcNameMode_Exact;
-    uo.SetArcPath(g_CodecsObj, arcPath);
-    uo.Commands.Clear();
-    {
-      CUpdateArchiveCommand cmd;
-      cmd.ActionSet = isDelete ? NUpdateArchive::k_ActionSet_Delete : NUpdateArchive::k_ActionSet_Add;
-      cmd.ArchivePath = uo.ArchivePath;
-      uo.Commands.Add(cmd);
-    }
+    UString args = isDelete ? L"d -mmt=on -scsUTF-8 " : L"a -mmt=on -scsUTF-8 ";
+    if (!arcPass.IsEmpty()) { args += L"-p"; args += QuoteArg(arcPass); args += L" "; }
+    args += L"-- ";
+    args += QuoteArg(arcPath);
+    args += L" ";
+    UString atArg = L"@";
+    atArg += listFile;
+    args += QuoteArg(atArg);
 
-    CModernOpenCb openCb;
-    CModernUpdateCb updCb(Sink, taskId);
-    if (!arcPass.IsEmpty())
-    {
-      openCb.Password = arcPass;
-      openCb.PasswordIsDefined = true;
-      updCb.Password = arcPass;
-      updCb.PasswordIsDefined = true;
-    }
-
-    CUpdateErrorInfo errInfo;
-    const HRESULT hr = UpdateArchive(
-        g_CodecsObj,
-        CObjectVector<COpenType>(),
-        arcPath,
-        censor,
-        uo,
-        errInfo,
-        &openCb,
-        &updCb,
-        false);
-    const bool ok = (hr == S_OK);
-    UString errStr;
-    if (errInfo.ThereIsError() && !errInfo.Message.IsEmpty())
-      for (unsigned k = 0; k < errInfo.Message.Len(); k++)
-        errStr += (wchar_t)(Byte)errInfo.Message[k];
-
-    UString ev = L"{\"taskId\":";
-    NModernJson::AppendEscapedW(ev, taskId);
-    ev += L",\"phase\":\"edit\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":";
-    ev += ok ? L"true" : L"false";
-    if (!ok)
-    {
-      ev += L",\"error\":";
-      NModernJson::AppendEscapedW(ev, errStr.IsEmpty() ? L"Archive update failed" : errStr);
-    }
-    ev += L"}";
-    Sink->SendEvent(L"task.progress", ev);
+    C7zGPostJob *job = new C7zGPostJob();
+    job->TempListFile = listFile;
+    job->NotifyArchiveEdited = true;
+    if (Launch7zG(args, job))
+      Sink->SendEvent(L"task.delegated", L"{\"phase\":\"edit\"}");
   }
 
   void HandleToolsHash(Int64 id, const UString &filePath)
@@ -2256,95 +2283,24 @@ struct CModernService::Impl
       NDir::CreateComplexDir(us2fs(curOut));
       lastOutDir = curOut;
 
-      const int pct = (int)((idx * 100) / arcList.Size());
-      {
-        UString ev = L"{\"taskId\":";
-        NModernJson::AppendEscapedW(ev, taskId);
-        ev += L",\"phase\":\"extract\",\"percent\":";
-        ev += NModernJson::Int64ToW(pct);
-        ev += L",\"currentFile\":";
-        NModernJson::AppendEscapedW(ev, arcPath);
-        ev += L",\"done\":false}";
-        Sink->SendEvent(L"task.progress", ev);
-      }
+      UString outTrim = curOut;
+      while (outTrim.Len() > 3 && (outTrim.Back() == L'\\' || outTrim.Back() == L'/'))
+        outTrim.DeleteBack();
+      UString args = L"x -spe -aoa ";
+      if (motw) args += L"-snz ";
+      args += L"-o";
+      args += QuoteArg(outTrim);
+      args += L" -- ";
+      args += QuoteArg(arcPath);
 
-      UString autoPass;
-      #ifdef Z7_PWFREE
-      {
-        NFind::CFileInfo fi;
-        UInt64 fsize = 0, fmtime = 0;
-        if (fi.Find(us2fs(arcPath)))
-        {
-          fsize = fi.Size;
-          fmtime = ((UInt64)fi.MTime.dwHighDateTime << 32) | fi.MTime.dwLowDateTime;
-        }
-        NPwFree::CRequest req;
-        FString fp = us2fs(arcPath);
-        req.ArcPath = &fp;
-        req.Size = fsize;
-        req.MTime = fmtime;
-        req.FormatIndex = (UInt32)(Int32)-1;
-        req.HeadersEncrypted = false;
-        NPwFree::CAnswer ans;
-        if (NPwFree::Resolve(req, ans) == S_OK && !ans.Password.IsEmpty())
-          autoPass = ans.Password;
-      }
-      #endif
-
-      CExtractOptions eo;
-      eo.OutputDir = us2fs(curOut);
-      eo.OverwriteMode = NExtract::NOverwriteMode::kOverwrite;
-      eo.OverwriteMode_Force = true;
-      eo.ZoneMode = motw ? NExtract::NZoneIdMode::kAll : NExtract::NZoneIdMode::kNone;
-      eo.YesToAll = true;
-      eo.ElimDup.Val = true;
-      eo.ElimDup.Def = true;
-
-      CModernOpenCb openCb;
-      CModernExtractCb *extCb = new CModernExtractCb(Sink, L"");
-      CMyComPtr<IFolderArchiveExtractCallback> extCbRef(extCb);
-      if (!autoPass.IsEmpty())
-      {
-        openCb.Password = autoPass;
-        openCb.PasswordIsDefined = true;
-        extCb->Password = autoPass;
-        extCb->PasswordIsDefined = true;
-      }
-
-      UStringVector ap, apf;
-      ap.Add(arcPath);
-      apf.Add(arcPath);
-      NWildcard::CCensorNode censorRoot;
-      censorRoot.Add_Wildcard();
-      UString errMsg;
-      CDecompressStat st;
-      const HRESULT hr = Extract(g_CodecsObj, CObjectVector<COpenType>(), CIntVector(),
-          ap, apf, censorRoot, eo, &openCb, extCb, extCb, NULL, errMsg, st);
-      if (hr == S_OK && extCb->LastError.IsEmpty())
-      {
+      C7zGPostJob *job = new C7zGPostJob();
+      if (deleteAfter) job->DeleteAfterPaths.Add(arcPath);
+      if (openFolder && idx == arcList.Size() - 1) job->OpenFolderPath = curOut;
+      if (Launch7zG(args, job))
         okCount++;
-        if (deleteAfter)
-          MoveToRecycleBin(arcPath);
-      }
     }
-    if (openFolder && !lastOutDir.IsEmpty() && okCount > 0)
-      ::ShellExecuteW(NULL, L"open", lastOutDir, NULL, NULL, SW_SHOWNORMAL);
-
-    UString ev = L"{\"taskId\":";
-    NModernJson::AppendEscapedW(ev, taskId);
-    ev += L",\"phase\":\"extract\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":";
-    ev += (okCount > 0) ? L"true" : L"false";
-    ev += L",\"outPath\":";
-    NModernJson::AppendEscapedW(ev, lastOutDir);
-    if (okCount < arcList.Size())
-    {
-      wchar_t mbuf[128];
-      swprintf_s(mbuf, 128, L"Completed %u / %u archives", okCount, arcList.Size());
-      ev += L",\"error\":";
-      NModernJson::AppendEscapedW(ev, mbuf);
-    }
-    ev += L"}";
-    Sink->SendEvent(L"task.progress", ev);
+    if (okCount > 0)
+      Sink->SendEvent(L"task.delegated", L"{\"phase\":\"extract\"}");
   }
 
   void HandleReadEntryBytes(Int64 id, const UString &fullPath)
@@ -3045,6 +3001,8 @@ CModernService::~CModernService()
   if (_impl)
   {
     ::InterlockedExchange(&_impl->ShutdownFlag, 1);
+    ::InterlockedExchange(&_impl->OpenCancelFlag, 1);
+    ::InterlockedExchange(&_impl->BgUnlockCancelFlag, 1);
     for (int i = 0; i < 200; i++)
     {
       if (::InterlockedCompareExchange(&_impl->ActiveWorkers, 0, 0) == 0)
@@ -3215,7 +3173,11 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     res += cmi.MenuIcons.Val ? L"true" : L"false";
     res += L",\"contextMenuCascaded\":";
     res += cmi.Cascaded.Val ? L"true" : L"false";
-    res += L",\"version\":\"v3.5.3\"}";
+    res += L",\"fastRightClickCompress\":";
+    res += ReadRegBool(L"FastRightClickCompress", true) ? L"true" : L"false";
+    res += L",\"showRecoveryHint\":";
+    res += ReadRegBool(L"ShowRecoveryHint", true) ? L"true" : L"false";
+    res += L",\"version\":\"v3.6.0\"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
   }
@@ -3247,6 +3209,10 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
       WriteRegBool(L"DefaultMotw", params.GetBool(L"defaultMotw", true));
     if (params.Get(L"clipboardAutoTry"))
       WriteRegBool(L"ClipboardAutoTry", params.GetBool(L"clipboardAutoTry", true));
+    if (params.Get(L"fastRightClickCompress"))
+      WriteRegBool(L"FastRightClickCompress", params.GetBool(L"fastRightClickCompress", true));
+    if (params.Get(L"showRecoveryHint"))
+      WriteRegBool(L"ShowRecoveryHint", params.GetBool(L"showRecoveryHint", true));
     if (params.Get(L"largePages"))
       SaveLockMemoryEnable(params.GetBool(L"largePages", false));
     if (params.Get(L"tempDir"))
