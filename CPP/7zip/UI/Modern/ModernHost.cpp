@@ -231,7 +231,14 @@ public:
     return E_NOTIMPL;
   }
   HRESULT STDMETHODCALLTYPE SetData(FORMATETC *, STGMEDIUM *, BOOL) Z7_override { return E_NOTIMPL; }
-  HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD, IEnumFORMATETC **) Z7_override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE EnumFormatEtc(DWORD dwDirection, IEnumFORMATETC **ppenum) Z7_override
+  {
+    if (!ppenum) return E_POINTER;
+    *ppenum = NULL;
+    if (dwDirection != DATADIR_GET) return E_NOTIMPL;
+    FORMATETC fe = { CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+    return ::SHCreateStdEnumFmtEtc(1, &fe, ppenum);
+  }
   HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC *, DWORD, IAdviseSink *, DWORD *) Z7_override { return OLE_E_ADVISENOTSUPPORTED; }
   HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) Z7_override { return OLE_E_ADVISENOTSUPPORTED; }
   HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA **) Z7_override { return OLE_E_ADVISENOTSUPPORTED; }
@@ -694,7 +701,7 @@ public:
     }
     if (method == L"app.ping")
     {
-      PostRpcReply(id, true, L"{\"version\":\"v3.8.5\"}");
+      PostRpcReply(id, true, L"{\"version\":\"v3.8.6\"}");
       return;
     }
     if (method == L"app.takeInitialLaunch")
@@ -1219,6 +1226,7 @@ public:
         {
           if (!paths->IsEmpty())
           {
+            ::ReleaseCapture();
             IDataObject *dataObj = new CDropFilesDataObject(*paths);
             IDropSource *dropSrc = new CSimpleDropSource();
             DWORD effect = DROPEFFECT_NONE;

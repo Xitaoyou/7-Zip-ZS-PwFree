@@ -1821,7 +1821,7 @@ struct CModernService::Impl
     eo.OverwriteMode = NExtract::NOverwriteMode::kOverwrite;
     eo.OverwriteMode_Force = true;
     eo.YesToAll = true;
-    eo.PathMode = NExtract::NPathMode::kNoPaths;
+    eo.PathMode = NExtract::NPathMode::kFullPaths;
     eo.PathMode_Force = true;
     #ifndef Z7_SFX
     if (!arcCp.IsEmpty() && arcCp != L"auto")
@@ -2503,7 +2503,7 @@ struct CModernService::Impl
     eo.OverwriteMode = NExtract::NOverwriteMode::kOverwrite;
     eo.OverwriteMode_Force = true;
     eo.YesToAll = true;
-    eo.PathMode = NExtract::NPathMode::kNoPaths;
+    eo.PathMode = NExtract::NPathMode::kFullPaths;
     eo.PathMode_Force = true;
     #ifndef Z7_SFX
     if (!arcCp.IsEmpty() && arcCp != L"auto")
@@ -2660,7 +2660,7 @@ struct CModernService::Impl
     eo.OverwriteMode = NExtract::NOverwriteMode::kOverwrite;
     eo.OverwriteMode_Force = true;
     eo.YesToAll = true;
-    eo.PathMode = NExtract::NPathMode::kNoPaths;
+    eo.PathMode = NExtract::NPathMode::kFullPaths;
     eo.PathMode_Force = true;
     #ifndef Z7_SFX
     if (!arcCp.IsEmpty() && arcCp != L"auto")
@@ -2704,9 +2704,12 @@ struct CModernService::Impl
       item.WildcardMatching = false;
       censorRoot.AddItem(true, item);
 
-      const int sl = paths[i].ReverseFind(L'/');
-      const UString leaf = (sl >= 0) ? paths[i].Ptr((unsigned)(sl + 1)) : paths[i];
-      extractedFiles.Add(outDir + leaf);
+      UString relWin = paths[i];
+      relWin.Replace(L'/', L'\\');
+      while (relWin.Len() > 0 && relWin[0] == L'\\') relWin.Delete(0);
+      while (relWin.Len() > 0 && relWin.Back() == L'\\') relWin.DeleteBack();
+      if (!relWin.IsEmpty())
+        extractedFiles.Add(outDir + relWin);
     }
 
     UStringVector ap, apf;

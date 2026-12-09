@@ -144,6 +144,8 @@ export function VirtualArchiveList({
               <div
                 key={row.key}
                 onMouseDown={(e) => {
+                  const tgt = e.target as HTMLElement | null
+                  if (tgt && tgt.closest('input, button')) return
                   if (e.button === 0) {
                     dragPendingRef.current = { x: e.clientX, y: e.clientY, fullPath: it.fullPath }
                   }
