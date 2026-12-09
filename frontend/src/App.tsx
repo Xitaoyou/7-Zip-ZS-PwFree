@@ -88,6 +88,8 @@ export default function App() {
   const [pwDropOpen, setPwDropOpen] = useState<'open' | 'compress' | 'extract' | null>(null)
   const [showRecoveryHint, setShowRecoveryHint] = useState(true)
   const [toastMsg, setToastMsg] = useState<string | null>(null)
+  const [unlockBusy, setUnlockBusy] = useState<'cloud' | 'local' | null>(null)
+  const [unlockMsg, setUnlockMsg] = useState('')
   const [savePwToVault, setSavePwToVault] = useState(true)
   const [communityUploadEnabled, setCommunityUploadEnabled] = useState(false)
   const [skipContribute, setSkipContribute] = useState(false)
@@ -181,6 +183,8 @@ export default function App() {
     setNeedPwPath(null)
     setExtractPwPrompt(null)
     setPwDropOpen(null)
+    setUnlockBusy(null)
+    setUnlockMsg('')
     if (!password) setPwInput('')
     try {
       const res = await ipcCall<OpenArchiveResult & { needPassword?: boolean }>('archive.open', {
@@ -273,6 +277,10 @@ export default function App() {
     if (!paths.length) return
     if (mode === 'compress') {
       startCompressFromPaths(paths)
+    } else if (mode === 'recover') {
+      setSettingsToolPath(paths[0])
+      setSettingsTab('tools')
+      setShowSettings(true)
     } else if (mode === 'extract-to') {
       const pick = await ipcCall<{ path: string | null }>('dialog.selectFolder').catch(() => ({ path: null }))
       if (pick.path) {
@@ -447,6 +455,38 @@ export default function App() {
       pathMode: extPathMode,
       motw: extMotw,
     })
+  }
+
+  const runSmartUnlock = async (mode: 'cloud' | 'local', arcPath: string, onFound: (pw: string) => void) => {
+    if (unlockBusy === mode) {
+      await ipcCall('archive.cancelOpen').catch(() => {})
+      setUnlockBusy(null)
+      setUnlockMsg('已停止智能解密')
+      return
+    }
+    if (unlockBusy) {
+      await ipcCall('archive.cancelOpen').catch(() => {})
+    }
+    setUnlockBusy(mode)
+    setUnlockMsg(mode === 'cloud' ? '正在查询云端匿名密码库...' : '正在运行本地高频字典破解（再点一次可停止）...')
+    try {
+      const rpc = mode === 'cloud' ? 'archive.unlockCloud' : 'archive.unlockLocal'
+      const r = await ipcCall<{ found: boolean; password: string; elapsedMs: number }>(rpc, { path: arcPath })
+      setUnlockBusy(null)
+      if (r.found && r.password) {
+        setUnlockMsg('')
+        onFound(r.password)
+      } else {
+        setUnlockMsg(
+          mode === 'cloud'
+            ? `云库暂未收录（${r.elapsedMs}ms），可试试本地破解`
+            : `本地高频字典未命中（${r.elapsedMs}ms），可试试密码恢复`,
+        )
+      }
+    } catch {
+      setUnlockBusy(null)
+      setUnlockMsg('解密调用失败')
+    }
   }
 
   const triggerExtract = async (pickDir: boolean, onlySelected = false) => {
@@ -795,10 +835,17 @@ export default function App() {
         <main className="flex min-h-0 flex-1 flex-col border-t border-black/[0.05] bg-white dark:border-white/[0.06] dark:bg-[#1A1A1F]">
           {needPwPath ? (
             <div className="flex flex-1 flex-col items-center justify-center p-6">
-              <div className="w-full max-w-xs rounded-2xl bg-[#F7F8FA] p-6 ring-1 ring-black/[0.07] dark:bg-neutral-900 dark:ring-white/[0.08]">
-                <div className="flex items-center gap-2 text-sm font-medium">
-                  <KeyRound className="h-4 w-4 text-amber-500" />
-                  输入解压密码
+              <div className="w-full max-w-md rounded-2xl bg-[#F7F8FA] p-6 ring-1 ring-black/[0.07] dark:bg-neutral-900 dark:ring-white/[0.08]">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 text-sm font-semibold">
+                      <KeyRound className="h-4 w-4 text-amber-500" />
+                      输入解压密码
+                    </div>
+                    <div className="mt-0.5 truncate pl-6 text-[11px] text-neutral-400">
+                      {needPwPath.split(/[\\/]/).pop()}
+                    </div>
+                  </div>
                 </div>
                 <div className="relative mt-3">
                   <div className="relative flex items-center">
@@ -896,23 +943,61 @@ export default function App() {
                       )}
                     </div>
                   )}
-                  {showRecoveryHint && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSettingsToolPath(needPwPath)
-                        setSettingsTab('tools')
-                        setShowSettings(true)
-                      }}
-                      className="block pt-0.5 text-[11px] text-blue-600 hover:underline dark:text-blue-400"
-                    >
-                      忘记密码？试试多线程密码恢复 →
-                    </button>
-                  )}
+                  {/* Layer 3: Smart Unlock Progression (Cloud -> Local -> Recovery) */}
+                  <div className="pt-2">
+                    <div className="mb-2 text-[10px] text-neutral-400">
+                      不知道密码？按速度由快到慢尝试智能解锁
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => runSmartUnlock('cloud', needPwPath, (pw) => openArchive(needPwPath, pw, arcCodepage, savePwToVault, true))}
+                        className={`rounded-xl border px-2 py-2 text-center transition ${
+                          unlockBusy === 'cloud'
+                            ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                            : 'border-black/[0.08] bg-white hover:border-blue-500/50 dark:border-white/[0.08] dark:bg-neutral-800'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{unlockBusy === 'cloud' ? '查询中...' : '云端解密'}</div>
+                        <div className="mt-0.5 text-[10px] text-neutral-400">~0.2 秒</div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => runSmartUnlock('local', needPwPath, (pw) => openArchive(needPwPath, pw, arcCodepage, savePwToVault, skipContribute))}
+                        className={`rounded-xl border px-2 py-2 text-center transition ${
+                          unlockBusy === 'local'
+                            ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                            : 'border-black/[0.08] bg-white hover:border-blue-500/50 dark:border-white/[0.08] dark:bg-neutral-800'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{unlockBusy === 'local' ? '停止破解' : '本地破解'}</div>
+                        <div className="mt-0.5 text-[10px] text-neutral-400">{unlockBusy === 'local' ? '点击中止' : '高频字典'}</div>
+                      </button>
+                      {showRecoveryHint && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSettingsToolPath(needPwPath)
+                            setSettingsTab('tools')
+                            setShowSettings(true)
+                          }}
+                          className="rounded-xl border border-black/[0.08] bg-white px-2 py-2 text-center transition hover:border-blue-500/50 dark:border-white/[0.08] dark:bg-neutral-800"
+                        >
+                          <div className="text-xs font-semibold">密码恢复</div>
+                          <div className="mt-0.5 text-[10px] text-neutral-400">掩码/自定义</div>
+                        </button>
+                      )}
+                    </div>
+                    {unlockMsg && (
+                      <div className="mt-2 rounded-lg bg-black/[0.04] px-2.5 py-1.5 text-[11px] text-neutral-600 dark:bg-white/[0.06] dark:text-neutral-300">
+                        {unlockMsg}
+                      </div>
+                    )}
+                  </div>
                 </div>
                 <div className="mt-4 flex justify-end gap-2">
                   <button
-                    onClick={() => { setNeedPwPath(null); setView('home') }}
+                    onClick={() => { ipcCall('archive.cancelOpen').catch(() => {}); setUnlockBusy(null); setNeedPwPath(null); setView('home') }}
                     className="rounded-lg px-3 py-1.5 text-xs text-neutral-500 hover:bg-black/[0.05]"
                   >
                     取消
@@ -921,7 +1006,7 @@ export default function App() {
                     onClick={() => openArchive(needPwPath, pwInput, arcCodepage, savePwToVault, skipContribute)}
                     className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
                   >
-                    确定
+                    确认解锁
                   </button>
                 </div>
               </div>
@@ -1754,15 +1839,15 @@ export default function App() {
       {/* PASSWORD MODAL FOR ENCRYPTED NON-HEADER ARCHIVES (E.G. ZIP) */}
       {extractPwPrompt && (
         <div
-          onClick={(e) => { if (e.target === e.currentTarget) setExtractPwPrompt(null) }}
+          onClick={(e) => { if (e.target === e.currentTarget) { ipcCall('archive.cancelOpen').catch(() => {}); setUnlockBusy(null); setExtractPwPrompt(null) } }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-xs"
         >
-          <div className="w-full max-w-xs rounded-2xl bg-white p-5 shadow-2xl ring-1 ring-black/[0.08] dark:bg-neutral-900 dark:ring-white/[0.1]">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl ring-1 ring-black/[0.08] dark:bg-neutral-900 dark:ring-white/[0.1]">
             <div className="flex items-center gap-2 text-sm font-semibold">
               <KeyRound className="h-4 w-4 text-amber-500" />
               此压缩包已加密
             </div>
-            <p className="mt-1 text-xs text-neutral-400">请输入解压密码以继续</p>
+            <p className="mt-0.5 truncate pl-6 text-xs text-neutral-400">{arcInfo?.path.split(/[\\/]/).pop()}</p>
             <div className="relative mt-3">
               <div className="relative flex items-center">
                 <input
@@ -1876,24 +1961,73 @@ export default function App() {
                   )}
                 </div>
               )}
-              {showRecoveryHint && arcInfo?.path && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setExtractPwPrompt(null)
-                    setSettingsToolPath(arcInfo.path)
-                    setSettingsTab('tools')
-                    setShowSettings(true)
-                  }}
-                  className="block pt-0.5 text-[11px] text-blue-600 hover:underline dark:text-blue-400"
-                >
-                  忘记密码？试试多线程密码恢复 →
-                </button>
+              {arcInfo?.path && (
+                <div className="pt-2">
+                  <div className="mb-2 text-[10px] text-neutral-400">
+                    不知道密码？按速度由快到慢尝试智能解锁
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => runSmartUnlock('cloud', arcInfo.path, (pw) => {
+                        const pick = extractPwPrompt.pickDir
+                        setPwInput(pw)
+                        setExtractPwPrompt(null)
+                        runExtractNow(pick, pw)
+                      })}
+                      className={`rounded-xl border px-2 py-2 text-center transition ${
+                        unlockBusy === 'cloud'
+                          ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                          : 'border-black/[0.08] bg-neutral-50 hover:border-blue-500/50 dark:border-white/[0.08] dark:bg-neutral-800'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">{unlockBusy === 'cloud' ? '查询中...' : '云端解密'}</div>
+                      <div className="mt-0.5 text-[10px] text-neutral-400">~0.2 秒</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runSmartUnlock('local', arcInfo.path, (pw) => {
+                        const pick = extractPwPrompt.pickDir
+                        setPwInput(pw)
+                        setExtractPwPrompt(null)
+                        runExtractNow(pick, pw)
+                      })}
+                      className={`rounded-xl border px-2 py-2 text-center transition ${
+                        unlockBusy === 'local'
+                          ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                          : 'border-black/[0.08] bg-neutral-50 hover:border-blue-500/50 dark:border-white/[0.08] dark:bg-neutral-800'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">{unlockBusy === 'local' ? '停止破解' : '本地破解'}</div>
+                      <div className="mt-0.5 text-[10px] text-neutral-400">{unlockBusy === 'local' ? '点击中止' : '高频字典'}</div>
+                    </button>
+                    {showRecoveryHint && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExtractPwPrompt(null)
+                          setSettingsToolPath(arcInfo.path)
+                          setSettingsTab('tools')
+                          setShowSettings(true)
+                        }}
+                        className="rounded-xl border border-black/[0.08] bg-neutral-50 px-2 py-2 text-center transition hover:border-blue-500/50 dark:border-white/[0.08] dark:bg-neutral-800"
+                      >
+                        <div className="text-xs font-semibold">密码恢复</div>
+                        <div className="mt-0.5 text-[10px] text-neutral-400">掩码/自定义</div>
+                      </button>
+                    )}
+                  </div>
+                  {unlockMsg && (
+                    <div className="mt-2 rounded-lg bg-black/[0.04] px-2.5 py-1.5 text-[11px] text-neutral-600 dark:bg-white/[0.06] dark:text-neutral-300">
+                      {unlockMsg}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
             <div className="mt-4 flex justify-end gap-2">
               <button
-                onClick={() => setExtractPwPrompt(null)}
+                onClick={() => { ipcCall('archive.cancelOpen').catch(() => {}); setUnlockBusy(null); setExtractPwPrompt(null) }}
                 className="rounded-lg px-3 py-1.5 text-xs text-neutral-500 hover:bg-black/[0.05] dark:hover:bg-white/[0.08]"
               >
                 取消
@@ -1906,7 +2040,7 @@ export default function App() {
                 }}
                 className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
               >
-                开始解压
+                确认解压
               </button>
             </div>
           </div>

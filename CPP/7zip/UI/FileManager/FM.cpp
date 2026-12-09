@@ -121,6 +121,11 @@ static int WINAPI WinMain2(int nCmdShow)
         launchMode = L"extract-to";
         continue;
       }
+      if (arg == L"--recover")
+      {
+        launchMode = L"recover";
+        continue;
+      }
       if (arg[0] == L'@')
       {
         const UString listPath = arg.Ptr(1);

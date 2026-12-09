@@ -30,6 +30,13 @@
 #include "../Common/PwFree/PwFree.h"
 #include "../Common/PwFree/PwFreeVault.h"
 #include "../Common/PwFree/PwFreeCommunity.h"
+#ifndef Z7_SFX
+#include "../Common/PwFree/PwFreeVerify.h"
+#include "../../../Common/UTFConvert.h"
+#endif
+#endif
+#ifndef Z7_SFX
+#include "ModernWin32Style.h"
 #endif
 
 #include "LangUtils.h"
@@ -702,23 +709,45 @@ Z7_COM7F_IMF(CExtractCallbackImp::CryptoGetTextPassword(BSTR *password))
   if (!PasswordIsDefined)
   {
     #ifdef Z7_PWFREE
-    // _currentArchivePath is filled by BeforeOpen(), which the extract loop
-    // calls before the archive is opened.
-    if (!_currentArchivePath.IsEmpty())
+    #ifndef Z7_SFX
+    if (!_currentArchivePath.IsEmpty() && ::OpenClipboard(NULL))
     {
-      UString note;
-      if (NPwFree::FindPassword_ForArc2(_currentArchivePath, true, Password, note) == S_OK)
+      HANDLE hClip = ::GetClipboardData(CF_UNICODETEXT);
+      UString clipPw;
+      if (hClip)
       {
-        PasswordIsDefined = true;
-        if (!note.IsEmpty() && ProgressDialog)
-          ProgressDialog->Sync.Set_Status(note);
-        return StringToBstr(Password, password);
+        const wchar_t *ws = (const wchar_t *)::GlobalLock(hClip);
+        if (ws)
+        {
+          clipPw = ws;
+          ::GlobalUnlock(hClip);
+        }
+      }
+      ::CloseClipboard();
+      clipPw.Trim();
+      if (!clipPw.IsEmpty() && clipPw.Len() <= 128)
+      {
+        AString utf8;
+        ConvertUnicodeToUTF8(clipPw, utf8);
+        NPwFree::IVerify *ver = NPwFree::CreateVerifier(_currentArchivePath, (UInt32)(Int32)-1);
+        const bool ok = (ver && ver->Check((const Byte *)(const char *)utf8, utf8.Len()));
+        delete ver;
+        if (ok)
+        {
+          Password = clipPw;
+          PasswordIsDefined = true;
+          if (ProgressDialog)
+            ProgressDialog->Sync.Set_Status(L"\x5DF2\x4ECE\x526A\x8D34\x677F\x81EA\x52A8\x89E3\x9501");
+          return StringToBstr(Password, password);
+        }
       }
     }
+    #endif
     #endif
 
     CPasswordDialog dialog;
     #ifndef Z7_SFX
+    dialog.ArchivePath = _currentArchivePath;
     const bool showPassword = NExtract::Read_ShowPassword();
     dialog.ShowPassword = showPassword;
     #endif

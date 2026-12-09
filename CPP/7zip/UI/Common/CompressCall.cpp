@@ -238,94 +238,92 @@ HRESULT CompressFiles(
          store for Dictionary or NumThreads, hence the different tests below. */
       const UInt32 kNotDefined = (UInt32)(Int32)-1;
 
-      if (!fo.Method.IsEmpty())
+      bool fastRc = false;
+      if (!showDialog)
       {
-        params += (arcType == L"7z") ? " -m0=" : " -mm=";
-        params += fo.Method;
-      }
-
-      // level 0 (store) is a valid value, so it must be sent too
-      if (fo.Level != kNotDefined)
-      {
-        params += " -mx=";
-        ConvertUInt32ToString(fo.Level, temp);
-        params += temp;
-      }
-
-      if (fo.Dictionary && fo.Dictionary != kNotDefined && (arcType == L"7z"))
-      {
-        params += " -md=";
-        ConvertUInt32ToString(fo.Dictionary, temp);
-        params += temp;
-        params += "b";
-      }
-
-      if (fo.BlockLogSize != kNotDefined && (arcType == L"7z"))
-      {
-        /* keep in sync with CCompressDialog::OnOK() in
-           CPP/7zip/UI/GUI/CompressDialog.cpp (solidLogSize -> SolidBlockSize):
-           0 : non-solid, >= 64 : fully solid, other : (1 << BlockLogSize).
-           kSolidLog_FullSolid is 64, so the old (1ULL << BlockLogSize) was
-           also undefined behaviour for the "Solid" entry of the dialog. */
-        UInt64 solidBlockSize = 0;
-        if (fo.BlockLogSize != 0)
-          solidBlockSize = (fo.BlockLogSize >= 64) ?
-              (UInt64)(Int64)-1 :
-              ((UInt64)1 << fo.BlockLogSize);
-        params += " -ms=";
-        ConvertUInt64ToString(solidBlockSize, temp);
-        params += temp;
-        params += "b";
-      }
-
-      if (fo.NumThreads && fo.NumThreads != kNotDefined)
-      {
-        params += " -mmt=";
-        ConvertUInt32ToString(fo.NumThreads, temp);
-        params += temp;
-      }
-
-      /* the "Memory usage" limit of the dialog. CCompressDialog stores it as
-         the spec string that CMemUse::Parse() understands ("70%", "2G", ...),
-         and as an empty string for the default entry. The dialog sends the
-         same limit as the "memuse" property, only spelled differently: it
-         re-serializes the parsed value, so an absolute limit goes out as
-         "<bytes>b" (SetOutProperties() / AddProp_Size() in UpdateGUI.cpp).
-         Both spellings reach the same ParseSizeString(), so forwarding the
-         stored string is equivalent. */
-      if (!fo.MemUse.IsEmpty())
-      {
-        params += " -mmemuse=";
-        params += fo.MemUse;
-      }
-
-      if (!fo.Options.IsEmpty())
-      {
-        UStringVector strings;
-        SplitString(fo.Options, strings);
-        FOR_VECTOR (i, strings)
+        fastRc = true;
+        HKEY hk = NULL;
+        if (::RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\UnlockZip", 0, KEY_READ, &hk) == ERROR_SUCCESS && hk)
         {
-          params += " -m";
-          params += strings[i];
+          DWORD val = 1, sz = sizeof(val), type = 0;
+          if (::RegQueryValueExW(hk, L"FastRightClickCompress", NULL, &type, (LPBYTE)&val, &sz) == ERROR_SUCCESS && type == REG_DWORD)
+            fastRc = (val != 0);
+          ::RegCloseKey(hk);
+        }
+      }
+
+      if (fastRc)
+      {
+        params += " -mx=1 -mmt=on";
+        if (arcType == L"7z")
+          params += " -md=4m";
+      }
+      else
+      {
+        if (!fo.Method.IsEmpty())
+        {
+          params += (arcType == L"7z") ? " -m0=" : " -mm=";
+          params += fo.Method;
+        }
+
+        // level 0 (store) is a valid value, so it must be sent too
+        if (fo.Level != kNotDefined)
+        {
+          params += " -mx=";
+          ConvertUInt32ToString(fo.Level, temp);
+          params += temp;
+        }
+
+        if (fo.Dictionary && fo.Dictionary != kNotDefined && (arcType == L"7z"))
+        {
+          params += " -md=";
+          ConvertUInt32ToString(fo.Dictionary, temp);
+          params += temp;
+          params += "b";
+        }
+
+        if (fo.BlockLogSize != kNotDefined && (arcType == L"7z"))
+        {
+          UInt64 solidBlockSize = 0;
+          if (fo.BlockLogSize != 0)
+            solidBlockSize = (fo.BlockLogSize >= 64) ?
+                (UInt64)(Int64)-1 :
+                ((UInt64)1 << fo.BlockLogSize);
+          params += " -ms=";
+          ConvertUInt64ToString(solidBlockSize, temp);
+          params += temp;
+          params += "b";
+        }
+
+        if (fo.NumThreads && fo.NumThreads != kNotDefined)
+        {
+          params += " -mmt=";
+          ConvertUInt32ToString(fo.NumThreads, temp);
+          params += temp;
+        }
+        else if (!showDialog)
+        {
+          params += " -mmt=on";
+        }
+
+        if (!fo.MemUse.IsEmpty())
+        {
+          params += " -mmemuse=";
+          params += fo.MemUse;
+        }
+
+        if (!fo.Options.IsEmpty())
+        {
+          UStringVector strings;
+          SplitString(fo.Options, strings);
+          FOR_VECTOR (i, strings)
+          {
+            params += " -m";
+            params += strings[i];
+          }
         }
       }
     }
-  }
-
-  if (!showDialog)
-  {
-    bool fastMode = true;
-    HKEY hk = NULL;
-    if (::RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\UnlockZip", 0, KEY_READ, &hk) == ERROR_SUCCESS && hk)
-    {
-      DWORD val = 1, sz = sizeof(val), type = 0;
-      if (::RegQueryValueExW(hk, L"FastRightClickCompress", NULL, &type, (LPBYTE)&val, &sz) == ERROR_SUCCESS && type == REG_DWORD)
-        fastMode = (val != 0);
-      ::RegCloseKey(hk);
-    }
-    if (fastMode)
-      params += " -mx=1";
-    params += " -mmt=on";
   }
 
   if (email)

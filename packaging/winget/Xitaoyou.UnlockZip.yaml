@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: Xitaoyou.UnlockZip
-PackageVersion: 3.7.0
+PackageVersion: 3.8.0
 PackageLocale: zh-CN
 Publisher: Xitaoyou
 PublisherUrl: https://github.com/Xitaoyou/7-Zip-ZS-PwFree
@@ -21,7 +21,7 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: exe
-    InstallerUrl: https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases/download/v3.7.0/UnlockZip-x64-setup.exe
+    InstallerUrl: https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases/download/v3.8.0/UnlockZip-x64-setup.exe
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
     InstallerSwitches:
       Silent: /S

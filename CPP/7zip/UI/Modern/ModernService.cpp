@@ -1093,42 +1093,11 @@ struct CModernService::Impl
       }
     }
 
-    // Instant layer (<30ms): try Personal DPAPI Vault passwords directly on header-encrypted archives.
-    // Slow cloud/offline dictionary unlock runs silently in background after archive.open returns!
-    #ifdef Z7_PWFREE
-    if (hr != S_OK && openCb.PasswordAsked && userPass.IsEmpty())
+    // Instant layer (<150ms): ONLY clipboard short password is tried on open so header-encrypted archives
+    // enter the Unlock Dialog immediately without blocking.
+    if (hr != S_OK && openCb.PasswordAsked)
     {
-      CObjectVector<NPwFree::CVaultEntry> vault;
-      if (NPwFree::Vault_List(vault))
-      {
-        for (unsigned vi = 0; vi < vault.Size(); vi++)
-        {
-          if (vault[vi].Password.IsEmpty()) continue;
-          openCb.Password = vault[vi].Password;
-          openCb.PasswordIsDefined = true;
-          openCb.PasswordAsked = false;
-          hr = arcLink.Open2(op, &openCb);
-          if (hr == S_OK)
-          {
-            outPass = vault[vi].Password;
-            outPwSource = L"vault";
-            break;
-          }
-        }
-        if (hr != S_OK)
-        {
-          openCb.Password.Empty();
-          openCb.PasswordIsDefined = false;
-          openCb.PasswordAsked = true;
-        }
-      }
-    }
-    #endif
-
-    if (hr != S_OK)
-    {
-      if (openCb.PasswordAsked)
-        outNeedPassword = true;
+      outNeedPassword = true;
       return hr;
     }
 
@@ -1450,8 +1419,6 @@ struct CModernService::Impl
       NModernJson::AppendEscapedW(res, finalPath);
       res += L"}";
       Sink->SendRpcReply(id, true, res);
-      if (password.IsEmpty())
-        StartSilentBgUnlock(finalPath, true);
       return;
     }
     if (hr != S_OK)
@@ -1725,11 +1692,6 @@ struct CModernService::Impl
       UString outTrim = outDir;
       while (outTrim.Len() > 3 && (outTrim.Back() == L'\\' || outTrim.Back() == L'/'))
         outTrim.DeleteBack();
-      args += L"-o";
-      args += QuoteArg(outTrim);
-      args += L" -- ";
-      args += QuoteArg(arcPath);
-
       UString listFile;
       if (hasSelection)
       {
@@ -1742,11 +1704,27 @@ struct CModernService::Impl
         }
         if (WriteUtf8ListFile(normSel, listFile))
         {
+          args += L"-o";
+          args += QuoteArg(outTrim);
           args += L" -scsUTF-8 ";
-          UString atArg = L"@";
-          atArg += listFile;
-          args += QuoteArg(atArg);
+          args += QuoteArg(arcPath);
+          args += L" @";
+          args += QuoteArg(listFile);
         }
+        else
+        {
+          args += L"-o";
+          args += QuoteArg(outTrim);
+          args += L" -- ";
+          args += QuoteArg(arcPath);
+        }
+      }
+      else
+      {
+        args += L"-o";
+        args += QuoteArg(outTrim);
+        args += L" -- ";
+        args += QuoteArg(arcPath);
       }
 
       C7zGPostJob *job = new C7zGPostJob();
@@ -1997,8 +1975,13 @@ struct CModernService::Impl
     args += L"-mx=";
     args += NModernJson::Int64ToW(level);
     args += L" ";
-    if (threads > 0) { args += L"-mmt="; args += NModernJson::Int64ToW(threads); args += L" "; }
-    else args += L"-mmt=on ";
+    const bool supportsMt = (format == L"zip" || format == L"7z" || format == L"zst" ||
+        format == L"xz" || format == L"bz2" || format == L"lz4" || format == L"lz5" || format == L"br");
+    if (supportsMt)
+    {
+      if (threads > 0) { args += L"-mmt="; args += NModernJson::Int64ToW(threads); args += L" "; }
+      else args += L"-mmt=on ";
+    }
     if (!methodName.IsEmpty() && methodName != L"auto")
     {
       args += (format == L"7z") ? L"-m0=" : L"-mm=";
@@ -2016,12 +1999,10 @@ struct CModernService::Impl
     if (volBytes >= 1024ULL) { args += L"-v"; args += NModernJson::UInt64ToW(volBytes); args += L"b "; }
     if (!password.IsEmpty()) { args += L"-p"; args += QuoteArg(password); args += L" "; }
     if (!extraParams.IsEmpty()) { args += extraParams; args += L" "; }
-    args += L"-scsUTF-8 -- ";
+    args += L"-scsUTF-8 ";
     args += QuoteArg(outPath);
-    args += L" ";
-    UString atArg = L"@";
-    atArg += listFile;
-    args += QuoteArg(atArg);
+    args += L" @";
+    args += QuoteArg(listFile);
 
     C7zGPostJob *job = new C7zGPostJob();
     job->TempListFile = listFile;
@@ -2073,18 +2054,120 @@ struct CModernService::Impl
 
     UString args = isDelete ? L"d -mmt=on -scsUTF-8 " : L"a -mmt=on -scsUTF-8 ";
     if (!arcPass.IsEmpty()) { args += L"-p"; args += QuoteArg(arcPass); args += L" "; }
-    args += L"-- ";
     args += QuoteArg(arcPath);
-    args += L" ";
-    UString atArg = L"@";
-    atArg += listFile;
-    args += QuoteArg(atArg);
+    args += L" @";
+    args += QuoteArg(listFile);
 
     C7zGPostJob *job = new C7zGPostJob();
     job->TempListFile = listFile;
     job->NotifyArchiveEdited = true;
     if (Launch7zG(args, job))
       Sink->SendEvent(L"task.delegated", L"{\"phase\":\"edit\"}");
+  }
+
+  void HandleUnlockCloud(Int64 id, const UString &path)
+  {
+    ::InterlockedExchange(&OpenCancelFlag, 0);
+    const DWORD t0 = ::GetTickCount();
+    bool found = false;
+    UString foundPw;
+    #ifdef Z7_PWFREE
+    if (!path.IsEmpty())
+    {
+      CObjectVector<UString> cands;
+      if (NPwFree::Community_LookupByPrefix(us2fs(path), cands) && !cands.IsEmpty())
+      {
+        NPwFree::IVerify *ver = NPwFree::CreateVerifier(us2fs(path), (UInt32)(Int32)-1);
+        for (unsigned i = 0; i < cands.Size(); i++)
+        {
+          if (::InterlockedCompareExchange(&OpenCancelFlag, 0, 0) != 0) break;
+          AString utf8;
+          ConvertUnicodeToUTF8(cands[i], utf8);
+          if (ver && ver->Check((const Byte *)(const char *)utf8, utf8.Len()))
+          {
+            found = true;
+            foundPw = cands[i];
+            break;
+          }
+        }
+        delete ver;
+      }
+      if (!found && ::InterlockedCompareExchange(&OpenCancelFlag, 0, 0) == 0)
+      {
+        NFind::CFileInfo fi;
+        UInt64 fsize = 0, fmtime = 0;
+        if (fi.Find(us2fs(path)))
+        {
+          fsize = fi.Size;
+          fmtime = ((UInt64)fi.MTime.dwHighDateTime << 32) | fi.MTime.dwLowDateTime;
+        }
+        NPwFree::CRequest req;
+        FString fp = us2fs(path);
+        req.ArcPath = &fp;
+        req.Size = fsize;
+        req.MTime = fmtime;
+        req.FormatIndex = (UInt32)(Int32)-1;
+        req.HeadersEncrypted = true;
+        NPwFree::CAnswer ans;
+        if (NPwFree::Resolve(req, ans, &OpenCancelFlag) == S_OK && !ans.Password.IsEmpty())
+        {
+          found = true;
+          foundPw = ans.Password;
+        }
+      }
+    }
+    #endif
+    const DWORD elapsed = ::GetTickCount() - t0;
+    UString res = L"{\"found\":";
+    res += found ? L"true" : L"false";
+    res += L",\"password\":";
+    NModernJson::AppendEscapedW(res, foundPw);
+    res += L",\"elapsedMs\":";
+    res += NModernJson::UInt64ToW(elapsed);
+    res += L"}";
+    Sink->SendRpcReply(id, true, res);
+  }
+
+  void HandleUnlockLocal(Int64 id, const UString &path)
+  {
+    ::InterlockedExchange(&OpenCancelFlag, 0);
+    const DWORD t0 = ::GetTickCount();
+    bool found = false;
+    UString foundPw;
+    #ifdef Z7_PWFREE
+    if (!path.IsEmpty())
+    {
+      NFind::CFileInfo fi;
+      UInt64 fsize = 0, fmtime = 0;
+      if (fi.Find(us2fs(path)))
+      {
+        fsize = fi.Size;
+        fmtime = ((UInt64)fi.MTime.dwHighDateTime << 32) | fi.MTime.dwLowDateTime;
+      }
+      NPwFree::CRequest req;
+      FString fp = us2fs(path);
+      req.ArcPath = &fp;
+      req.Size = fsize;
+      req.MTime = fmtime;
+      req.FormatIndex = (UInt32)(Int32)-1;
+      req.HeadersEncrypted = true;
+      NPwFree::CAnswer ans;
+      if (NPwFree::Resolve(req, ans, &OpenCancelFlag) == S_OK && !ans.Password.IsEmpty())
+      {
+        found = true;
+        foundPw = ans.Password;
+      }
+    }
+    #endif
+    const DWORD elapsed = ::GetTickCount() - t0;
+    UString res = L"{\"found\":";
+    res += found ? L"true" : L"false";
+    res += L",\"password\":";
+    NModernJson::AppendEscapedW(res, foundPw);
+    res += L",\"elapsedMs\":";
+    res += NModernJson::UInt64ToW(elapsed);
+    res += L"}";
+    Sink->SendRpcReply(id, true, res);
   }
 
   void HandleToolsHash(Int64 id, const UString &filePath)
@@ -2907,6 +2990,10 @@ static THREAD_FUNC_DECL AsyncWorkerProc(void *p)
     a->Svc->HandleCompress(a->Str1, a->Vec1, a->Str2, a->Str3, a->Int1, a->Str4, a->Bool1, a->Bool2,
         a->Str5, a->Int2, a->Str6, a->Str7, a->Bool3,
         a->Str8, a->Str9, a->Str10, a->Bool4, a->Str11, a->Str12);
+  else if (a->Method == L"archive.unlockCloud")
+    a->Svc->HandleUnlockCloud(a->Id, a->Str1);
+  else if (a->Method == L"archive.unlockLocal")
+    a->Svc->HandleUnlockLocal(a->Id, a->Str1);
   else if (a->Method == L"tools.hash")
     a->Svc->HandleToolsHash(a->Id, a->Str1);
   else if (a->Method == L"tools.benchmark")
@@ -3545,6 +3632,17 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
   {
     ::InterlockedExchange(&_impl->OpenCancelFlag, 1);
     _impl->Sink->SendRpcReply(id, true, L"{\"ok\":true}");
+    return;
+  }
+
+  if (method == L"archive.unlockCloud" || method == L"archive.unlockLocal")
+  {
+    CAsyncTaskArg *arg = new CAsyncTaskArg();
+    arg->Svc = _impl;
+    arg->Id = id;
+    arg->Method = method;
+    arg->Str1 = params.GetStr(L"path");
+    LaunchAsync(arg);
     return;
   }
 

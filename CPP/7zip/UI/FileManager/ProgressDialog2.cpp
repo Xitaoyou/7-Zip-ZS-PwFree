@@ -369,15 +369,20 @@ void CProgressDialog::EnableErrorsControls(bool enable)
   ShowItem_Bool(IDL_PROGRESS_MESSAGES, enable);
   if (enable)
   {
-    const UINT dpi = NModernUI::GetDpiForHwnd(*this);
+    const int dpi = NModernWin32::GetDpiForWnd(*this);
     RECT wr;
     if (::GetWindowRect(*this, &wr))
     {
-      const int minH = NModernUI::ScaleDip(330, dpi);
+      const int minH = NModernWin32::ScalePx(340, dpi);
       if (wr.bottom - wr.top < minH)
+      {
         ::SetWindowPos(*this, NULL, 0, 0, wr.right - wr.left, minH,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        ComputeModernLayout(wr.right - wr.left, minH, dpi);
+      }
     }
+    ::ShowWindow(_messageList, SW_SHOW);
+    ::InvalidateRect(*this, NULL, FALSE);
   }
   #endif
 }

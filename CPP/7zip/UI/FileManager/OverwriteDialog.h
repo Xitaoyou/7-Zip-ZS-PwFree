@@ -65,9 +65,9 @@ class COverwriteDialog: public NWindows::NControl::CModalDialog
   void SetFileInfoControl(const NOverwriteDialog::CFileInfo &fileInfo, unsigned textID, unsigned iconID, unsigned iconID_2);
   #ifndef Z7_SFX
   bool _modernDark;
-  int _hoverBtn;   // 0=none, 1=close, 2=yesAll, 3=yes, 4=no, 5=rename, 6=cancel
+  int _hoverBtn;   // 0=none, 1=close, 2=yesAll, 3=yes, 4=no, 5=noAll, 6=rename, 7=cancel
   int _pressedBtn;
-  RECT _rcClose, _rcYesAll, _rcYes, _rcNo, _rcRename, _rcCancel;
+  RECT _rcClose, _rcYesAll, _rcYes, _rcNo, _rcNoAll, _rcRename, _rcCancel;
   void ComputeModernLayout(int w, int h, int dpi);
   int HitTestModernBtn(int x, int y) const;
   virtual bool OnMessage(UINT message, WPARAM wParam, LPARAM lParam) Z7_override;

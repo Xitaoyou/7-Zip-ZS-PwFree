@@ -994,14 +994,34 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
       arcName_Show += "_";
     }
 
-    UString arcName_7z = arcName;
-    arcName_7z += ".7z";
-    UString arcName_7z_Show = arcName_Show;
-    arcName_7z_Show += ".7z";
-    UString arcName_zip = arcName;
-    arcName_zip += ".zip";
-    UString arcName_zip_Show = arcName_Show;
-    arcName_zip_Show += ".zip";
+    const UString targetDir = _dropMode ? _dropPath : fs2us(folderPrefix);
+    auto makeUniqueArc = [&](const UString &base, const UString &baseShow, const wchar_t *ext,
+        UString &outName, UString &outShow)
+    {
+      outName = base; outName += ext;
+      outShow = baseShow; outShow += ext;
+      UString probeDir = targetDir;
+      if (!probeDir.IsEmpty() && probeDir.Back() != L'\\' && probeDir.Back() != L'/')
+        probeDir += L'\\';
+      if (::GetFileAttributesW(probeDir + outName) == INVALID_FILE_ATTRIBUTES)
+        return;
+      for (unsigned n = 2; n < 1000; n++)
+      {
+        wchar_t numBuf[16];
+        wsprintfW(numBuf, L" %u", n);
+        UString cand = base; cand += numBuf; cand += ext;
+        if (::GetFileAttributesW(probeDir + cand) == INVALID_FILE_ATTRIBUTES)
+        {
+          outName = cand;
+          outShow = baseShow; outShow += numBuf; outShow += ext;
+          return;
+        }
+      }
+    };
+
+    UString arcName_7z, arcName_7z_Show, arcName_zip, arcName_zip_Show;
+    makeUniqueArc(arcName, arcName_Show, L".7z", arcName_7z, arcName_7z_Show);
+    makeUniqueArc(arcName, arcName_Show, L".zip", arcName_zip, arcName_zip_Show);
 
 
     if (!needExtract || needExtendedVerbs)

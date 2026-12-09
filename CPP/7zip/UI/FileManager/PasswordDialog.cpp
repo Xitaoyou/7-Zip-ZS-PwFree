@@ -1,10 +1,19 @@
-// PasswordDialog.cpp - Modern Win11 Mica Password Dialog for 7zG (ASCII-safe)
+// PasswordDialog.cpp - Unified 4-Layer PM Unlock Dialog for 7zG (ASCII-safe)
 
 #include "StdAfx.h"
 
 #include "PasswordDialog.h"
 #ifndef Z7_SFX
 #include "ModernWin32Style.h"
+#include "../../../Common/StringConvert.h"
+#include "../../../Common/UTFConvert.h"
+#include "../../../Windows/FileFind.h"
+#ifdef Z7_PWFREE
+#include "../Common/PwFree/PwFree.h"
+#include "../Common/PwFree/PwFreeVault.h"
+#include "../Common/PwFree/PwFreeCommunity.h"
+#include "../Common/PwFree/PwFreeVerify.h"
+#endif
 #endif
 
 #ifdef Z7_LANG
@@ -17,6 +26,116 @@ static const UInt32 kLangIDs[] =
   IDT_PASSWORD_ENTER,
   IDX_PASSWORD_SHOW
 };
+#endif
+
+#ifndef Z7_SFX
+static const UINT kMsgUnlockDone = WM_APP + 10;
+
+struct CUnlockThreadArg
+{
+  HWND Hwnd;
+  int Mode; // 1=cloud, 2=local
+  UString ArcPath;
+  volatile long *CancelFlag;
+};
+
+struct CUnlockThreadRes
+{
+  int Mode;
+  bool Found;
+  DWORD ElapsedMs;
+  UString Password;
+};
+
+static DWORD WINAPI UnlockDialogWorkerProc(LPVOID lp)
+{
+  CUnlockThreadArg *arg = (CUnlockThreadArg *)lp;
+  if (!arg) return 0;
+  CUnlockThreadRes *res = new CUnlockThreadRes();
+  res->Mode = arg->Mode;
+  res->Found = false;
+  res->ElapsedMs = 0;
+  const DWORD t0 = ::GetTickCount();
+
+  #ifdef Z7_PWFREE
+  if (!arg->ArcPath.IsEmpty())
+  {
+    if (arg->Mode == 1)
+    {
+      CObjectVector<UString> cands;
+      if (NPwFree::Community_LookupByPrefix(us2fs(arg->ArcPath), cands) && !cands.IsEmpty())
+      {
+        NPwFree::IVerify *ver = NPwFree::CreateVerifier(us2fs(arg->ArcPath), (UInt32)(Int32)-1);
+        for (unsigned i = 0; i < cands.Size(); i++)
+        {
+          if (::InterlockedCompareExchange(arg->CancelFlag, 0, 0) != 0) break;
+          AString utf8;
+          ConvertUnicodeToUTF8(cands[i], utf8);
+          if (ver && ver->Check((const Byte *)(const char *)utf8, utf8.Len()))
+          {
+            res->Found = true;
+            res->Password = cands[i];
+            break;
+          }
+        }
+        delete ver;
+      }
+      if (!res->Found && ::InterlockedCompareExchange(arg->CancelFlag, 0, 0) == 0)
+      {
+        NWindows::NFile::NFind::CFileInfo fi;
+        UInt64 fsize = 0, fmtime = 0;
+        if (fi.Find(us2fs(arg->ArcPath)))
+        {
+          fsize = fi.Size;
+          fmtime = ((UInt64)fi.MTime.dwHighDateTime << 32) | fi.MTime.dwLowDateTime;
+        }
+        NPwFree::CRequest req;
+        FString fp = us2fs(arg->ArcPath);
+        req.ArcPath = &fp;
+        req.Size = fsize;
+        req.MTime = fmtime;
+        req.FormatIndex = (UInt32)(Int32)-1;
+        req.HeadersEncrypted = true;
+        NPwFree::CAnswer ans;
+        if (NPwFree::Resolve(req, ans, arg->CancelFlag) == S_OK && !ans.Password.IsEmpty())
+        {
+          res->Found = true;
+          res->Password = ans.Password;
+        }
+      }
+    }
+    else
+    {
+      NWindows::NFile::NFind::CFileInfo fi;
+      UInt64 fsize = 0, fmtime = 0;
+      if (fi.Find(us2fs(arg->ArcPath)))
+      {
+        fsize = fi.Size;
+        fmtime = ((UInt64)fi.MTime.dwHighDateTime << 32) | fi.MTime.dwLowDateTime;
+      }
+      NPwFree::CRequest req;
+      FString fp = us2fs(arg->ArcPath);
+      req.ArcPath = &fp;
+      req.Size = fsize;
+      req.MTime = fmtime;
+      req.FormatIndex = (UInt32)(Int32)-1;
+      req.HeadersEncrypted = true;
+      NPwFree::CAnswer ans;
+      if (NPwFree::Resolve(req, ans, arg->CancelFlag) == S_OK && !ans.Password.IsEmpty())
+      {
+        res->Found = true;
+        res->Password = ans.Password;
+      }
+    }
+  }
+  #endif
+
+  res->ElapsedMs = ::GetTickCount() - t0;
+  if (!::PostMessageW(arg->Hwnd, kMsgUnlockDone, 0, (LPARAM)res))
+    delete res;
+  delete arg;
+  return 0;
+}
 #endif
 
 void CPasswordDialog::ReadControls()
@@ -42,30 +161,43 @@ void CPasswordDialog::ComputeLayout(int w, int h, int dpi)
   const int topY = NModernWin32::ScalePx(10, dpi);
   _rcClose = { w - pad - topBtn, topY, w - pad, topY + topBtn };
 
-  const int inpY = NModernWin32::ScalePx(56, dpi);
+  const int inpY = NModernWin32::ScalePx(62, dpi);
   const int inpH = NModernWin32::ScalePx(38, dpi);
-  const int eyeW = NModernWin32::ScalePx(52, dpi);
+  const int vW = NModernWin32::ScalePx(44, dpi);
+  const int eW = NModernWin32::ScalePx(44, dpi);
+  const int bGap = NModernWin32::ScalePx(4, dpi);
   _rcInputBox = { pad, inpY, w - pad, inpY + inpH };
-  _rcEye = { _rcInputBox.right - eyeW - NModernWin32::ScalePx(4, dpi), inpY + NModernWin32::ScalePx(4, dpi),
-             _rcInputBox.right - NModernWin32::ScalePx(4, dpi), inpY + inpH - NModernWin32::ScalePx(4, dpi) };
+  _rcVault = { _rcInputBox.right - vW - bGap, inpY + bGap, _rcInputBox.right - bGap, inpY + inpH - bGap };
+  _rcEye   = { _rcVault.left - eW - bGap, inpY + bGap, _rcVault.left - bGap, inpY + inpH - bGap };
 
+  int nextY = inpY + inpH + NModernWin32::ScalePx(8, dpi);
   if (!_clipPw.IsEmpty())
   {
-    const int cy = inpY + inpH + NModernWin32::ScalePx(10, dpi);
-    _rcClip = { pad, cy, w - pad, cy + NModernWin32::ScalePx(26, dpi) };
+    _rcClip = { pad, nextY, w - pad, nextY + NModernWin32::ScalePx(24, dpi) };
+    nextY += NModernWin32::ScalePx(30, dpi);
   }
   else
   {
     _rcClip = { 0, 0, 0, 0 };
   }
 
+  // Layer 3: Divider + 3 equal-width action cards
+  const int cardsY = nextY + NModernWin32::ScalePx(24, dpi);
+  const int cardsH = NModernWin32::ScalePx(54, dpi);
+  const int cGap = NModernWin32::ScalePx(8, dpi);
+  const int cW = (w - pad * 2 - cGap * 2) / 3;
+  _rcCloud   = { pad, cardsY, pad + cW, cardsY + cardsH };
+  _rcLocal   = { _rcCloud.right + cGap, cardsY, _rcCloud.right + cGap + cW, cardsY + cardsH };
+  _rcRecover = { _rcLocal.right + cGap, cardsY, w - pad, cardsY + cardsH };
+
+  _rcStatus = { pad, cardsY + cardsH + NModernWin32::ScalePx(8, dpi), w - pad, cardsY + cardsH + NModernWin32::ScalePx(30, dpi) };
+
   const int btnH = NModernWin32::ScalePx(32, dpi);
   const int btnY = h - NModernWin32::ScalePx(18, dpi) - btnH;
   const int okW = NModernWin32::ScalePx(92, dpi);
   const int canW = NModernWin32::ScalePx(72, dpi);
-  const int gap = NModernWin32::ScalePx(8, dpi);
   _rcOk     = { w - pad - okW, btnY, w - pad, btnY + btnH };
-  _rcCancel = { _rcOk.left - gap - canW, btnY, _rcOk.left - gap, btnY + btnH };
+  _rcCancel = { _rcOk.left - NModernWin32::ScalePx(8, dpi) - canW, btnY, _rcOk.left - NModernWin32::ScalePx(8, dpi), btnY + btnH };
 }
 
 int CPasswordDialog::HitTestBtn(int x, int y) const
@@ -73,14 +205,107 @@ int CPasswordDialog::HitTestBtn(int x, int y) const
   POINT pt = { x, y };
   if (::PtInRect(&_rcClose, pt)) return 1;
   if (::PtInRect(&_rcEye, pt)) return 2;
-  if (!_clipPw.IsEmpty() && ::PtInRect(&_rcClip, pt)) return 3;
-  if (::PtInRect(&_rcCancel, pt)) return 4;
-  if (::PtInRect(&_rcOk, pt)) return 5;
+  if (::PtInRect(&_rcVault, pt)) return 3;
+  if (!_clipPw.IsEmpty() && ::PtInRect(&_rcClip, pt)) return 4;
+  if (::PtInRect(&_rcCloud, pt)) return 5;
+  if (::PtInRect(&_rcLocal, pt)) return 6;
+  if (::PtInRect(&_rcRecover, pt)) return 7;
+  if (::PtInRect(&_rcCancel, pt)) return 8;
+  if (::PtInRect(&_rcOk, pt)) return 9;
   return 0;
+}
+
+void CPasswordDialog::ShowVaultMenu()
+{
+  #ifdef Z7_PWFREE
+  CObjectVector<NPwFree::CVaultEntry> entries;
+  NPwFree::Vault_List(entries);
+  HMENU menu = ::CreatePopupMenu();
+  if (!menu) return;
+  if (entries.IsEmpty())
+  {
+    ::AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"\x4E2A\x4EBA\x5BC6\x7801\x672C\x4E3A\x7A7A");
+  }
+  else
+  {
+    for (unsigned i = 0; i < entries.Size() && i < 20; i++)
+    {
+      UString lbl = entries[i].Note.IsEmpty() ? entries[i].Password : (entries[i].Note + L"  (" + entries[i].Password + L")");
+      ::AppendMenuW(menu, MF_STRING, (UINT_PTR)(1000 + i), lbl);
+    }
+  }
+  POINT pt = { _rcVault.right, _rcVault.bottom };
+  ::ClientToScreen(*this, &pt);
+  UINT cmd = (UINT)::TrackPopupMenuEx(menu, TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, *this, NULL);
+  ::DestroyMenu(menu);
+  if (cmd >= 1000 && (cmd - 1000) < entries.Size())
+  {
+    Password = entries[cmd - 1000].Password;
+    End(IDOK);
+  }
+  #endif
+}
+
+void CPasswordDialog::StartAsyncUnlock(int mode)
+{
+  if (_unlockBusy == mode)
+  {
+    ::InterlockedExchange(&_unlockCancel, 1);
+    _unlockBusy = 0;
+    _inlineOk = false;
+    _inlineStatus = L"\x5DF2\x505C\x6B62\x667A\x80FD\x89E3\x5BC6";
+    ::InvalidateRect(*this, NULL, FALSE);
+    return;
+  }
+  if (_unlockBusy != 0)
+    ::InterlockedExchange(&_unlockCancel, 1);
+  ::InterlockedExchange(&_unlockCancel, 0);
+  _unlockBusy = mode;
+  _inlineOk = false;
+  _inlineStatus = (mode == 1)
+      ? L"\x6B63\x5728\x67E5\x8BE2\x4E91\x7AEF\x533F\x540D\x5BC6\x7801\x5E93..."
+      : L"\x6B63\x5728\x8FD0\x884C\x672C\x5730\x9AD8\x9891\x5B57\x5178\x7834\x89E3\xFF08\x518D\x70B9\x4E00\x6B21\x53EF\x505C\x6B62\xFF09...";
+  ::InvalidateRect(*this, NULL, FALSE);
+
+  CUnlockThreadArg *arg = new CUnlockThreadArg();
+  arg->Hwnd = *this;
+  arg->Mode = mode;
+  arg->ArcPath = ArchivePath;
+  arg->CancelFlag = &_unlockCancel;
+  HANDLE h = ::CreateThread(NULL, 0, UnlockDialogWorkerProc, arg, 0, NULL);
+  if (h) ::CloseHandle(h);
+  else { delete arg; _unlockBusy = 0; }
+}
+
+void CPasswordDialog::LaunchRecoveryTool()
+{
+  wchar_t modPath[MAX_PATH];
+  modPath[0] = 0;
+  ::GetModuleFileNameW(NULL, modPath, MAX_PATH);
+  UString fmExe(modPath);
+  const int sl = fmExe.ReverseFind_PathSepar();
+  if (sl >= 0) fmExe = fmExe.Left((unsigned)(sl + 1)) + L"7zFM.exe";
+  UString cmd = L"\"";
+  cmd += fmExe;
+  cmd += L"\" --recover \"";
+  cmd += ArchivePath;
+  cmd += L"\"";
+  STARTUPINFOW si;
+  ZeroMemory(&si, sizeof(si));
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi;
+  ZeroMemory(&pi, sizeof(pi));
+  if (::CreateProcessW(fmExe, (LPWSTR)(const wchar_t *)cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+  {
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+  }
+  End(IDCANCEL);
 }
 
 bool CPasswordDialog::OnDestroy()
 {
+  ::InterlockedExchange(&_unlockCancel, 1);
   if (_editBrush) { ::DeleteObject(_editBrush); _editBrush = NULL; }
   if (_editFont) { ::DeleteObject(_editFont); _editFont = NULL; }
   return false;
@@ -105,12 +330,39 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
       return true;
     }
 
+    case kMsgUnlockDone:
+    {
+      CUnlockThreadRes *res = (CUnlockThreadRes *)lParam;
+      if (res)
+      {
+        if (_unlockBusy == res->Mode)
+          _unlockBusy = 0;
+        if (res->Found && !res->Password.IsEmpty())
+        {
+          Password = res->Password;
+          delete res;
+          End(IDOK);
+          return true;
+        }
+        if (::InterlockedCompareExchange(&_unlockCancel, 0, 0) == 0)
+        {
+          _inlineOk = false;
+          _inlineStatus = (res->Mode == 1)
+              ? L"\x4E91\x5E93\x6682\x672A\x6536\x5F55\x8BE5\x5305\x5BC6\x7801\xFF0C\x53EF\x5C1D\x8BD5\x672C\x5730\x7834\x89E3"
+              : L"\x672C\x5730\x9AD8\x9891\x5B57\x5178\x672A\x547D\x4E2D\xFF0C\x8BF7\x5C1D\x8BD5\x53F3\x4FA7\x5BC6\x7801\x6062\x590D";
+          ::InvalidateRect(*this, NULL, FALSE);
+        }
+        delete res;
+      }
+      return true;
+    }
+
     case WM_NCHITTEST:
     {
       POINT pt = { (int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam) };
       ::ScreenToClient(*this, &pt);
       const int dpi = NModernWin32::GetDpiForWnd(*this);
-      if (pt.y < NModernWin32::ScalePx(46, dpi) && HitTestBtn(pt.x, pt.y) == 0)
+      if (pt.y < NModernWin32::ScalePx(52, dpi) && HitTestBtn(pt.x, pt.y) == 0)
       {
         ::SetWindowLongPtrW(*this, DWLP_MSGRESULT, HTCAPTION);
         return true;
@@ -151,7 +403,7 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
       ::InvalidateRect(*this, NULL, FALSE);
       if (was != 0 && was == hit)
       {
-        if (hit == 1 || hit == 4) { End(IDCANCEL); return true; }
+        if (hit == 1 || hit == 8) { ::InterlockedExchange(&_unlockCancel, 1); End(IDCANCEL); return true; }
         if (hit == 2)
         {
           ReadControls();
@@ -161,13 +413,12 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
           ::InvalidateRect(*this, NULL, FALSE);
           return true;
         }
-        if (hit == 3 && !_clipPw.IsEmpty())
-        {
-          Password = _clipPw;
-          End(IDOK);
-          return true;
-        }
-        if (hit == 5) { OnOK(); return true; }
+        if (hit == 3) { ShowVaultMenu(); return true; }
+        if (hit == 4 && !_clipPw.IsEmpty()) { Password = _clipPw; End(IDOK); return true; }
+        if (hit == 5) { StartAsyncUnlock(1); return true; }
+        if (hit == 6) { StartAsyncUnlock(2); return true; }
+        if (hit == 7) { LaunchRecoveryTool(); return true; }
+        if (hit == 9) { OnOK(); return true; }
       }
       return false;
     }
@@ -196,7 +447,9 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
 
         Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
         Gdiplus::Font titleFont(&ff, (float)NModernWin32::ScalePx(14, dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::Font noteFont(&ff, (float)NModernWin32::ScalePx(11, dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font subFont(&ff, (float)NModernWin32::ScalePx(11, dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::Font cardTitle(&ff, (float)NModernWin32::ScalePx(12, dpi), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font cardSub(&ff, (float)NModernWin32::ScalePx(10, dpi), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
 
         Gdiplus::StringFormat sfLeft;
         sfLeft.SetAlignment(Gdiplus::StringAlignmentNear);
@@ -204,13 +457,30 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
         sfLeft.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
         sfLeft.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 
-        // Header: badge + title + close
-        NModernWin32::DrawBrandBadge(g, (float)pad, (float)NModernWin32::ScalePx(14, dpi), (float)NModernWin32::ScalePx(20, dpi));
+        Gdiplus::StringFormat sfCenter;
+        sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sfCenter.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        // Layer 1: Header (badge + title + archive filename + close)
+        NModernWin32::DrawBrandBadge(g, (float)pad, (float)NModernWin32::ScalePx(14, dpi), (float)NModernWin32::ScalePx(22, dpi));
         Gdiplus::SolidBrush primBr(pal.TextPrimary);
+        Gdiplus::SolidBrush mutBr(pal.TextMuted);
+        Gdiplus::SolidBrush secBr(pal.TextSecondary);
         g.DrawString(L"\x8F93\x5165\x89E3\x538B\x5BC6\x7801", -1, &titleFont,
-            Gdiplus::RectF((float)(pad + NModernWin32::ScalePx(28, dpi)), (float)NModernWin32::ScalePx(10, dpi),
-                (float)(W - pad * 2 - NModernWin32::ScalePx(60, dpi)), (float)NModernWin32::ScalePx(28, dpi)),
+            Gdiplus::RectF((float)(pad + NModernWin32::ScalePx(30, dpi)), (float)NModernWin32::ScalePx(10, dpi),
+                (float)(W - pad * 2 - NModernWin32::ScalePx(62, dpi)), (float)NModernWin32::ScalePx(22, dpi)),
             &sfLeft, &primBr);
+
+        const int sl = ArchivePath.ReverseFind_PathSepar();
+        const UString arcLeaf = (sl >= 0) ? ArchivePath.Ptr((unsigned)(sl + 1)) : ArchivePath;
+        if (!arcLeaf.IsEmpty())
+        {
+          g.DrawString(arcLeaf, -1, &subFont,
+              Gdiplus::RectF((float)(pad + NModernWin32::ScalePx(30, dpi)), (float)NModernWin32::ScalePx(32, dpi),
+                  (float)(W - pad * 2 - NModernWin32::ScalePx(62, dpi)), (float)NModernWin32::ScalePx(18, dpi)),
+              &sfLeft, &mutBr);
+        }
 
         if (_hoverBtn == 1)
         {
@@ -228,7 +498,7 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
           g.DrawLine(&cp, cx + hs, cy - hs, cx - hs, cy + hs);
         }
 
-        // Rounded input frame
+        // Layer 2: Rounded input frame + Eye + Vault dropdown
         Gdiplus::SolidBrush inpBr(pal.Surface);
         Gdiplus::Pen inpPen(pal.Accent, 1.4f);
         const float inpR = (float)NModernWin32::ScalePx(9, dpi);
@@ -237,37 +507,73 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
         NModernWin32::DrawRoundRect(g, (float)_rcInputBox.left + 0.5f, (float)_rcInputBox.top + 0.5f,
             (float)(_rcInputBox.right - _rcInputBox.left) - 1.0f, (float)(_rcInputBox.bottom - _rcInputBox.top) - 1.0f, inpR, inpPen);
 
-        // Eye toggle pill inside right of input
         NModernWin32::DrawPillButton(g, _rcEye,
             ShowPassword ? L"\x9690\x85CF" : L"\x663E\x793A",
-            pal, 0, _hoverBtn == 2, _pressedBtn == 2, (float)NModernWin32::ScalePx(11, dpi));
+            pal, 0, _hoverBtn == 2, _pressedBtn == 2, (float)NModernWin32::ScalePx(10, dpi));
+        NModernWin32::DrawPillButton(g, _rcVault,
+            L"\x25BE \x672C",
+            pal, 0, _hoverBtn == 3, _pressedBtn == 3, (float)NModernWin32::ScalePx(10, dpi));
 
-        // Optional 1-click clipboard paste chip
         if (!_clipPw.IsEmpty())
         {
-          Gdiplus::SolidBrush cbr(Gdiplus::Color(_hoverBtn == 3 ? 45 : 26, 0, 114, 245));
+          Gdiplus::SolidBrush cbr(Gdiplus::Color(_hoverBtn == 4 ? 45 : 26, 0, 114, 245));
           NModernWin32::FillRoundRect(g, (float)_rcClip.left, (float)_rcClip.top,
               (float)(_rcClip.right - _rcClip.left), (float)(_rcClip.bottom - _rcClip.top),
               (float)NModernWin32::ScalePx(7, dpi), cbr);
           UString clipTxt = L"\x7C98\x8D34\x526A\x8D34\x677F\x300C" + _clipPw + L"\x300D\x5E76\x89E3\x9501";
           Gdiplus::SolidBrush abr(pal.Accent);
-          g.DrawString(clipTxt, -1, &noteFont,
+          g.DrawString(clipTxt, -1, &subFont,
               Gdiplus::RectF((float)(_rcClip.left + NModernWin32::ScalePx(10, dpi)), (float)_rcClip.top,
                   (float)(_rcClip.right - _rcClip.left - NModernWin32::ScalePx(20, dpi)), (float)(_rcClip.bottom - _rcClip.top)),
               &sfLeft, &abr);
         }
 
-        // Subtle footer hint
-        const int noteY = _rcOk.top - NModernWin32::ScalePx(24, dpi);
-        Gdiplus::SolidBrush mutBr(pal.TextMuted);
-        g.DrawString(L"\x652F\x6301\x4E2D\x6587\x5BC6\x7801 \x00B7 \x89E3\x9501\x540E\x81EA\x52A8\x5B58\x5165\x5BC6\x7801\x672C", -1, &noteFont,
-            Gdiplus::RectF((float)pad, (float)noteY, (float)(W - pad * 2), (float)NModernWin32::ScalePx(18, dpi)),
+        // Layer 3: Divider + 3 Smart Unlock Cards (Cloud -> Local -> Recovery)
+        const int divY = _rcCloud.top - NModernWin32::ScalePx(20, dpi);
+        g.DrawString(L"\x4E0D\x77E5\x9053\x5BC6\x7801\xFF1F\x6309\x901F\x5EA6\x7531\x5FEB\x5230\x6162\x5C1D\x8BD5\x667A\x80FD\x89E3\x9501", -1, &cardSub,
+            Gdiplus::RectF((float)pad, (float)divY, (float)(W - pad * 2), (float)NModernWin32::ScalePx(16, dpi)),
             &sfLeft, &mutBr);
 
-        // Action pills
+        Gdiplus::SolidBrush accentBr(pal.Accent);
+        auto drawSmartCard = [&](const RECT &crc, const wchar_t *t, const wchar_t *s, bool hov, bool active) {
+          const float cr = (float)NModernWin32::ScalePx(9, dpi);
+          Gdiplus::SolidBrush cbr(active ? Gdiplus::Color(28, 0, 114, 245) : (hov ? pal.SurfaceHover : pal.Surface));
+          Gdiplus::Pen cpen(active ? pal.Accent : pal.Border, 1.0f);
+          NModernWin32::FillRoundRect(g, (float)crc.left, (float)crc.top,
+              (float)(crc.right - crc.left), (float)(crc.bottom - crc.top), cr, cbr);
+          NModernWin32::DrawRoundRect(g, (float)crc.left + 0.5f, (float)crc.top + 0.5f,
+              (float)(crc.right - crc.left) - 1.0f, (float)(crc.bottom - crc.top) - 1.0f, cr, cpen);
+          g.DrawString(t, -1, &cardTitle,
+              Gdiplus::RectF((float)crc.left, (float)(crc.top + NModernWin32::ScalePx(8, dpi)),
+                  (float)(crc.right - crc.left), (float)NModernWin32::ScalePx(18, dpi)),
+              &sfCenter, active ? &accentBr : &primBr);
+          g.DrawString(s, -1, &cardSub,
+              Gdiplus::RectF((float)crc.left, (float)(crc.top + NModernWin32::ScalePx(28, dpi)),
+                  (float)(crc.right - crc.left), (float)NModernWin32::ScalePx(16, dpi)),
+              &sfCenter, &mutBr);
+        };
+
+        drawSmartCard(_rcCloud,
+            _unlockBusy == 1 ? L"\x67E5\x8BE2\x4E2D..." : L"\x4E91\x7AEF\x89E3\x5BC6",
+            L"~0.2 \x79D2", _hoverBtn == 5, _unlockBusy == 1);
+        drawSmartCard(_rcLocal,
+            _unlockBusy == 2 ? L"\x505C\x6B62\x7834\x89E3" : L"\x672C\x5730\x7834\x89E3",
+            _unlockBusy == 2 ? L"\x70B9\x51FB\x4E2D\x6B62" : L"\x9AD8\x9891\x5B57\x5178", _hoverBtn == 6, _unlockBusy == 2);
+        drawSmartCard(_rcRecover,
+            L"\x5BC6\x7801\x6062\x590D",
+            L"\x63A9\x7801/\x81EA\x5B9A\x4E49", _hoverBtn == 7, false);
+
+        // Layer 4: Inline Feedback Strip + Bottom Action Pills
+        if (!_inlineStatus.IsEmpty())
+        {
+          g.DrawString(_inlineStatus, -1, &subFont,
+              Gdiplus::RectF((float)pad, (float)_rcStatus.top, (float)(_rcStatus.right - _rcStatus.left), (float)(_rcStatus.bottom - _rcStatus.top)),
+              &sfLeft, _unlockBusy != 0 ? &accentBr : &secBr);
+        }
+
         const float bFont = (float)NModernWin32::ScalePx(12, dpi);
-        NModernWin32::DrawPillButton(g, _rcCancel, L"\x53D6\x6D88", pal, 0, _hoverBtn == 4, _pressedBtn == 4, bFont);
-        NModernWin32::DrawPillButton(g, _rcOk, L"\x786E\x8BA4\x89E3\x9501", pal, 1, _hoverBtn == 5, _pressedBtn == 5, bFont);
+        NModernWin32::DrawPillButton(g, _rcCancel, L"\x53D6\x6D88", pal, 0, _hoverBtn == 8, _pressedBtn == 8, bFont);
+        NModernWin32::DrawPillButton(g, _rcOk, L"\x786E\x8BA4\x89E3\x9501", pal, 1, _hoverBtn == 9, _pressedBtn == 9, bFont);
 
         Gdiplus::Graphics screenG(hdc);
         screenG.DrawImage(&bmp, 0, 0);
@@ -305,8 +611,8 @@ bool CPasswordDialog::OnInit()
   HideItem(IDCANCEL);
 
   const int dpi = NModernWin32::GetDpiForWnd(*this);
-  const int w = NModernWin32::ScalePx(380, dpi);
-  const int h = NModernWin32::ScalePx(_clipPw.IsEmpty() ? 188 : 224, dpi);
+  const int w = NModernWin32::ScalePx(424, dpi);
+  const int h = NModernWin32::ScalePx(_clipPw.IsEmpty() ? 290 : 320, dpi);
   RECT wa = { 0, 0, 1280, 800 };
   ::SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
   const int x = wa.left + (wa.right - wa.left - w) / 2;
@@ -314,7 +620,6 @@ bool CPasswordDialog::OnInit()
   ::SetWindowPos(*this, NULL, x, y, w, h, SWP_NOZORDER | SWP_FRAMECHANGED);
   ComputeLayout(w, h, dpi);
 
-  // Strip edit border & position cleanly inside our GDI+ rounded input box
   LONG_PTR est = ::GetWindowLongPtrW(_passwordEdit, GWL_STYLE);
   est &= ~WS_BORDER;
   ::SetWindowLongPtrW(_passwordEdit, GWL_STYLE, est);
