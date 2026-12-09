@@ -3204,7 +3204,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     res += cmi.MenuIcons.Val ? L"true" : L"false";
     res += L",\"contextMenuCascaded\":";
     res += cmi.Cascaded.Val ? L"true" : L"false";
-    res += L",\"version\":\"v3.5.0\"}";
+    res += L",\"version\":\"v3.5.1\"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
   }

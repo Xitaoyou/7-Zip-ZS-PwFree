@@ -5,6 +5,7 @@
 #include <Dwmapi.h>
 #include <ObjIdl.h>
 #include <ShlObj.h>
+#include <ShObjIdl.h>
 #include <ShellAPI.h>
 #include <Shlwapi.h>
 #include <CommDlg.h>
@@ -37,6 +38,75 @@
 #ifndef SM_CXPADDEDBORDER
 #define SM_CXPADDEDBORDER 92
 #endif
+
+// Minimal Vista+ IFileOpenDialog COM interfaces (independent of _WIN32_WINNT in StdAfx.h)
+namespace {
+
+static const GUID kCLSID_FileOpenDialog =
+  { 0xDC1C5A9C, 0xE88A, 0x4DDE, { 0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7 } };
+static const GUID kIID_IFileOpenDialog =
+  { 0xD57C7288, 0xD4AD, 0x4768, { 0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60 } };
+
+static const DWORD kFOS_PICKFOLDERS      = 0x00000020;
+static const DWORD kFOS_FORCEFILESYSTEM  = 0x00000040;
+static const DWORD kFOS_ALLOWMULTISELECT = 0x00000200;
+static const DWORD kFOS_NOCHANGEDIR      = 0x00000008;
+static const DWORD kSIGDN_FILESYSPATH    = 0x80058000;
+
+struct IMinShellItem : public IUnknown
+{
+  virtual HRESULT STDMETHODCALLTYPE BindToHandler(IBindCtx *, REFGUID, REFIID, void **) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetParent(IMinShellItem **) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetDisplayName(DWORD sigdnName, LPWSTR *ppszName) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetAttributes(DWORD, DWORD *) = 0;
+  virtual HRESULT STDMETHODCALLTYPE Compare(IMinShellItem *, DWORD, int *) = 0;
+};
+
+struct IMinShellItemArray : public IUnknown
+{
+  virtual HRESULT STDMETHODCALLTYPE BindToHandler(IBindCtx *, REFGUID, REFIID, void **) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetPropertyStore(DWORD, REFIID, void **) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetPropertyDescriptionList(const void *, REFIID, void **) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetAttributes(DWORD, DWORD, DWORD *) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetCount(DWORD *pdwNumItems) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetItemAt(DWORD dwIndex, IMinShellItem **ppsi) = 0;
+  virtual HRESULT STDMETHODCALLTYPE EnumItems(void **) = 0;
+};
+
+struct IMinFileOpenDialog : public IUnknown
+{
+  // IModalWindow
+  virtual HRESULT STDMETHODCALLTYPE Show(HWND hwndOwner) = 0;
+  // IFileDialog
+  virtual HRESULT STDMETHODCALLTYPE SetFileTypes(UINT, const void *) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetFileTypeIndex(UINT) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetFileTypeIndex(UINT *) = 0;
+  virtual HRESULT STDMETHODCALLTYPE Advise(void *, DWORD *) = 0;
+  virtual HRESULT STDMETHODCALLTYPE Unadvise(DWORD) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetOptions(DWORD fos) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetOptions(DWORD *pfos) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetDefaultFolder(IMinShellItem *) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetFolder(IMinShellItem *) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetFolder(IMinShellItem **) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetCurrentSelection(IMinShellItem **) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetFileName(LPCWSTR) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetFileName(LPWSTR *) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetTitle(LPCWSTR) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetOkButtonLabel(LPCWSTR) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetFileNameLabel(LPCWSTR) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetResult(IMinShellItem **) = 0;
+  virtual HRESULT STDMETHODCALLTYPE AddPlace(IMinShellItem *, DWORD) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetDefaultExtension(LPCWSTR) = 0;
+  virtual HRESULT STDMETHODCALLTYPE Close(HRESULT) = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetClientGuid(REFGUID) = 0;
+  virtual HRESULT STDMETHODCALLTYPE ClearClientData() = 0;
+  virtual HRESULT STDMETHODCALLTYPE SetFilter(void *) = 0;
+  // IFileOpenDialog
+  virtual HRESULT STDMETHODCALLTYPE GetResults(IMinShellItemArray **ppenum) = 0;
+  virtual HRESULT STDMETHODCALLTYPE GetSelectedItems(IMinShellItemArray **ppsai) = 0;
+};
+
+} // namespace
 
 namespace NModernApp {
 
@@ -363,7 +433,8 @@ class CModernHostWindow Z7_final : public IModernEventSink
 public:
   HWND Hwnd;
   HINSTANCE HInst;
-  UString InitialPath;
+  UString InitialMode;
+  UStringVector InitialPaths;
   UString ThemeMode;
   ICoreWebView2Controller *Controller;
   ICoreWebView2 *WebView;
@@ -372,8 +443,8 @@ public:
   CModernService *Service;
   bool NavReady;
 
-  CModernHostWindow(HINSTANCE hInst, const UString &initPath)
-    : Hwnd(NULL), HInst(hInst), InitialPath(initPath), ThemeMode(ReadInitialThemeMode()),
+  CModernHostWindow(HINSTANCE hInst, const UString &initMode, const UStringVector &initPaths)
+    : Hwnd(NULL), HInst(hInst), InitialMode(initMode), InitialPaths(initPaths), ThemeMode(ReadInitialThemeMode()),
       Controller(NULL), WebView(NULL), Service(NULL), NavReady(false)
   {
     ::InitializeCriticalSection(&IconCs);
@@ -623,13 +694,36 @@ public:
     }
     if (method == L"app.ping")
     {
-      PostRpcReply(id, true, L"{\"version\":\"v3.5.0\"}");
+      PostRpcReply(id, true, L"{\"version\":\"v3.5.1\"}");
+      return;
+    }
+    if (method == L"app.takeInitialLaunch")
+    {
+      UString mode = InitialMode.IsEmpty() ? UString(L"auto") : InitialMode;
+      UStringVector paths = InitialPaths;
+      InitialMode.Empty();
+      InitialPaths.Clear();
+      UString res = L"{\"mode\":";
+      NModernJson::AppendEscapedW(res, mode);
+      res += L",\"paths\":[";
+      for (unsigned i = 0; i < paths.Size(); i++)
+      {
+        if (i > 0) res += L",";
+        NModernJson::AppendEscapedW(res, paths[i]);
+      }
+      res += L"]}";
+      PostRpcReply(id, true, res);
       return;
     }
     if (method == L"app.takeInitialPath")
     {
-      UString p = InitialPath;
-      InitialPath.Empty();
+      UString p;
+      if (!InitialPaths.IsEmpty())
+      {
+        p = InitialPaths[0];
+        InitialPaths.Clear();
+      }
+      InitialMode.Empty();
       UString res = L"{\"path\":";
       if (!p.IsEmpty())
         NModernJson::AppendEscapedW(res, p);
@@ -665,29 +759,71 @@ public:
       return;
     }
 
-    if (method == L"dialog.selectFolder")
+    if (method == L"dialog.selectFolder" || method == L"dialog.openFolders")
     {
-      BROWSEINFOW bi;
-      ZeroMemory(&bi, sizeof(bi));
-      bi.hwndOwner = Hwnd;
-      bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-      LPITEMIDLIST pidl = ::SHBrowseForFolderW(&bi);
-      if (pidl)
+      const bool multi = (method == L"dialog.openFolders");
+      UStringVector picked;
+      IMinFileOpenDialog *pDlg = NULL;
+      if (SUCCEEDED(::CoCreateInstance(kCLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, kIID_IFileOpenDialog, (void **)&pDlg)) && pDlg)
       {
-        wchar_t pathBuf[MAX_PATH * 2];
-        pathBuf[0] = 0;
-        const BOOL ok = ::SHGetPathFromIDListW(pidl, pathBuf);
-        ::CoTaskMemFree(pidl);
-        if (ok && pathBuf[0])
+        DWORD opts = 0;
+        if (SUCCEEDED(pDlg->GetOptions(&opts)))
         {
-          UString res = L"{\"path\":";
-          NModernJson::AppendEscapedW(res, pathBuf);
-          res += L"}";
-          PostRpcReply(id, true, res);
-          return;
+          opts |= kFOS_PICKFOLDERS | kFOS_FORCEFILESYSTEM | kFOS_NOCHANGEDIR;
+          if (multi)
+            opts |= kFOS_ALLOWMULTISELECT;
+          pDlg->SetOptions(opts);
         }
+        if (SUCCEEDED(pDlg->Show(Hwnd)))
+        {
+          IMinShellItemArray *pItems = NULL;
+          if (SUCCEEDED(pDlg->GetResults(&pItems)) && pItems)
+          {
+            DWORD count = 0;
+            if (SUCCEEDED(pItems->GetCount(&count)))
+            {
+              for (DWORD i = 0; i < count; i++)
+              {
+                IMinShellItem *pItem = NULL;
+                if (SUCCEEDED(pItems->GetItemAt(i, &pItem)) && pItem)
+                {
+                  LPWSTR pszPath = NULL;
+                  if (SUCCEEDED(pItem->GetDisplayName(kSIGDN_FILESYSPATH, &pszPath)) && pszPath)
+                  {
+                    if (pszPath[0])
+                      picked.Add(pszPath);
+                    ::CoTaskMemFree(pszPath);
+                  }
+                  pItem->Release();
+                }
+              }
+            }
+            pItems->Release();
+          }
+        }
+        pDlg->Release();
       }
-      PostRpcReply(id, true, L"{\"path\":null}");
+      if (multi)
+      {
+        UString res = L"{\"paths\":[";
+        for (unsigned i = 0; i < picked.Size(); i++)
+        {
+          if (i > 0) res += L",";
+          NModernJson::AppendEscapedW(res, picked[i]);
+        }
+        res += L"]}";
+        PostRpcReply(id, true, res);
+      }
+      else
+      {
+        UString res = L"{\"path\":";
+        if (!picked.IsEmpty())
+          NModernJson::AppendEscapedW(res, picked[0]);
+        else
+          res += L"null";
+        res += L"}";
+        PostRpcReply(id, true, res);
+      }
       return;
     }
 
@@ -991,16 +1127,26 @@ public:
         if (cds && cds->dwData == kCopyDataOpenPath && cds->lpData && cds->cbData >= sizeof(wchar_t))
         {
           const wchar_t *p = (const wchar_t *)cds->lpData;
-          if (!NavReady)
+          if (p[0] == L'{')
           {
-            InitialPath = p;
+            if (NavReady)
+              PostEvent(L"app.launchRequest", UString(p));
           }
           else
           {
-            UString payload = L"{\"paths\":[";
-            NModernJson::AppendEscapedW(payload, p);
-            payload += L"]}";
-            PostEvent(L"app.filesDropped", payload);
+            if (!NavReady)
+            {
+              InitialMode = L"auto";
+              InitialPaths.Clear();
+              InitialPaths.Add(p);
+            }
+            else
+            {
+              UString payload = L"{\"paths\":[";
+              NModernJson::AppendEscapedW(payload, p);
+              payload += L"]}";
+              PostEvent(L"app.filesDropped", payload);
+            }
           }
           if (::IsIconic(Hwnd))
             ::ShowWindow(Hwnd, SW_RESTORE);
@@ -1076,17 +1222,26 @@ public:
 
 } // namespace
 
-int RunModernApp(HINSTANCE hInstance, const UString &initialPath, int nCmdShow)
+int RunModernApp(HINSTANCE hInstance, const UString &initialMode, const UStringVector &initialPaths, int nCmdShow)
 {
   HWND existing = ::FindWindowW(kWndClass, NULL);
   if (existing)
   {
-    if (!initialPath.IsEmpty())
+    if (!initialPaths.IsEmpty())
     {
+      UString payload = L"{\"mode\":";
+      NModernJson::AppendEscapedW(payload, initialMode.IsEmpty() ? UString(L"auto") : initialMode);
+      payload += L",\"paths\":[";
+      for (unsigned i = 0; i < initialPaths.Size(); i++)
+      {
+        if (i > 0) payload += L",";
+        NModernJson::AppendEscapedW(payload, initialPaths[i]);
+      }
+      payload += L"]}";
       COPYDATASTRUCT cds;
       cds.dwData = kCopyDataOpenPath;
-      cds.cbData = (DWORD)((initialPath.Len() + 1) * sizeof(wchar_t));
-      cds.lpData = (PVOID)(const wchar_t *)initialPath;
+      cds.cbData = (DWORD)((payload.Len() + 1) * sizeof(wchar_t));
+      cds.lpData = (PVOID)(const wchar_t *)payload;
       ::SendMessageW(existing, WM_COPYDATA, 0, (LPARAM)&cds);
     }
     else
@@ -1113,7 +1268,7 @@ int RunModernApp(HINSTANCE hInstance, const UString &initialPath, int nCmdShow)
   wc.lpszClassName = kWndClass;
   ::RegisterClassExW(&wc);
 
-  CModernHostWindow host(hInstance, initialPath);
+  CModernHostWindow host(hInstance, initialMode, initialPaths);
 
   UINT dpi = 96;
   {
@@ -1165,6 +1320,14 @@ int RunModernApp(HINSTANCE hInstance, const UString &initialPath, int nCmdShow)
   if (gdipToken)
     Gdiplus::GdiplusShutdown(gdipToken);
   return (int)msg.wParam;
+}
+
+int RunModernApp(HINSTANCE hInstance, const UString &initialPath, int nCmdShow)
+{
+  UStringVector paths;
+  if (!initialPath.IsEmpty())
+    paths.Add(initialPath);
+  return RunModernApp(hInstance, UString(L"auto"), paths, nCmdShow);
 }
 
 } // namespace NModernApp

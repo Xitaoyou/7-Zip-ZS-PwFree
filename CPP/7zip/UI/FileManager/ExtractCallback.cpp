@@ -28,6 +28,8 @@
 
 #ifdef Z7_PWFREE
 #include "../Common/PwFree/PwFree.h"
+#include "../Common/PwFree/PwFreeVault.h"
+#include "../Common/PwFree/PwFreeCommunity.h"
 #endif
 
 #include "LangUtils.h"
@@ -382,6 +384,14 @@ Z7_COM7F_IMF(CExtractCallbackImp::SetOperationResult(Int32 opRes, Int32 encrypte
   switch (opRes)
   {
     case NArchive::NExtract::NOperationResult::kOK:
+      #ifdef Z7_PWFREE
+      if (PasswordEnteredManually && !Password.IsEmpty() && !_currentArchivePath.IsEmpty())
+      {
+        PasswordEnteredManually = false;
+        NPwFree::Vault_Add(Password, UString());
+        NPwFree::Community_ContributeAsync(us2fs(_currentArchivePath), Password);
+      }
+      #endif
       break;
     default:
     {
@@ -421,6 +431,7 @@ HRESULT CExtractCallbackImp::BeforeOpen(const wchar_t *name, bool /* testMode */
 {
   _currentArchivePath = name;
   _needWriteArchivePath = true;
+  PasswordEnteredManually = false;
   #ifndef Z7_SFX
   RINOK(ProgressDialog->Sync.CheckStop())
   ProgressDialog->Sync.Set_TitleFileName(name);
@@ -716,6 +727,7 @@ Z7_COM7F_IMF(CExtractCallbackImp::CryptoGetTextPassword(BSTR *password))
       return E_ABORT;
     Password = dialog.Password;
     PasswordIsDefined = true;
+    PasswordEnteredManually = !Password.IsEmpty();
     #ifndef Z7_SFX
     if (dialog.ShowPassword != showPassword)
       NExtract::Save_ShowPassword(dialog.ShowPassword);

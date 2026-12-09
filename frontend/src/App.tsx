@@ -59,6 +59,11 @@ export default function App() {
   const [view, setView] = useState<ViewMode>('home')
   const [showSettings, setShowSettings] = useState(false)
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>('general')
+  const [settingsToolPath, setSettingsToolPath] = useState('')
+  const [failedArcPath, setFailedArcPath] = useState('')
+  const [showArcTip, setShowArcTip] = useState<boolean>(() => {
+    try { return localStorage.getItem('unlockzip_tip_archive_v1') !== '1' } catch { return false }
+  })
   const [theme, setTheme] = useState<'system' | 'light' | 'dark'>('system')
   const [isDark, setIsDark] = useState(false)
   const [dragActive, setDragActive] = useState(false)
@@ -167,6 +172,7 @@ export default function App() {
 
   const openArchive = useCallback(async (path: string, password = '', codepage = 'auto', saveToVault = false, optOutContrib = false) => {
     setArcErr('')
+    setFailedArcPath('')
     setNeedPwPath(null)
     setExtractPwPrompt(null)
     if (!password) setPwInput('')
@@ -203,20 +209,42 @@ export default function App() {
       })
     } catch (e) {
       setArcErr(e instanceof Error ? e.message : '无法打开压缩包')
+      setFailedArcPath(path)
     }
   }, [loadVault])
 
   const startCompressFromPaths = useCallback((paths: string[]) => {
-    if (!paths.length) return
-    setCompInputs(paths)
-    const first = paths[0]
-    const dot = first.lastIndexOf('.')
-    const slash = Math.max(first.lastIndexOf('\\'), first.lastIndexOf('/'))
-    const base = dot > slash ? first.slice(0, dot) : first
-    setCompOutPath(`${base}.${compFormat}`)
+    const uniq = Array.from(new Set(paths.filter(Boolean)))
+    setCompInputs(uniq)
+    if (uniq.length > 0) {
+      const first = uniq[0]
+      const dot = first.lastIndexOf('.')
+      const slash = Math.max(first.lastIndexOf('\\'), first.lastIndexOf('/'))
+      const base = dot > slash ? first.slice(0, dot) : first
+      setCompOutPath(`${base}.${compFormat}`)
+    } else {
+      setCompOutPath('')
+    }
     setView('compress')
     loadVault()
   }, [compFormat, loadVault])
+
+  const appendCompressPaths = useCallback((newPaths: string[]) => {
+    const valid = newPaths.filter(Boolean)
+    if (!valid.length) return
+    setCompInputs((prev) => {
+      const merged = Array.from(new Set([...prev, ...valid]))
+      setCompOutPath((curOut) => {
+        if (curOut.trim()) return curOut
+        const first = merged[0]
+        const dot = first.lastIndexOf('.')
+        const slash = Math.max(first.lastIndexOf('\\'), first.lastIndexOf('/'))
+        const base = dot > slash ? first.slice(0, dot) : first
+        return `${base}.${compFormat}`
+      })
+      return merged
+    })
+  }, [compFormat])
 
   const handleIncomingPaths = useCallback(async (paths: string[]) => {
     if (!paths?.length) return
@@ -235,21 +263,47 @@ export default function App() {
     }
   }, [openArchive, startCompressFromPaths])
 
+  const dispatchLaunch = useCallback(async (mode: string, paths: string[]) => {
+    if (!paths.length) return
+    if (mode === 'compress') {
+      startCompressFromPaths(paths)
+    } else if (mode === 'extract-to') {
+      const pick = await ipcCall<{ path: string | null }>('dialog.selectFolder').catch(() => ({ path: null }))
+      if (pick.path) {
+        setProgress({ taskId: 'extto', phase: 'extract', percent: 0, currentFile: '正在解压到指定位置...', done: false })
+        await ipcCall('archive.batchExtract', {
+          taskId: 'extto',
+          paths,
+          outDir: pick.path,
+          toSubfolder: paths.length > 1,
+          deleteAfter: false,
+          openFolder: true,
+          motw: true,
+        }).catch(() => {})
+      } else {
+        handleIncomingPaths(paths)
+      }
+    } else {
+      handleIncomingPaths(paths)
+    }
+  }, [handleIncomingPaths, startCompressFromPaths])
+
   useEffect(() => {
     ipcCall<AppSettings>('settings.get')
       .then(applySettings)
       .catch(() => {})
-    const offDrop = ipcOn<{ paths: string[] }>('app.filesDropped', (p) => {
-      setDragActive(false)
-      if (p?.paths?.length) handleIncomingPaths(p.paths)
-    })
     const offProg = ipcOn<ProgressEvent>('task.progress', (ev) => {
       setProgress(ev)
     })
-    ipcCall<{ path: string | null }>('app.takeInitialPath')
+    const offLaunch = ipcOn<{ mode?: string; paths?: string[] }>('app.launchRequest', (req) => {
+      if (req?.paths?.length) dispatchLaunch(req.mode || 'auto', req.paths)
+    })
+    ipcCall<{ mode?: string; paths?: string[] }>('app.takeInitialLaunch')
       .then((r) => {
-        if (r?.path) {
-          handleIncomingPaths([r.path])
+        const paths = r?.paths || []
+        const mode = r?.mode || 'auto'
+        if (paths.length > 0) {
+          dispatchLaunch(mode, paths)
         } else {
           try {
             if (localStorage.getItem('unlockzip_ftue_done') !== '1') {
@@ -260,10 +314,25 @@ export default function App() {
       })
       .catch(() => {})
     return () => {
-      offDrop()
       offProg()
+      offLaunch()
     }
-  }, [applySettings, handleIncomingPaths])
+  }, [applySettings, dispatchLaunch])
+
+  useEffect(() => {
+    const offDrop = ipcOn<{ paths: string[] }>('app.filesDropped', (p) => {
+      setDragActive(false)
+      if (!p?.paths?.length) return
+      if (view === 'compress') {
+        appendCompressPaths(p.paths)
+      } else {
+        handleIncomingPaths(p.paths)
+      }
+    })
+    return () => {
+      offDrop()
+    }
+  }, [view, appendCompressPaths, handleIncomingPaths])
 
   // Follow OS theme changes when set to 'system'
   useEffect(() => {
@@ -436,7 +505,6 @@ export default function App() {
   }
 
   const crumbs = arcDir ? arcDir.split('/').filter(Boolean) : []
-  const firstInputName = compInputs[0]?.split(/[\\/]/).pop() || ''
 
   return (
     <div
@@ -525,6 +593,15 @@ export default function App() {
 
         <div className="flex shrink-0 items-center gap-0.5">
           <button
+            onClick={() => { setCmdQuery(''); setShowCmdPalette(true) }}
+            title="全局命令面板 (Ctrl+K)"
+            className="mr-1 hidden items-center gap-1 rounded-lg border border-black/[0.08] bg-black/[0.03] px-2 py-1 text-[10px] font-medium text-neutral-500 transition hover:border-blue-500/40 hover:text-blue-600 sm:inline-flex dark:border-white/[0.09] dark:bg-white/[0.04] dark:text-neutral-400 dark:hover:text-blue-400"
+          >
+            <Search className="h-3 w-3" />
+            <span>命令</span>
+            <kbd className="rounded bg-black/[0.06] px-1 py-0.2 font-mono text-[9px] dark:bg-white/[0.08]">Ctrl+K</kbd>
+          </button>
+          <button
             onClick={toggleLightDark}
             title={isDark ? '切换到浅色模式' : '切换到深色模式'}
             className="flex h-7 w-7 items-center justify-center rounded-lg text-neutral-500 transition hover:bg-black/[0.05] dark:text-neutral-400 dark:hover:bg-white/[0.08]"
@@ -581,9 +658,25 @@ export default function App() {
               拖入文件压缩，或拖入压缩包打开
             </h1>
             <p className="mt-1.5 text-xs text-neutral-400 dark:text-neutral-500">
-              ZIP · 7Z · RAR · TAR · ZSTD · 自动解密 · 膨胀压缩
+              ZIP · 7Z · RAR · ZSTD · 自动解密 · 支持多包批量解压 · 膨胀压缩
             </p>
-            {arcErr && <p className="mt-2.5 text-xs font-medium text-red-500">{arcErr}</p>}
+            {arcErr && (
+              <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2 text-xs font-medium text-red-500">
+                <span>{arcErr}</span>
+                {failedArcPath && /\.zip$/i.test(failedArcPath) && (
+                  <button
+                    onClick={() => {
+                      setSettingsToolPath(failedArcPath)
+                      setSettingsTab('tools')
+                      setShowSettings(true)
+                    }}
+                    className="rounded-lg bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-700 transition hover:bg-amber-500/25 dark:text-amber-300"
+                  >
+                    压缩包损坏？尝试一键修复 →
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
               <button
@@ -597,16 +690,41 @@ export default function App() {
                 打开压缩包
               </button>
               <button
-                onClick={async () => {
-                  const res = await ipcCall<{ paths: string[] }>('dialog.openFiles')
-                  if (res.paths?.length) startCompressFromPaths(res.paths)
-                }}
+                onClick={() => startCompressFromPaths([])}
                 className="inline-flex items-center gap-2 rounded-xl bg-black/[0.045] px-5 py-2.5 text-[13px] font-medium text-neutral-700 transition hover:bg-black/[0.08] active:scale-[0.98] dark:bg-white/[0.07] dark:text-neutral-200 dark:hover:bg-white/[0.12]"
               >
                 <PackagePlus className="h-4 w-4" />
                 新建压缩包
               </button>
             </div>
+          </div>
+
+          {/* Subtle discoverability bar for advanced tools */}
+          <div className="mt-4 flex w-full max-w-2xl flex-wrap items-center justify-center gap-1.5 text-[11px] text-neutral-500 dark:text-neutral-400">
+            <button
+              onClick={() => { setSettingsToolPath(''); setSettingsTab('tools'); setShowSettings(true) }}
+              className="rounded-full bg-black/[0.035] px-2.5 py-1 transition hover:bg-blue-500/10 hover:text-blue-600 dark:bg-white/[0.05] dark:hover:text-blue-400"
+            >
+              忘记密码恢复
+            </button>
+            <button
+              onClick={() => { setSettingsToolPath(''); setSettingsTab('tools'); setShowSettings(true) }}
+              className="rounded-full bg-black/[0.035] px-2.5 py-1 transition hover:bg-blue-500/10 hover:text-blue-600 dark:bg-white/[0.05] dark:hover:text-blue-400"
+            >
+              损坏 ZIP 修复
+            </button>
+            <button
+              onClick={() => { setSettingsToolPath(''); setSettingsTab('tools'); setShowSettings(true) }}
+              className="rounded-full bg-black/[0.035] px-2.5 py-1 transition hover:bg-blue-500/10 hover:text-blue-600 dark:bg-white/[0.05] dark:hover:text-blue-400"
+            >
+              哈希校验
+            </button>
+            <button
+              onClick={() => { setSettingsToolPath(''); setSettingsTab('context'); setShowSettings(true) }}
+              className="rounded-full bg-black/[0.035] px-2.5 py-1 transition hover:bg-blue-500/10 hover:text-blue-600 dark:bg-white/[0.05] dark:hover:text-blue-400"
+            >
+              Win11 一级右键
+            </button>
           </div>
 
           {recentPaths.length > 0 && (
@@ -676,14 +794,19 @@ export default function App() {
                   </label>
                   {communityUploadEnabled && (
                     <div>
-                      <button
-                        type="button"
-                        onClick={() => setShowPwModalAdv(!showPwModalAdv)}
-                        className="inline-flex items-center gap-0.5 text-[11px] text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-300"
-                      >
-                        高级
-                        {showPwModalAdv ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-                      </button>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-neutral-400">
+                          {skipContribute ? '本次不共享密码' : '解锁后将匿名共享指纹密码'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowPwModalAdv(!showPwModalAdv)}
+                          className="inline-flex items-center gap-0.5 text-[11px] text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-300"
+                        >
+                          高级
+                          {showPwModalAdv ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                        </button>
+                      </div>
                       {showPwModalAdv && (
                         <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
                           <input type="checkbox" checked={skipContribute} onChange={(e) => setSkipContribute(e.target.checked)} className="accent-blue-600" />
@@ -692,6 +815,17 @@ export default function App() {
                       )}
                     </div>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsToolPath(needPwPath)
+                      setSettingsTab('tools')
+                      setShowSettings(true)
+                    }}
+                    className="block pt-0.5 text-[11px] text-blue-600 hover:underline dark:text-blue-400"
+                  >
+                    忘记密码？试试多线程密码恢复 →
+                  </button>
                 </div>
                 <div className="mt-4 flex justify-end gap-2">
                   <button
@@ -783,9 +917,11 @@ export default function App() {
                   </label>
                   <button
                     onClick={() => setExtAdvanced(!extAdvanced)}
-                    className="inline-flex items-center gap-0.5 rounded-lg px-2 py-1 text-[11px] hover:bg-black/[0.04] hover:text-blue-600 dark:hover:bg-white/[0.07]"
+                    title="展开覆盖策略、路径模式、MOTW 与 Windows Defender 扫描"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] hover:bg-black/[0.04] hover:text-blue-600 dark:hover:bg-white/[0.07]"
                   >
-                    高级
+                    <span>高级</span>
+                    <span className="hidden text-[10px] text-neutral-400 lg:inline">· 扫描/MOTW</span>
                     {extAdvanced ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
                   </button>
                   {arcInfo.pwSource && (
@@ -870,6 +1006,20 @@ export default function App() {
                   >
                     <ShieldAlert className="h-3 w-3" />
                     {scanning ? '扫描中...' : 'Defender 安全扫描'}
+                  </button>
+                </div>
+              )}
+
+              {showArcTip && (
+                <div className="flex items-center justify-between gap-2 border-b border-blue-500/15 bg-blue-500/[0.05] px-5 py-1.5 text-[11px] text-blue-700 dark:text-blue-300">
+                  <span>
+                    小技巧：单击图片/文本可右侧即时预览 · 悬停右侧手柄可直接拖出解压 · 点「高级」可一键 Defender 安全扫描
+                  </span>
+                  <button
+                    onClick={() => { localStorage.setItem('unlockzip_tip_archive_v1', '1'); setShowArcTip(false) }}
+                    className="shrink-0 rounded-md px-2 py-0.5 font-medium hover:bg-blue-500/15"
+                  >
+                    知道了
                   </button>
                 </div>
               )}
@@ -1064,10 +1214,63 @@ export default function App() {
         <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-6">
           <div className="w-full max-w-xl rounded-2xl bg-white p-6 shadow-[0_2px_12px_rgba(0,0,0,0.03)] ring-1 ring-black/[0.06] dark:bg-[#1B1B20] dark:shadow-none dark:ring-white/[0.08]">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-[15px] font-semibold">新建压缩包</h2>
-              <span className="max-w-64 truncate rounded-full bg-black/[0.04] px-2.5 py-0.5 text-[11px] text-neutral-500 dark:bg-white/[0.06] dark:text-neutral-400">
-                {compInputs.length === 1 ? firstInputName : `${firstInputName} 等 ${compInputs.length} 项`}
-              </span>
+              <h2 className="text-[15px] font-semibold">
+                新建压缩包
+                {compInputs.length > 0 && (
+                  <span className="ml-2 text-xs font-normal text-neutral-400">已选 {compInputs.length} 项</span>
+                )}
+              </h2>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await ipcCall<{ paths: string[] }>('dialog.openFiles')
+                    if (res.paths?.length) appendCompressPaths(res.paths)
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-black/[0.05] px-2.5 py-1 text-[11px] font-medium text-neutral-700 transition hover:bg-blue-500/12 hover:text-blue-600 dark:bg-white/[0.07] dark:text-neutral-200 dark:hover:text-blue-400"
+                >
+                  <Plus className="h-3 w-3" />
+                  添加文件
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await ipcCall<{ paths: string[] }>('dialog.openFolders')
+                    if (res.paths?.length) appendCompressPaths(res.paths)
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-black/[0.05] px-2.5 py-1 text-[11px] font-medium text-neutral-700 transition hover:bg-blue-500/12 hover:text-blue-600 dark:bg-white/[0.07] dark:text-neutral-200 dark:hover:text-blue-400"
+                >
+                  <FolderOpen className="h-3 w-3" />
+                  添加文件夹
+                </button>
+              </div>
+            </div>
+
+            {/* Selected files & folders list (supports mixed drag-and-drop append) */}
+            <div className="mt-3 max-h-28 overflow-y-auto rounded-xl border border-black/[0.06] bg-black/[0.02] p-2 dark:border-white/[0.07] dark:bg-white/[0.03]">
+              {compInputs.length === 0 ? (
+                <div className="py-3 text-center text-[11px] text-neutral-400">
+                  点击上方「添加文件 / 添加文件夹」，或直接拖入任意文件与文件夹（支持混合追加）
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  {compInputs.map((p) => (
+                    <div key={p} title={p} className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-xs hover:bg-black/[0.04] dark:hover:bg-white/[0.05]">
+                      <span className="min-w-0 flex-1 truncate text-neutral-700 dark:text-neutral-200">
+                        {p.split(/[\\/]/).pop() || p}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setCompInputs((prev) => prev.filter((x) => x !== p))}
+                        title="移除"
+                        className="shrink-0 rounded p-0.5 text-neutral-400 hover:bg-red-500/10 hover:text-red-500"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Scenario-based 1-click compression presets */}
@@ -1185,9 +1388,10 @@ export default function App() {
                 </label>
                 <button
                   onClick={() => setCompAdvanced(!compAdvanced)}
-                  className="inline-flex items-center gap-0.5 font-medium text-neutral-500 transition hover:text-blue-600 dark:text-neutral-400 dark:hover:text-blue-400"
+                  className="inline-flex items-center gap-1 font-medium text-neutral-500 transition hover:text-blue-600 dark:text-neutral-400 dark:hover:text-blue-400"
                 >
-                  高级选项
+                  <span>高级选项</span>
+                  <span className="text-[10px] font-normal text-neutral-400">含膨胀 · 分卷 · 加密文件名 · SFX</span>
                   {compAdvanced ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                 </button>
               </div>
@@ -1403,8 +1607,9 @@ export default function App() {
               )}
 
               <button
+                disabled={compInputs.length === 0 || !compOutPath.trim()}
                 onClick={triggerCompress}
-                className="w-full rounded-xl bg-blue-600 py-2.5 text-[13px] font-medium text-white transition hover:bg-blue-700 active:scale-[0.99]"
+                className="w-full rounded-xl bg-blue-600 py-2.5 text-[13px] font-medium text-white transition hover:bg-blue-700 active:scale-[0.99] disabled:opacity-45"
               >
                 {compLevel >= 1002 ? '生成膨胀压缩包' : '开始压缩'}
               </button>
@@ -1480,14 +1685,19 @@ export default function App() {
               </label>
               {communityUploadEnabled && (
                 <div>
-                  <button
-                    type="button"
-                    onClick={() => setShowPwModalAdv(!showPwModalAdv)}
-                    className="inline-flex items-center gap-0.5 text-[11px] text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-300"
-                  >
-                    高级
-                    {showPwModalAdv ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-                  </button>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] text-neutral-400">
+                      {skipContribute ? '本次不共享密码' : '解锁后将匿名共享指纹密码'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowPwModalAdv(!showPwModalAdv)}
+                      className="inline-flex items-center gap-0.5 text-[11px] text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-300"
+                    >
+                      高级
+                      {showPwModalAdv ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                    </button>
+                  </div>
                   {showPwModalAdv && (
                     <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
                       <input type="checkbox" checked={skipContribute} onChange={(e) => setSkipContribute(e.target.checked)} className="accent-blue-600" />
@@ -1495,6 +1705,20 @@ export default function App() {
                     </label>
                   )}
                 </div>
+              )}
+              {arcInfo?.path && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExtractPwPrompt(null)
+                    setSettingsToolPath(arcInfo.path)
+                    setSettingsTab('tools')
+                    setShowSettings(true)
+                  }}
+                  className="block pt-0.5 text-[11px] text-blue-600 hover:underline dark:text-blue-400"
+                >
+                  忘记密码？试试多线程密码恢复 →
+                </button>
               )}
             </div>
             <div className="mt-4 flex justify-end gap-2">
@@ -1571,7 +1795,7 @@ export default function App() {
       {showCmdPalette && (() => {
         const actions = [
           { label: '打开压缩包...', kw: 'open archive', run: async () => { const r = await ipcCall<{ path: string | null }>('dialog.openArchive'); if (r.path) openArchive(r.path) } },
-          { label: '新建压缩包...', kw: 'new compress', run: async () => { const r = await ipcCall<{ paths: string[] }>('dialog.openFiles'); if (r.paths?.length) startCompressFromPaths(r.paths) } },
+          { label: '新建压缩包（添加文件 / 文件夹）...', kw: 'new compress folder', run: () => startCompressFromPaths([]) },
           { label: isDark ? '切换到浅色主题' : '切换到深色主题', kw: 'theme dark light', run: () => toggleLightDark() },
           { label: '文件关联与彩色分格式图标', kw: 'assoc default icon', run: () => { setSettingsTab('assoc'); setShowSettings(true) } },
           { label: '管理常用密码本', kw: 'vault password', run: () => { setSettingsTab('vault'); setShowSettings(true) } },
@@ -1674,6 +1898,9 @@ export default function App() {
                 <p className="text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
                   注册后无需点击“显示更多选项”，直接在 Win11 右键一级菜单中使用 UnlockZip（随时可在设置中卸载）。
                 </p>
+                <p className="text-[11px] leading-relaxed text-neutral-400">
+                  提示：已默认开启匿名指纹密码共享（绝不上传文件内容，可随时在「智能解密 → 高级设置」关闭）。
+                </p>
                 <button
                   onClick={async () => {
                     await ipcCall('win11menu.register').catch(() => {})
@@ -1697,7 +1924,12 @@ export default function App() {
       )}
 
       {showSettings && (
-        <SettingsModal initialTab={settingsTab} onClose={() => setShowSettings(false)} onSettingsChanged={applySettings} />
+        <SettingsModal
+          initialTab={settingsTab}
+          initialToolPath={settingsToolPath}
+          onClose={() => { setShowSettings(false); setSettingsToolPath('') }}
+          onSettingsChanged={applySettings}
+        />
       )}
     </div>
   )

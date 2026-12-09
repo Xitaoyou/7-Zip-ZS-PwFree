@@ -28,7 +28,7 @@ CSettings::CSettings():
     UseLocalDict(true),
     ShowSource(true),
     AllowHttpFallback(false),
-    CommunityUpload(false),
+    CommunityUpload(true),
     CloudBudgetMs(3000),
     DictBudgetMs(120000),
     // Off by default: a digits walk is only worth its time on a short numeric

@@ -10,13 +10,14 @@ export type SettingsTabKey = 'general' | 'assoc' | 'vault' | 'context' | 'pwfree
 
 interface Props {
   initialTab?: SettingsTabKey
+  initialToolPath?: string
   onClose: () => void
   onSettingsChanged: (cfg: AppSettings) => void
 }
 
 type TabKey = SettingsTabKey
 
-export function SettingsModal({ initialTab = 'general', onClose, onSettingsChanged }: Props) {
+export function SettingsModal({ initialTab = 'general', initialToolPath = '', onClose, onSettingsChanged }: Props) {
   const [tab, setTab] = useState<TabKey>(initialTab)
   const [cfg, setCfg] = useState<AppSettings | null>(null)
   const [updStatus, setUpdStatus] = useState<string>('')
@@ -53,7 +54,7 @@ export function SettingsModal({ initialTab = 'general', onClose, onSettingsChang
   const [hashCompare, setHashCompare] = useState('')
   const [benchOut, setBenchOut] = useState('')
   const [benchBusy, setBenchBusy] = useState(false)
-  const [recPath, setRecPath] = useState('')
+  const [recPath, setRecPath] = useState(initialToolPath)
   const [recMode, setRecMode] = useState<'digits' | 'dict'>('digits')
   const [recMin, setRecMin] = useState(1)
   const [recMax, setRecMax] = useState(6)
@@ -529,6 +530,10 @@ export function SettingsModal({ initialTab = 'general', onClose, onSettingsChang
                           className="h-4 w-4 shrink-0 accent-blue-600"
                         />
                       </label>
+                      <div className="rounded-lg bg-black/[0.03] px-2.5 py-2 text-[11px] leading-relaxed text-neutral-500 dark:bg-white/[0.04] dark:text-neutral-400">
+                        <div>• <strong>右键压缩包</strong>：智能解压（自动防炸弹）/ 解压到指定位置 / 用 UnlockZip 打开 / 预览内容</div>
+                        <div>• <strong>右键文件或文件夹</strong>：添加到 .zip / 添加到 .7z / 添加到压缩包（现代工作台）</div>
+                      </div>
                     </div>
 
                     {/* Win11 Modern Top-Level Context Menu (Sparse Package) */}
@@ -867,36 +872,63 @@ export function SettingsModal({ initialTab = 'general', onClose, onSettingsChang
 
                     {/* Broken ZIP Repair Tool */}
                     <div className="space-y-2 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <div>
                           <div className="text-xs font-semibold">损坏 ZIP 抢救修复</div>
                           <div className="text-[11px] text-neutral-400">扫描重构损坏/下载中断的 ZIP 中央目录并导出新包</div>
                         </div>
-                        <button
-                          disabled={repairBusy}
-                          onClick={async () => {
-                            const pick = await ipcCall<{ path: string | null }>('dialog.openArchive')
-                            if (!pick.path) return
-                            setRepairBusy(true)
-                            setRepairMsg('正在扫描重构 ZIP 结构...')
-                            try {
-                              const r = await ipcCall<{ ok: boolean; recoveredFiles: number; outPath: string }>('tools.repairZip', { path: pick.path })
-                              if (r.ok) {
-                                setRepairMsg(`抢救成功！共恢复 ${r.recoveredFiles} 个条目 → ${r.outPath}`)
-                                ipcCall('shell.openPath', { path: r.outPath }).catch(() => {})
-                              } else {
-                                setRepairMsg('未找到可抢救的完整 ZIP 条目')
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {initialToolPath && /\.zip$/i.test(initialToolPath) && (
+                            <button
+                              disabled={repairBusy}
+                              onClick={async () => {
+                                setRepairBusy(true)
+                                setRepairMsg('正在扫描重构当前 ZIP 结构...')
+                                try {
+                                  const r = await ipcCall<{ ok: boolean; recoveredFiles: number; outPath: string }>('tools.repairZip', { path: initialToolPath })
+                                  if (r.ok) {
+                                    setRepairMsg(`抢救成功！共恢复 ${r.recoveredFiles} 个条目 → ${r.outPath}`)
+                                    ipcCall('shell.openPath', { path: r.outPath }).catch(() => {})
+                                  } else {
+                                    setRepairMsg('未找到可抢救的完整 ZIP 条目')
+                                  }
+                                } catch (e) {
+                                  setRepairMsg(e instanceof Error ? e.message : '修复失败')
+                                } finally {
+                                  setRepairBusy(false)
+                                }
+                              }}
+                              className="rounded-lg bg-blue-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                            >
+                              修复当前 ZIP
+                            </button>
+                          )}
+                          <button
+                            disabled={repairBusy}
+                            onClick={async () => {
+                              const pick = await ipcCall<{ path: string | null }>('dialog.openArchive')
+                              if (!pick.path) return
+                              setRepairBusy(true)
+                              setRepairMsg('正在扫描重构 ZIP 结构...')
+                              try {
+                                const r = await ipcCall<{ ok: boolean; recoveredFiles: number; outPath: string }>('tools.repairZip', { path: pick.path })
+                                if (r.ok) {
+                                  setRepairMsg(`抢救成功！共恢复 ${r.recoveredFiles} 个条目 → ${r.outPath}`)
+                                  ipcCall('shell.openPath', { path: r.outPath }).catch(() => {})
+                                } else {
+                                  setRepairMsg('未找到可抢救的完整 ZIP 条目')
+                                }
+                              } catch (e) {
+                                setRepairMsg(e instanceof Error ? e.message : '修复失败')
+                              } finally {
+                                setRepairBusy(false)
                               }
-                            } catch (e) {
-                              setRepairMsg(e instanceof Error ? e.message : '修复失败')
-                            } finally {
-                              setRepairBusy(false)
-                            }
-                          }}
-                          className="rounded-lg bg-black/[0.06] px-3 py-1 text-xs font-medium hover:bg-black/[0.1] disabled:opacity-50 dark:bg-white/[0.08] dark:hover:bg-white/[0.14]"
-                        >
-                          {repairBusy ? '修复中...' : '选择损坏 ZIP'}
-                        </button>
+                            }}
+                            className="rounded-lg bg-black/[0.06] px-3 py-1 text-xs font-medium hover:bg-black/[0.1] disabled:opacity-50 dark:bg-white/[0.08] dark:hover:bg-white/[0.14]"
+                          >
+                            {repairBusy ? '修复中...' : '选择损坏 ZIP'}
+                          </button>
+                        </div>
                       </div>
                       {repairMsg && <div className="text-xs text-blue-600 dark:text-blue-400">{repairMsg}</div>}
                     </div>
@@ -1011,7 +1043,7 @@ export function SettingsModal({ initialTab = 'general', onClose, onSettingsChang
                         <li>• 100% 开源可审计，零广告、零后台遥测、零捆绑推广。</li>
                         <li>• 个人常用密码本通过 Windows DPAPI 当前用户密钥加密存储于本地。</li>
                         <li>• 云端密码库查询采用 k-匿名 6 位前缀，服务端无法获知完整文件指纹。</li>
-                        <li>• 社区密码贡献开关默认关闭，绝不上传文件名、路径或设备信息。</li>
+                        <li>• 社区匿名密码共享默认开启，仅上报单向内容指纹，绝不上传文件名或文件内容，可随时在「智能解密 → 高级设置」关闭。</li>
                       </ul>
                     </div>
                   </div>

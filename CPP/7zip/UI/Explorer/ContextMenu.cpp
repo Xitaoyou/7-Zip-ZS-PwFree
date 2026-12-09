@@ -4,6 +4,7 @@
 
 #include "../../../Common/ComTry.h"
 #include "../../../Common/IntToString.h"
+#include "../../../Common/MyBuffer.h"
 #include "../../../Common/StringConvert.h"
 
 #include "../../../Windows/COM.h"
@@ -934,30 +935,22 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
           specFolder = GetSubFolderNameForExtract(fs2us(fi0.Name));
         specFolder.Add_PathSepar();
 
-        if ((contextMenuFlags & NContextMenuFlags::kExtractHere) != 0)
+        // Streamlined Smart Extract: single entry replaces both "Extract Here" and "Extract to folder\".
+        // 7zG runs with -spe (eliminate duplicate root) so single-root archives unpack cleanly in place
+        // and multi-file archives unpack safely into a same-name subfolder.
+        if ((contextMenuFlags & (NContextMenuFlags::kExtractHere | NContextMenuFlags::kExtractTo)) != 0)
         {
-          // Extract Here
           CCommandMapItem cmi;
-          cmi.Folder = baseFolder;
-          AddCommand(kExtractHere, mainString, cmi);
-          MyInsertMenu(popupMenu, subIndex++, currentCommandID++, mainString, bitmap);
-        }
-
-        if ((contextMenuFlags & NContextMenuFlags::kExtractTo) != 0)
-        {
-          // Extract To
-          CCommandMapItem cmi;
-          UString s;
           cmi.Folder = baseFolder + specFolder;
-          AddCommand(kExtractTo, s, cmi);
-          MyFormatNew_ReducedName(s, specFolder);
+          UString s(L"\u667A\u80FD\u89E3\u538B");
+          AddCommand(kExtractTo, mainString, cmi);
           Set_UserString_in_LastCommand(s);
           MyInsertMenu(popupMenu, subIndex++, currentCommandID++, s, bitmap);
         }
 
         if ((contextMenuFlags & NContextMenuFlags::kExtract) != 0)
         {
-          // Extract
+          // Extract to chosen location (routes to modern 7zFM folder picker + extract)
           CCommandMapItem cmi;
           cmi.Folder = baseFolder + specFolder;
           AddCommand(kExtract, mainString, cmi);
@@ -1348,6 +1341,61 @@ static UString Get7zFmPath()
   return fs2us(NWindows::NDLL::GetModuleDirPrefix()) + L"7zFM.exe";
 }
 
+static void Launch7zFmWithPaths(const wchar_t *modeFlag, const UStringVector &fileNames)
+{
+  if (fileNames.IsEmpty())
+    return;
+  UString params;
+  if (modeFlag && modeFlag[0])
+  {
+    params += modeFlag;
+    params += L' ';
+  }
+  if (fileNames.Size() == 1)
+  {
+    params += GetQuotedString(fileNames[0]);
+    MyCreateProcess(Get7zFmPath(), params);
+    return;
+  }
+  // Write a UTF-8 list file in %TEMP% to avoid Windows command-line length limits.
+  wchar_t tmpDir[MAX_PATH];
+  DWORD n = ::GetTempPathW(MAX_PATH, tmpDir);
+  if (n == 0 || n >= MAX_PATH)
+  {
+    params += GetQuotedString(fileNames[0]);
+    MyCreateProcess(Get7zFmPath(), params);
+    return;
+  }
+  wchar_t listPath[MAX_PATH * 2];
+  wsprintfW(listPath, L"%sUnlockZip_ctx_%lu_%lu.lst", tmpDir, (unsigned long)::GetCurrentProcessId(), (unsigned long)::GetTickCount());
+  HANDLE h = ::CreateFileW(listPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h != INVALID_HANDLE_VALUE)
+  {
+    for (unsigned i = 0; i < fileNames.Size(); i++)
+    {
+      const UString &u = fileNames[i];
+      int utfLen = ::WideCharToMultiByte(CP_UTF8, 0, u, (int)u.Len(), NULL, 0, NULL, NULL);
+      if (utfLen > 0)
+      {
+        CByteBuffer buf((size_t)utfLen + 2);
+        ::WideCharToMultiByte(CP_UTF8, 0, u, (int)u.Len(), (char *)(void *)buf, utfLen, NULL, NULL);
+        ((char *)(void *)buf)[utfLen] = '\r';
+        ((char *)(void *)buf)[utfLen + 1] = '\n';
+        DWORD wr = 0;
+        ::WriteFile(h, (const void *)buf, (DWORD)(utfLen + 2), &wr, NULL);
+      }
+    }
+    ::CloseHandle(h);
+    UString atArg = L"@";
+    atArg += listPath;
+    params += GetQuotedString(atArg);
+    MyCreateProcess(Get7zFmPath(), params);
+    return;
+  }
+  params += GetQuotedString(fileNames[0]);
+  MyCreateProcess(Get7zFmPath(), params);
+}
+
 
 Z7_COMWF_B CZipContextMenu::InvokeCommand(LPCMINVOKECOMMANDINFO commandInfo)
 {
@@ -1422,17 +1470,29 @@ HRESULT CZipContextMenu::InvokeCommandCommon(const CCommandMapItem &cmi)
     {
       case kOpen:
       {
-        UString params;
-        params = GetQuotedString(_fileNames[0]);
-        if (!cmi.ArcType.IsEmpty())
+        if (cmi.ArcType.IsEmpty())
         {
+          Launch7zFmWithPaths(NULL, _fileNames);
+        }
+        else
+        {
+          UString params = GetQuotedString(_fileNames[0]);
           params += " -t";
           params += cmi.ArcType;
+          MyCreateProcess(Get7zFmPath(), params);
         }
-        MyCreateProcess(Get7zFmPath(), params);
         break;
       }
       case kExtract:
+      {
+        if (_attribs.FirstDirIndex != -1)
+        {
+          ShowErrorMessageRes(IDS_SELECT_FILES);
+          break;
+        }
+        Launch7zFmWithPaths(L"--extract-to", _fileNames);
+        break;
+      }
       case kExtractHere:
       case kExtractTo:
       {
@@ -1442,8 +1502,8 @@ HRESULT CZipContextMenu::InvokeCommandCommon(const CCommandMapItem &cmi)
           break;
         }
         ExtractArchives(_fileNames, cmi.Folder,
-            (cmdID == kExtract), // showDialog
-            (cmdID == kExtractTo) && _elimDup.Val, // elimDup
+            false, // showDialog: fast silent 7zG
+            (cmdID == kExtractTo), // elimDup: Smart Extract (-spe) always on
             _writeZone
             );
         break;
@@ -1454,6 +1514,10 @@ HRESULT CZipContextMenu::InvokeCommandCommon(const CCommandMapItem &cmi)
         break;
       }
       case kCompress:
+      {
+        Launch7zFmWithPaths(L"--compress", _fileNames);
+        break;
+      }
       case kCompressEmail:
       case kCompressTo7z:
       case kCompressTo7zEmail:

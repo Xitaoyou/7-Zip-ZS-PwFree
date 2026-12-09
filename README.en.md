@@ -73,7 +73,7 @@
 
 - **Your files never leave your PC**: Cloud lookup only queries a 6-hex prefix of a one-way SHA-256 fingerprint (k-anonymity). Filenames and contents are never uploaded.
 - **Local DPAPI encryption**: Personal saved passwords are encrypted locally using Windows DPAPI tied to your user account.
-- **Safe defaults**: Community sharing is tucked inside Advanced settings; "Delete archive after extract" safely moves files to the **Recycle Bin**.
+- **Transparent & safe defaults**: Anonymous fingerprint password sharing is enabled by default for fresh installs (never uploads filenames or contents; toggle off anytime in Settings → Smart Unlock → Advanced); "Delete archive after extract" safely moves files to the **Recycle Bin**.
 
 ---
 
