@@ -1248,6 +1248,7 @@ struct CModernService::Impl
           NModernJson::AppendEscapedW(ev, clipPw);
           ev += L",\"pwSource\":\"clipboard\"}";
           arg->Svc->Sink->SendEvent(L"archive.unlocked", ev);
+          NPwFree::Community_ContributeAsync(us2fs(arg->ArcPath), clipPw);
         }
       }
     }
@@ -2061,6 +2062,62 @@ struct CModernService::Impl
     job->NotifyArchiveEdited = true;
     if (Launch7zG(args, job))
       Sink->SendEvent(L"task.delegated", L"{\"phase\":\"edit\"}");
+  }
+
+  void HandleTryClipboard(Int64 id)
+  {
+    UString arcPath;
+    ::EnterCriticalSection(&Cs);
+    arcPath = ArcPath;
+    ::LeaveCriticalSection(&Cs);
+
+    bool found = false;
+    UString foundPw;
+    #ifdef Z7_PWFREE
+    if (!arcPath.IsEmpty() && ::OpenClipboard(NULL))
+    {
+      HANDLE hClip = ::GetClipboardData(CF_UNICODETEXT);
+      UString clipPw;
+      if (hClip)
+      {
+        const wchar_t *ws = (const wchar_t *)::GlobalLock(hClip);
+        if (ws)
+        {
+          clipPw = ws;
+          ::GlobalUnlock(hClip);
+        }
+      }
+      ::CloseClipboard();
+      clipPw.Trim();
+      if (!clipPw.IsEmpty() && clipPw.Len() <= 128)
+      {
+        AString utf8;
+        ConvertUnicodeToUTF8(clipPw, utf8);
+        NPwFree::IVerify *ver = NPwFree::CreateVerifier(us2fs(arcPath), (UInt32)(Int32)-1);
+        const bool ok = (ver && ver->Check((const Byte *)(const char *)utf8, utf8.Len()));
+        delete ver;
+        if (ok)
+        {
+          found = true;
+          foundPw = clipPw;
+          ::EnterCriticalSection(&Cs);
+          if (ArcPath == arcPath)
+          {
+            ArcPassword = foundPw;
+            PwSource = L"clipboard";
+          }
+          ::LeaveCriticalSection(&Cs);
+          NPwFree::Community_ContributeAsync(us2fs(arcPath), foundPw);
+        }
+      }
+    }
+    #endif
+    UString res = L"{\"found\":";
+    res += found ? L"true" : L"false";
+    res += L",\"password\":";
+    NModernJson::AppendEscapedW(res, foundPw);
+    res += L"}";
+    Sink->SendRpcReply(id, true, res);
   }
 
   void HandleUnlockCloud(Int64 id, const UString &path)
@@ -2988,6 +3045,8 @@ static THREAD_FUNC_DECL AsyncWorkerProc(void *p)
     a->Svc->HandleCompress(a->Str1, a->Vec1, a->Str2, a->Str3, a->Int1, a->Str4, a->Bool1, a->Bool2,
         a->Str5, a->Int2, a->Str6, a->Str7, a->Bool3,
         a->Str8, a->Str9, a->Str10, a->Bool4, a->Str11, a->Str12);
+  else if (a->Method == L"archive.tryClipboard")
+    a->Svc->HandleTryClipboard(a->Id);
   else if (a->Method == L"archive.unlockCloud")
     a->Svc->HandleUnlockCloud(a->Id, a->Str1);
   else if (a->Method == L"archive.unlockLocal")
@@ -3630,6 +3689,16 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
   {
     ::InterlockedExchange(&_impl->OpenCancelFlag, 1);
     _impl->Sink->SendRpcReply(id, true, L"{\"ok\":true}");
+    return;
+  }
+
+  if (method == L"archive.tryClipboard")
+  {
+    CAsyncTaskArg *arg = new CAsyncTaskArg();
+    arg->Svc = _impl;
+    arg->Id = id;
+    arg->Method = method;
+    LaunchAsync(arg);
     return;
   }
 

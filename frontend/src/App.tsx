@@ -491,6 +491,15 @@ export default function App() {
   const triggerExtract = async (pickDir: boolean, onlySelected = false) => {
     if (!arcInfo) return
     if (arcInfo.encrypted && !arcInfo.pwSource && !pwInput) {
+      try {
+        const clip = await ipcCall<{ found: boolean; password?: string }>('archive.tryClipboard')
+        if (clip.found && clip.password) {
+          setPwInput(clip.password)
+          setArcInfo((prev) => (prev ? { ...prev, pwSource: 'clipboard' } : prev))
+          await runExtractNow(pickDir, clip.password, onlySelected)
+          return
+        }
+      } catch { /* ignore */ }
       loadVault()
       setShowPwModalAdv(false)
       setClipSuggestion(null)
@@ -1793,7 +1802,10 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-4 pt-0.5">
-                    <label className={`flex cursor-pointer items-center gap-1.5 ${compFormat !== '7z' ? 'opacity-40' : 'text-neutral-600 dark:text-neutral-300'}`}>
+                    <label
+                      title="文件头加密：隐藏压缩包内文件名和目录结构，打开压缩包时即要求输入密码（仅 7z 支持）"
+                      className={`flex cursor-pointer items-center gap-1.5 ${compFormat !== '7z' ? 'opacity-40' : 'text-neutral-600 dark:text-neutral-300'}`}
+                    >
                       <input
                         type="checkbox"
                         disabled={compFormat !== '7z'}
@@ -1801,7 +1813,8 @@ export default function App() {
                         onChange={(e) => setCompEncryptNames(e.target.checked)}
                         className="accent-blue-600"
                       />
-                      加密文件名 (7z)
+                      加密文件名 / 文件头 (7z)
+                      <span className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full border border-current/30 text-[9px] opacity-65">?</span>
                     </label>
                     <label className={`flex cursor-pointer items-center gap-1.5 ${compFormat !== '7z' ? 'opacity-40' : 'text-neutral-600 dark:text-neutral-300'}`}>
                       <input
