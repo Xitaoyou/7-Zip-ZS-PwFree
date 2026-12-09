@@ -11,6 +11,7 @@
 #include <winhttp.h>
 #endif
 
+#include <time.h>
 #include "../../../../../C/Sha256.h"
 #include "../../../../Common/IntToString.h"
 #include "../../../../Common/MyBuffer.h"
@@ -221,7 +222,57 @@ static bool ExtractJsonUInt64Field(const AString &json, const char *fieldPattern
 }
 
 #ifdef _WIN32
-static bool HttpPostJson(const UString &url, const AString &jsonBody, UInt32 timeoutMs)
+static const char * const kClientHmacKey = "uz-pwvault-v1-9f3c7a2e8b41d065e2c9a1b7";
+static CObjectVector<AString> g_UploadedDedup;
+
+static void HmacSha256Hex(const char *keyStr, const char *msgStr, size_t msgLen, AString &outHex)
+{
+  outHex.Empty();
+  Byte kPad[64];
+  memset(kPad, 0, sizeof(kPad));
+  const size_t kLen = strlen(keyStr);
+  if (kLen <= 64)
+  {
+    memcpy(kPad, keyStr, kLen);
+  }
+  else
+  {
+    CSha256 s;
+    Sha256_Init(&s);
+    Sha256_Update(&s, (const Byte *)keyStr, kLen);
+    Sha256_Final(&s, kPad);
+  }
+
+  Byte iPad[64], oPad[64];
+  for (unsigned i = 0; i < 64; i++)
+  {
+    iPad[i] = (Byte)(kPad[i] ^ 0x36u);
+    oPad[i] = (Byte)(kPad[i] ^ 0x5cu);
+  }
+
+  Byte inner[SHA256_DIGEST_SIZE];
+  CSha256 si;
+  Sha256_Init(&si);
+  Sha256_Update(&si, iPad, 64);
+  Sha256_Update(&si, (const Byte *)msgStr, msgLen);
+  Sha256_Final(&si, inner);
+
+  Byte digest[SHA256_DIGEST_SIZE];
+  CSha256 so;
+  Sha256_Init(&so);
+  Sha256_Update(&so, oPad, 64);
+  Sha256_Update(&so, inner, SHA256_DIGEST_SIZE);
+  Sha256_Final(&so, digest);
+
+  static const char kHex[] = "0123456789abcdef";
+  for (unsigned i = 0; i < SHA256_DIGEST_SIZE; i++)
+  {
+    outHex += kHex[(digest[i] >> 4) & 0xFu];
+    outHex += kHex[digest[i] & 0xFu];
+  }
+}
+
+static bool HttpPostJson(const UString &url, const AString &jsonBody, const UString &extraHeaders, UInt32 timeoutMs)
 {
   URL_COMPONENTSW uc;
   ZeroMemory(&uc, sizeof(uc));
@@ -235,7 +286,7 @@ static bool HttpPostJson(const UString &url, const AString &jsonBody, UInt32 tim
   if (!::WinHttpCrackUrl(url, (DWORD)url.Len(), 0, &uc))
     return false;
 
-  HINTERNET hSession = ::WinHttpOpen(L"UnlockZip/3.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+  HINTERNET hSession = ::WinHttpOpen(L"UnlockZip/3.8", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!hSession) return false;
   ::WinHttpSetTimeouts(hSession, (int)timeoutMs, (int)timeoutMs, (int)timeoutMs, (int)timeoutMs);
@@ -249,8 +300,9 @@ static bool HttpPostJson(const UString &url, const AString &jsonBody, UInt32 tim
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (hReq)
     {
-      const wchar_t *hdr = L"Content-Type: application/json; charset=utf-8\r\n";
-      if (::WinHttpSendRequest(hReq, hdr, (DWORD)wcslen(hdr),
+      UString hdr(L"Content-Type: application/json; charset=utf-8\r\n");
+      hdr += extraHeaders;
+      if (::WinHttpSendRequest(hReq, hdr, (DWORD)hdr.Len(),
           (LPVOID)(const char *)jsonBody, (DWORD)jsonBody.Len(), (DWORD)jsonBody.Len(), 0) &&
           ::WinHttpReceiveResponse(hReq, NULL))
       {
@@ -288,19 +340,57 @@ static DWORD WINAPI ContribThreadProc(LPVOID param)
       ConvertUnicodeToUTF8(arg->Password, pwUtf8);
       if (pwUtf8.Len() >= 1 && pwUtf8.Len() <= 64)
       {
-        AString body("{\"fullHash\":\"");
-        body += hex64;
-        body += "\",\"fileSize\":";
-        char numBuf[32];
-        ConvertUInt64ToString(fileSize, numBuf);
-        body += numBuf;
-        body += ",\"password\":";
-        AppendJsonEscapedA(body, pwUtf8);
-        body += "}";
+        AString dedupKey = hex64 + ":" + pwUtf8;
+        bool alreadySent = false;
+        {
+          NWindows::NSynchronization::CCriticalSectionLock lock(g_DeltaCs);
+          for (unsigned di = 0; di < g_UploadedDedup.Size(); di++)
+          {
+            if (g_UploadedDedup[di] == dedupKey) { alreadySent = true; break; }
+          }
+          if (!alreadySent)
+          {
+            if (g_UploadedDedup.Size() >= 256) g_UploadedDedup.Delete(0);
+            g_UploadedDedup.Add(dedupKey);
+          }
+        }
+        if (!alreadySent)
+        {
+          char numBuf[32];
+          ConvertUInt64ToString(fileSize, numBuf);
+          const __int64 tsVal = (__int64)_time64(NULL);
+          char tsBuf[32];
+          ConvertInt64ToString(tsVal, tsBuf);
 
-        UString url = GetApiBaseUrl();
-        url += L"/api/v1/contribute";
-        HttpPostJson(url, body, 5000);
+          AString sigMsg(tsBuf);
+          sigMsg += ":";
+          sigMsg += hex64;
+          sigMsg += ":";
+          sigMsg += numBuf;
+          sigMsg += ":";
+          sigMsg += pwUtf8;
+
+          AString sigHex;
+          HmacSha256Hex(kClientHmacKey, sigMsg, sigMsg.Len(), sigHex);
+
+          UString extraHdr(L"X-UZ-Ts: ");
+          for (const char *p = tsBuf; *p; p++) extraHdr += (wchar_t)(Byte)*p;
+          extraHdr += L"\r\nX-UZ-Sig: ";
+          for (unsigned si = 0; si < sigHex.Len(); si++) extraHdr += (wchar_t)(Byte)sigHex[si];
+          extraHdr += L"\r\n";
+
+          AString body("{\"fullHash\":\"");
+          body += hex64;
+          body += "\",\"fileSize\":";
+          body += numBuf;
+          body += ",\"password\":";
+          AppendJsonEscapedA(body, pwUtf8);
+          body += "}";
+
+          UString url = GetApiBaseUrl();
+          url += L"/api/v1/contribute";
+          HttpPostJson(url, body, extraHdr, 5000);
+        }
       }
     }
     arg->Password.Wipe_and_Empty();

@@ -1427,11 +1427,11 @@ struct CModernService::Impl
     }
 
     #ifdef Z7_PWFREE
-    if (!pass.IsEmpty() && pwSrc == L"User")
+    if (!pass.IsEmpty())
     {
-      if (saveToVault)
+      if (saveToVault && pwSrc == L"User")
         NPwFree::Vault_Add(pass, L"");
-      if (!skipContribute)
+      if (!skipContribute && pwSrc != L"Cloud" && pwSrc != L"cloud")
         NPwFree::Community_ContributeAsync(us2fs(finalPath), pass);
     }
     #endif
@@ -2211,6 +2211,7 @@ struct CModernService::Impl
       {
         found = true;
         foundPw = ans.Password;
+        NPwFree::Community_ContributeAsync(us2fs(path), foundPw);
       }
     }
     #endif
@@ -2789,7 +2790,10 @@ struct CModernService::Impl
     delete v;
     const DWORD elapsed = ::GetTickCount() - tStart;
     if (found && !foundPw.IsEmpty())
+    {
       NPwFree::Vault_Add(foundPw, L"Recovered");
+      NPwFree::Community_ContributeAsync(us2fs(arcPath), foundPw);
+    }
 
     UString res = L"{\"found\":";
     res += found ? L"true" : L"false";

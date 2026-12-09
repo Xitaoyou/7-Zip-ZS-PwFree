@@ -28,3 +28,11 @@ CREATE TABLE IF NOT EXISTS rate_limits (
   count INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(ip_hash, hour_bucket)
 );
+
+CREATE TABLE IF NOT EXISTS contrib_dedup (
+  ip_hash TEXT NOT NULL,
+  full_hash TEXT NOT NULL,
+  password TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(ip_hash, full_hash, password)
+);
