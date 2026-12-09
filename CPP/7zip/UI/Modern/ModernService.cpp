@@ -2462,7 +2462,7 @@ struct CModernService::Impl
       Sink->SendEvent(L"task.delegated", L"{\"phase\":\"extract\"}");
   }
 
-  void HandleReadEntryBytes(Int64 id, const UString &fullPath)
+  void HandleReadEntryBytes(Int64 id, const UString &fullPath, const UString &encoding)
   {
     UString arcPath, arcPass, arcCp;
     ::EnterCriticalSection(&Cs);
@@ -2601,8 +2601,36 @@ struct CModernService::Impl
       AString raw;
       raw.SetFrom_CalcLen((const char *)(const Byte *)buf, (unsigned)got);
       UString txt;
-      if (!ConvertUTF8ToUnicode(raw, txt))
-        MultiByteToUnicodeString2(txt, raw);
+      if (encoding == L"gbk")
+      {
+        const int wlen = ::MultiByteToWideChar(936, 0, raw, (int)raw.Len(), NULL, 0);
+        if (wlen > 0)
+        {
+          wchar_t *wbuf = txt.GetBuf((unsigned)wlen);
+          ::MultiByteToWideChar(936, 0, raw, (int)raw.Len(), wbuf, wlen);
+          txt.ReleaseBuf_SetEnd((unsigned)wlen);
+        }
+      }
+      else if (encoding == L"sjis")
+      {
+        const int wlen = ::MultiByteToWideChar(932, 0, raw, (int)raw.Len(), NULL, 0);
+        if (wlen > 0)
+        {
+          wchar_t *wbuf = txt.GetBuf((unsigned)wlen);
+          ::MultiByteToWideChar(932, 0, raw, (int)raw.Len(), wbuf, wlen);
+          txt.ReleaseBuf_SetEnd((unsigned)wlen);
+        }
+      }
+      else if (encoding == L"utf8")
+      {
+        if (!ConvertUTF8ToUnicode(raw, txt))
+          MultiByteToUnicodeString2(txt, raw);
+      }
+      else
+      {
+        if (!ConvertUTF8ToUnicode(raw, txt))
+          MultiByteToUnicodeString2(txt, raw);
+      }
       UString res = L"{\"kind\":\"text\",\"size\":";
       res += NModernJson::UInt64ToW(fsz);
       res += L",\"truncated\":";
@@ -3284,7 +3312,7 @@ static THREAD_FUNC_DECL AsyncWorkerProc(void *p)
   else if (a->Method == L"archive.batchExtract")
     a->Svc->HandleBatchExtract(a->Str1, a->Vec1, a->Str2, a->Bool1, a->Bool2, a->Bool3, a->Bool4);
   else if (a->Method == L"archive.readEntryBytes")
-    a->Svc->HandleReadEntryBytes(a->Id, a->Str1);
+    a->Svc->HandleReadEntryBytes(a->Id, a->Str1, a->Str2);
   else if (a->Method == L"tools.recoverPassword")
     a->Svc->HandleRecoverPassword(a->Id, a->Str1, a->Str2, a->Int1, a->Int2, a->Str3, a->Bool1 ? 30 : 15);
   else if (a->Method == L"tools.repairZip")
@@ -3799,6 +3827,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     arg->Id = id;
     arg->Method = method;
     arg->Str1 = params.GetStr(L"fullPath");
+    arg->Str2 = params.GetStr(L"encoding", L"auto");
     LaunchAsync(arg);
     return;
   }

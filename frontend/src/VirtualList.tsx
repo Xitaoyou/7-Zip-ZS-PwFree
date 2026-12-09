@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { Eye, GripVertical, Lock } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowDown, ArrowUp, Eye, GripVertical, Lock } from 'lucide-react'
 import type { ArchiveEntry } from './ipc'
 
 function formatBytes(bytes: number, isDir: boolean): string {
@@ -32,22 +32,46 @@ interface Props {
   onPreviewFile: (fullPath: string) => void
   onQuickPreview: (item: ArchiveEntry) => void
   onDragOut: (paths: string[]) => void
+  onRowContextMenu?: (item: ArchiveEntry, x: number, y: number) => void
+  onDeleteSelected?: () => void
+  onFocusSearch?: () => void
 }
 
 const ROW_H = 38
 
 export function VirtualArchiveList({
   items, canGoUp, selected, activePreviewPath, onSelectChange,
-  onGoUp, onOpenDir, onPreviewFile, onQuickPreview, onDragOut
+  onGoUp, onOpenDir, onPreviewFile, onQuickPreview, onDragOut,
+  onRowContextMenu, onDeleteSelected, onFocusSearch
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = useState(0)
   const [viewportH, setViewportH] = useState(480)
+  const [sortBy, setSortBy] = useState<'name' | 'size' | 'mtime'>('name')
+  const [sortAsc, setSortAsc] = useState(true)
   const anchorPathRef = useRef<string | null>(null)
   const dragPendingRef = useRef<{ x: number; y: number; fullPath: string } | null>(null)
   const dragSuppressClickRef = useRef(false)
   const marqueePendingRef = useRef<{ startX: number; startY: number; scrollTop0: number; ctrl: boolean; baseSel: Set<string> } | null>(null)
   const [marqueeBox, setMarqueeBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null)
+
+  const sortedItems = useMemo(() => {
+    const arr = [...items]
+    arr.sort((a, b) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+      let cmp = 0
+      if (sortBy === 'name') cmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+      else if (sortBy === 'size') cmp = (a.size || 0) - (b.size || 0)
+      else cmp = (a.mtime || '').localeCompare(b.mtime || '')
+      return sortAsc ? cmp : -cmp
+    })
+    return arr
+  }, [items, sortBy, sortAsc])
+
+  const toggleSort = (col: 'name' | 'size' | 'mtime') => {
+    if (sortBy === col) setSortAsc(!sortAsc)
+    else { setSortBy(col); setSortAsc(true) }
+  }
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -96,11 +120,11 @@ export function VirtualArchiveList({
           const contentBottom = top + height + el.scrollTop - 4
           const next = mq.ctrl ? new Set(mq.baseSel) : new Set<string>()
           const offsetRows = canGoUp ? 1 : 0
-          for (let i = 0; i < items.length; i++) {
+          for (let i = 0; i < sortedItems.length; i++) {
             const rowTop = (i + offsetRows) * ROW_H
             const rowBot = rowTop + ROW_H
             if (rowBot > contentTop && rowTop < contentBottom) {
-              next.add(items[i].fullPath)
+              next.add(sortedItems[i].fullPath)
             }
           }
           onSelectChange(next)
@@ -118,9 +142,48 @@ export function VirtualArchiveList({
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault()
-        onSelectChange(new Set(items.map((it) => it.fullPath)))
+        onSelectChange(new Set(sortedItems.map((it) => it.fullPath)))
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        if (onFocusSearch) { e.preventDefault(); onFocusSearch() }
       } else if (e.key === 'Escape' && selected.size > 0) {
         onSelectChange(new Set())
+      } else if (e.key === 'Backspace' && canGoUp) {
+        e.preventDefault()
+        onGoUp()
+      } else if (e.key === 'Delete' && selected.size > 0 && onDeleteSelected) {
+        e.preventDefault()
+        onDeleteSelected()
+      } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && sortedItems.length > 0) {
+        e.preventDefault()
+        const curIdx = anchorPathRef.current ? sortedItems.findIndex((x) => x.fullPath === anchorPathRef.current) : -1
+        const nextIdx = e.key === 'ArrowDown'
+          ? Math.min(sortedItems.length - 1, curIdx + 1)
+          : Math.max(0, curIdx <= 0 ? 0 : curIdx - 1)
+        const target = sortedItems[nextIdx]
+        if (target) {
+          anchorPathRef.current = target.fullPath
+          onSelectChange(new Set([target.fullPath]))
+          const el = containerRef.current
+          if (el) {
+            const rowTop = (nextIdx + (canGoUp ? 1 : 0)) * ROW_H
+            if (rowTop < el.scrollTop) el.scrollTop = rowTop
+            else if (rowTop + ROW_H > el.scrollTop + el.clientHeight) el.scrollTop = rowTop + ROW_H - el.clientHeight
+          }
+        }
+      } else if (e.key === 'Enter' && anchorPathRef.current) {
+        const it = sortedItems.find((x) => x.fullPath === anchorPathRef.current)
+        if (it) {
+          e.preventDefault()
+          if (it.isDir) onOpenDir(it.fullPath)
+          else if (isPreviewableEntry(it)) onQuickPreview(it)
+          else onPreviewFile(it.fullPath)
+        }
+      } else if (e.key === ' ' && anchorPathRef.current) {
+        const it = sortedItems.find((x) => x.fullPath === anchorPathRef.current)
+        if (it && !it.isDir && isPreviewableEntry(it)) {
+          e.preventDefault()
+          onQuickPreview(it)
+        }
       }
     }
     window.addEventListener('mousemove', onMove)
@@ -131,7 +194,7 @@ export function VirtualArchiveList({
       window.removeEventListener('mouseup', onUp)
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [items, canGoUp, selected, onSelectChange, onDragOut])
+  }, [sortedItems, canGoUp, selected, onSelectChange, onDragOut, onGoUp, onOpenDir, onQuickPreview, onPreviewFile, onDeleteSelected, onFocusSearch])
 
   useEffect(() => {
     const el = containerRef.current
@@ -148,7 +211,7 @@ export function VirtualArchiveList({
     setScrollTop(0)
   }, [items])
 
-  const totalRows = items.length + (canGoUp ? 1 : 0)
+  const totalRows = sortedItems.length + (canGoUp ? 1 : 0)
   const startIdx = Math.max(0, Math.floor(scrollTop / ROW_H) - 4)
   const visibleCount = Math.ceil(viewportH / ROW_H) + 10
   const endIdx = Math.min(totalRows, startIdx + visibleCount)
@@ -158,17 +221,17 @@ export function VirtualArchiveList({
     if (canGoUp && i === 0) {
       visibleRows.push({ key: '__up__', isUp: true, rowIndex: 0 })
     } else {
-      const item = items[canGoUp ? i - 1 : i]
+      const item = sortedItems[canGoUp ? i - 1 : i]
       if (item) visibleRows.push({ key: `${item.index}-${item.fullPath}`, item, rowIndex: i })
     }
   }
 
-  const allSelected = items.length > 0 && items.every((it) => selected.has(it.fullPath))
-  const someSelected = !allSelected && items.some((it) => selected.has(it.fullPath))
+  const allSelected = sortedItems.length > 0 && sortedItems.every((it) => selected.has(it.fullPath))
+  const someSelected = !allSelected && sortedItems.some((it) => selected.has(it.fullPath))
 
   return (
     <div className="flex min-h-0 flex-1 flex-col select-none">
-      {/* Table header with Select All */}
+      {/* Table header with Select All & Sortable Columns */}
       <div className="flex h-8 shrink-0 items-center justify-between border-b border-black/[0.05] px-6 text-[11px] font-medium text-neutral-400 dark:border-white/[0.06] dark:text-neutral-500">
         <div className="flex items-center gap-2">
           <input
@@ -177,16 +240,25 @@ export function VirtualArchiveList({
             ref={(el) => { if (el) el.indeterminate = someSelected }}
             onChange={() => {
               if (allSelected) onSelectChange(new Set())
-              else onSelectChange(new Set(items.map((it) => it.fullPath)))
+              else onSelectChange(new Set(sortedItems.map((it) => it.fullPath)))
             }}
             title={allSelected ? '取消全选' : '全选 (Ctrl+A)'}
-            className="h-3.5 w-3.5 accent-blue-600"
+            className="h-3.5 w-3.5 accent-blue-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60"
           />
-          <span>名称</span>
+          <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-1 hover:text-neutral-700 dark:hover:text-neutral-200">
+            <span>名称</span>
+            {sortBy === 'name' && (sortAsc ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)}
+          </button>
         </div>
         <div className="flex items-center gap-6">
-          <span className="w-24 text-right">大小</span>
-          <span className="hidden w-32 text-right sm:inline">修改时间</span>
+          <button type="button" onClick={() => toggleSort('size')} className="inline-flex w-24 items-center justify-end gap-1 hover:text-neutral-700 dark:hover:text-neutral-200">
+            {sortBy === 'size' && (sortAsc ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)}
+            <span>大小</span>
+          </button>
+          <button type="button" onClick={() => toggleSort('mtime')} className="hidden w-32 items-center justify-end gap-1 hover:text-neutral-700 sm:inline-flex dark:hover:text-neutral-200">
+            {sortBy === 'mtime' && (sortAsc ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />)}
+            <span>修改时间</span>
+          </button>
         </div>
       </div>
 
@@ -250,13 +322,13 @@ export function VirtualArchiveList({
                 onClick={(e) => {
                   if (dragSuppressClickRef.current) return
                   if (e.shiftKey && anchorPathRef.current) {
-                    const aIdx = items.findIndex((x) => x.fullPath === anchorPathRef.current)
-                    const bIdx = items.findIndex((x) => x.fullPath === it.fullPath)
+                    const aIdx = sortedItems.findIndex((x) => x.fullPath === anchorPathRef.current)
+                    const bIdx = sortedItems.findIndex((x) => x.fullPath === it.fullPath)
                     if (aIdx >= 0 && bIdx >= 0) {
                       const lo = Math.min(aIdx, bIdx)
                       const hi = Math.max(aIdx, bIdx)
                       const next = (e.ctrlKey || e.metaKey) ? new Set(selected) : new Set<string>()
-                      for (let k = lo; k <= hi; k++) next.add(items[k].fullPath)
+                      for (let k = lo; k <= hi; k++) next.add(sortedItems[k].fullPath)
                       onSelectChange(next)
                       return
                     }
@@ -271,6 +343,15 @@ export function VirtualArchiveList({
                     onSelectChange(new Set([it.fullPath]))
                     anchorPathRef.current = it.fullPath
                   }
+                }}
+                onContextMenu={(e) => {
+                  if (!onRowContextMenu) return
+                  e.preventDefault()
+                  if (!selected.has(it.fullPath)) {
+                    onSelectChange(new Set([it.fullPath]))
+                    anchorPathRef.current = it.fullPath
+                  }
+                  onRowContextMenu(it, e.clientX, e.clientY)
                 }}
                 onDoubleClick={() => {
                   if (it.isDir) onOpenDir(it.fullPath)

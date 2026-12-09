@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import {
   Archive, ArrowLeft, CheckCircle2, ChevronDown, ChevronRight, ChevronUp,
-  Eye, EyeOff, FolderOpen, KeyRound, Minus, Moon, PackagePlus, Plus, Search, Settings,
+  Eye, EyeOff, FolderOpen, KeyRound, Lock, Minus, Moon, PackagePlus, Plus, Search, Settings,
   ShieldAlert, ShieldCheck, Square, Sun, Trash2, X
 } from 'lucide-react'
 import {
@@ -118,8 +118,18 @@ export default function App() {
   const [previewData, setPreviewData] = useState<{ kind: 'image' | 'text'; mime?: string; base64?: string; text?: string; size?: number; truncated?: boolean } | null>(null)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewErr, setPreviewErr] = useState('')
+  const [previewWidth, setPreviewWidth] = useState(340)
+  const [imgZoom, setImgZoom] = useState(1)
+  const [imgRotate, setImgRotate] = useState(0)
+  const [textEncoding, setTextEncoding] = useState<'auto' | 'utf8' | 'gbk' | 'sjis'>('auto')
   const [scanMsg, setScanMsg] = useState<{ clean: boolean; text: string } | null>(null)
   const [scanning, setScanning] = useState(false)
+
+  // Multi-Tab Workspace + Context Menu + Properties Modal
+  const [openTabs, setOpenTabs] = useState<{ path: string; name: string; encrypted: boolean; pw: string; cp: string }[]>([])
+  const [ctxMenu, setCtxMenu] = useState<{ item: ArchiveEntry; x: number; y: number } | null>(null)
+  const [propsModal, setPropsModal] = useState<ArchiveEntry | null>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
 
   // Batch multi-archive extract state
   const [batchArchives, setBatchArchives] = useState<string[]>([])
@@ -215,6 +225,7 @@ export default function App() {
         loadVault()
         return
       }
+      const openedPath = res.path || path
       setArcInfo(res)
       setArcCodepage(res.codepage || codepage || 'auto')
       setArcDir('')
@@ -224,6 +235,12 @@ export default function App() {
       setPreviewData(null)
       setScanMsg(null)
       setView('archive')
+      setOpenTabs((prev) => {
+        const name = openedPath.split(/[\\/]/).pop() || openedPath
+        const tab = { path: openedPath, name, encrypted: !!res.encrypted, pw: password, cp: res.codepage || codepage || 'auto' }
+        const filtered = prev.filter((t) => t.path !== openedPath)
+        return [tab, ...filtered].slice(0, 5)
+      })
       setRecentPaths((prev) => {
         const next = [res.path || path, ...prev.filter((x) => x !== (res.path || path))].slice(0, 4)
         localStorage.setItem('unlockzip_recent', JSON.stringify(next))
@@ -600,15 +617,20 @@ export default function App() {
     })
   }
 
-  const openQuickPreview = useCallback(async (item: ArchiveEntry) => {
+  const openQuickPreview = useCallback(async (item: ArchiveEntry, encOverride?: 'auto' | 'utf8' | 'gbk' | 'sjis') => {
+    const enc = encOverride || textEncoding
     setPreviewItem(item)
+    if (!encOverride) {
+      setImgZoom(1)
+      setImgRotate(0)
+    }
     setPreviewData(null)
     setPreviewErr('')
     setPreviewLoading(true)
     try {
       const res = await ipcCall<{ kind: 'image' | 'text'; mime?: string; base64?: string; text?: string; size?: number; truncated?: boolean }>(
         'archive.readEntryBytes',
-        { fullPath: item.fullPath }
+        { fullPath: item.fullPath, encoding: enc }
       )
       setPreviewData(res)
     } catch (e) {
@@ -616,7 +638,7 @@ export default function App() {
     } finally {
       setPreviewLoading(false)
     }
-  }, [])
+  }, [textEncoding])
 
   const runDefenderScan = async () => {
     if (!arcInfo || scanning) return
@@ -1067,6 +1089,56 @@ export default function App() {
             </div>
           ) : arcInfo ? (
             <>
+              {openTabs.length > 0 && (
+                <div className="flex items-center gap-1 overflow-x-auto border-b border-black/[0.05] bg-black/[0.02] px-4 py-1.5 dark:border-white/[0.06] dark:bg-white/[0.02]">
+                  {openTabs.map((t) => {
+                    const active = t.path === arcInfo.path
+                    return (
+                      <div
+                        key={t.path}
+                        onClick={() => { if (!active) openArchive(t.path, t.pw, t.cp, false, true) }}
+                        className={`group flex max-w-[180px] cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] transition ${
+                          active
+                            ? 'bg-white font-medium text-neutral-900 shadow-xs ring-1 ring-black/[0.06] dark:bg-neutral-800 dark:text-neutral-100 dark:ring-white/[0.1]'
+                            : 'text-neutral-500 hover:bg-black/[0.04] dark:text-neutral-400 dark:hover:bg-white/[0.06]'
+                        }`}
+                      >
+                        <Archive className="h-3 w-3 shrink-0 text-blue-500" />
+                        <span className="truncate">{t.name}</span>
+                        {t.encrypted && <Lock className="h-2.5 w-2.5 shrink-0 text-amber-500" />}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            const rem = openTabs.filter((x) => x.path !== t.path)
+                            setOpenTabs(rem)
+                            if (active) {
+                              if (rem.length > 0) openArchive(rem[0].path, rem[0].pw, rem[0].cp, false, true)
+                              else { setArcInfo(null); setView('home') }
+                            }
+                          }}
+                          className="ml-0.5 rounded p-0.5 opacity-60 hover:bg-black/10 hover:opacity-100 dark:hover:bg-white/15"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </div>
+                    )
+                  })}
+                  {openTabs.length < 5 && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const r = await ipcCall<{ paths: string[] }>('dialog.openFiles')
+                        if (r.paths?.[0]) openArchive(r.paths[0])
+                      }}
+                      title="打开另一个压缩包标签"
+                      className="rounded-md p-1 text-neutral-400 hover:bg-black/[0.05] hover:text-neutral-700 dark:hover:bg-white/[0.08]"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.05] px-5 py-2.5 dark:border-white/[0.06]">
                 <div className="flex items-center gap-2">
                   <button
@@ -1311,68 +1383,147 @@ export default function App() {
                       setArcErr(e instanceof Error ? e.message : '拖出失败')
                     })
                   }}
+                  onRowContextMenu={(item, x, y) => setCtxMenu({ item, x, y })}
+                  onDeleteSelected={() => {
+                    if (isWritableArc && selectedItems.size > 0) {
+                      ipcCall('archive.deleteItems', { taskId: 'del', paths: Array.from(selectedItems) })
+                    }
+                  }}
+                  onFocusSearch={() => searchInputRef.current?.focus()}
                 />
                 )}
 
-                {/* Built-in Fast Preview Drawer */}
+                {/* Built-in Resizable Fast Preview Drawer */}
                 {previewItem && (
-                  <aside className="flex w-72 shrink-0 flex-col border-l border-black/[0.06] bg-[#FAFAFC] sm:w-88 dark:border-white/[0.08] dark:bg-[#16161A]">
-                    <div className="flex h-9 shrink-0 items-center justify-between border-b border-black/[0.06] px-3 text-xs dark:border-white/[0.07]">
-                      <span className="truncate font-medium">{previewItem.name}</span>
-                      <div className="flex shrink-0 items-center gap-1">
-                        {(() => {
-                          const prevList = entries.filter(isPreviewableEntry)
-                          const idx = prevList.findIndex((x) => x.fullPath === previewItem.fullPath)
-                          return prevList.length > 1 ? (
+                  <>
+                    <div
+                      onMouseDown={(e) => {
+                        e.preventDefault()
+                        const startX = e.clientX
+                        const startW = previewWidth
+                        const onMove = (mv: MouseEvent) => {
+                          setPreviewWidth(Math.max(240, Math.min(640, startW + (startX - mv.clientX))))
+                        }
+                        const onUp = () => {
+                          window.removeEventListener('mousemove', onMove)
+                          window.removeEventListener('mouseup', onUp)
+                        }
+                        window.addEventListener('mousemove', onMove)
+                        window.addEventListener('mouseup', onUp)
+                      }}
+                      title="左右拖动调节预览宽度"
+                      className="w-1 shrink-0 cursor-col-resize bg-black/[0.05] transition-colors hover:bg-blue-500/60 dark:bg-white/[0.06]"
+                    />
+                    <aside
+                      style={{ width: previewWidth }}
+                      className="flex shrink-0 flex-col bg-[#FAFAFC] dark:bg-[#16161A]"
+                    >
+                      <div className="flex h-9 shrink-0 items-center justify-between border-b border-black/[0.06] px-3 text-xs dark:border-white/[0.07]">
+                        <span className="truncate font-medium">{previewItem.name}</span>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {previewData?.kind === 'image' && (
                             <>
                               <button
-                                disabled={idx <= 0}
-                                onClick={() => idx > 0 && openQuickPreview(prevList[idx - 1])}
-                                className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5 disabled:opacity-30 dark:hover:bg-white/10"
-                                title="上一个"
-                              >
-                                ↑
-                              </button>
+                                onClick={() => setImgZoom((z) => Math.max(0.25, +(z - 0.25).toFixed(2)))}
+                                className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5 dark:hover:bg-white/10"
+                                title="缩小"
+                              >-</button>
                               <button
-                                disabled={idx < 0 || idx >= prevList.length - 1}
-                                onClick={() => idx >= 0 && idx < prevList.length - 1 && openQuickPreview(prevList[idx + 1])}
-                                className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5 disabled:opacity-30 dark:hover:bg-white/10"
-                                title="下一个"
-                              >
-                                ↓
-                              </button>
+                                onClick={() => setImgZoom(1)}
+                                className="rounded px-1 py-0.5 text-[10px] text-neutral-400 hover:bg-black/5 dark:hover:bg-white/10"
+                                title="重置缩放"
+                              >{Math.round(imgZoom * 100)}%</button>
+                              <button
+                                onClick={() => setImgZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))}
+                                className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5 dark:hover:bg-white/10"
+                                title="放大"
+                              >+</button>
+                              <button
+                                onClick={() => setImgRotate((r) => (r + 90) % 360)}
+                                className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5 dark:hover:bg-white/10"
+                                title="旋转 90°"
+                              >↻</button>
                             </>
-                          ) : null
-                        })()}
-                        <button
-                          onClick={() => { setPreviewItem(null); setPreviewData(null) }}
-                          className="rounded p-1 text-neutral-400 hover:bg-black/5 hover:text-neutral-700 dark:hover:bg-white/10"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                    <div className="flex-1 overflow-auto p-3">
-                      {previewLoading ? (
-                        <div className="py-12 text-center text-xs text-neutral-400">正在加载预览...</div>
-                      ) : previewErr ? (
-                        <div className="py-8 text-center text-xs text-red-500">{previewErr}</div>
-                      ) : previewData?.kind === 'image' && previewData.base64 ? (
-                        <div className="flex flex-col items-center justify-center">
-                          <img
-                            src={`data:${previewData.mime || 'image/png'};base64,${previewData.base64}`}
-                            alt={previewItem.name}
-                            className="max-h-[65vh] max-w-full rounded-lg object-contain shadow-xs"
-                          />
+                          )}
+                          {previewData?.kind === 'text' && (
+                            <select
+                              value={textEncoding}
+                              onChange={(e) => {
+                                const enc = e.target.value as 'auto' | 'utf8' | 'gbk' | 'sjis'
+                                setTextEncoding(enc)
+                                openQuickPreview(previewItem, enc)
+                              }}
+                              title="切换文本编码"
+                              className="rounded border border-black/10 bg-white px-1 py-0.5 text-[10px] dark:border-white/10 dark:bg-neutral-800"
+                            >
+                              <option value="auto">自动</option>
+                              <option value="utf8">UTF-8</option>
+                              <option value="gbk">GBK</option>
+                              <option value="sjis">Shift-JIS</option>
+                            </select>
+                          )}
+                          {(() => {
+                            const prevList = entries.filter(isPreviewableEntry)
+                            const idx = prevList.findIndex((x) => x.fullPath === previewItem.fullPath)
+                            return prevList.length > 1 ? (
+                              <>
+                                <button
+                                  disabled={idx <= 0}
+                                  onClick={() => idx > 0 && openQuickPreview(prevList[idx - 1])}
+                                  className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5 disabled:opacity-30 dark:hover:bg-white/10"
+                                  title="上一个"
+                                >↑</button>
+                                <button
+                                  disabled={idx < 0 || idx >= prevList.length - 1}
+                                  onClick={() => idx >= 0 && idx < prevList.length - 1 && openQuickPreview(prevList[idx + 1])}
+                                  className="rounded px-1.5 py-0.5 text-[11px] hover:bg-black/5 disabled:opacity-30 dark:hover:bg-white/10"
+                                  title="下一个"
+                                >↓</button>
+                              </>
+                            ) : null
+                          })()}
+                          <button
+                            onClick={() => { setPreviewItem(null); setPreviewData(null) }}
+                            className="rounded p-1 text-neutral-400 hover:bg-black/5 hover:text-neutral-700 dark:hover:bg-white/10"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
                         </div>
-                      ) : previewData?.kind === 'text' ? (
-                        <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-neutral-700 dark:text-neutral-300">
-                          {previewData.text}
-                          {previewData.truncated ? '\n\n... (已截断，双击文件使用外部编辑器查看全文)' : ''}
-                        </pre>
-                      ) : null}
-                    </div>
-                  </aside>
+                      </div>
+                      <div
+                        onWheel={(e) => {
+                          if (previewData?.kind === 'image' && (e.ctrlKey || Math.abs(e.deltaY) > 0)) {
+                            setImgZoom((z) => Math.max(0.25, Math.min(4, +(z + (e.deltaY < 0 ? 0.15 : -0.15)).toFixed(2))))
+                          }
+                        }}
+                        className="flex-1 overflow-auto p-3"
+                      >
+                        {previewLoading ? (
+                          <div className="space-y-2 py-6">
+                            <div className="h-3 w-3/4 animate-pulse rounded bg-black/[0.06] dark:bg-white/[0.08]" />
+                            <div className="h-3 w-1/2 animate-pulse rounded bg-black/[0.06] dark:bg-white/[0.08]" />
+                            <div className="h-24 w-full animate-pulse rounded-lg bg-black/[0.04] dark:bg-white/[0.05]" />
+                          </div>
+                        ) : previewErr ? (
+                          <div className="py-8 text-center text-xs text-red-500">{previewErr}</div>
+                        ) : previewData?.kind === 'image' && previewData.base64 ? (
+                          <div className="flex min-h-full items-center justify-center overflow-auto">
+                            <img
+                              src={`data:${previewData.mime || 'image/png'};base64,${previewData.base64}`}
+                              alt={previewItem.name}
+                              style={{ transform: `scale(${imgZoom}) rotate(${imgRotate}deg)`, transition: 'transform 120ms ease' }}
+                              className="max-h-[65vh] max-w-full rounded-lg object-contain shadow-xs"
+                            />
+                          </div>
+                        ) : previewData?.kind === 'text' ? (
+                          <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-neutral-700 dark:text-neutral-300">
+                            {previewData.text}
+                            {previewData.truncated ? '\n\n... (已截断，双击文件使用外部编辑器查看全文)' : ''}
+                          </pre>
+                        ) : null}
+                      </div>
+                    </aside>
+                  </>
                 )}
               </div>
 
@@ -1926,6 +2077,118 @@ export default function App() {
             </div>
           </div>
         </main>
+      )}
+
+      {/* IN-APP RIGHT-CLICK CONTEXT MENU */}
+      {ctxMenu && (
+        <div
+          onClick={() => setCtxMenu(null)}
+          onContextMenu={(e) => { e.preventDefault(); setCtxMenu(null) }}
+          className="fixed inset-0 z-50"
+        >
+          <div
+            style={{ left: Math.min(ctxMenu.x, window.innerWidth - 200), top: Math.min(ctxMenu.y, window.innerHeight - 260) }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed w-48 rounded-xl border border-black/[0.08] bg-white/95 p-1.5 text-xs shadow-2xl backdrop-blur-md dark:border-white/[0.12] dark:bg-neutral-900/95"
+          >
+            <button
+              type="button"
+              onClick={() => { setCtxMenu(null); triggerExtract(false, true) }}
+              className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-blue-600 hover:text-white"
+            >
+              解压选中到当前目录
+            </button>
+            <button
+              type="button"
+              onClick={() => { setCtxMenu(null); triggerExtract(true, true) }}
+              className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-blue-600 hover:text-white"
+            >
+              解压到指定文件夹…
+            </button>
+            {!ctxMenu.item.isDir && (
+              <button
+                type="button"
+                onClick={() => {
+                  const it = ctxMenu.item
+                  setCtxMenu(null)
+                  if (isPreviewableEntry(it)) openQuickPreview(it)
+                  else ipcCall('archive.preview', { fullPath: it.fullPath }).catch(() => {})
+                }}
+                className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-blue-600 hover:text-white"
+              >
+                预览 / 打开
+              </button>
+            )}
+            <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(ctxMenu.item.name)
+                setCtxMenu(null)
+                setToastMsg('已复制文件名')
+                setTimeout(() => setToastMsg((cur) => (cur === '已复制文件名' ? null : cur)), 2000)
+              }}
+              className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-blue-600 hover:text-white"
+            >
+              复制文件名
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(ctxMenu.item.fullPath)
+                setCtxMenu(null)
+                setToastMsg('已复制包内路径')
+                setTimeout(() => setToastMsg((cur) => (cur === '已复制包内路径' ? null : cur)), 2000)
+              }}
+              className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-blue-600 hover:text-white"
+            >
+              复制完整路径
+            </button>
+            {isWritableArc && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCtxMenu(null)
+                  ipcCall('archive.deleteItems', { taskId: 'del', paths: Array.from(selectedItems) })
+                }}
+                className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-red-500 hover:bg-red-500 hover:text-white"
+              >
+                从压缩包删除
+              </button>
+            )}
+            <div className="my-1 border-t border-black/[0.06] dark:border-white/[0.08]" />
+            <button
+              type="button"
+              onClick={() => { const it = ctxMenu.item; setCtxMenu(null); setPropsModal(it) }}
+              className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-blue-600 hover:text-white"
+            >
+              属性
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ENTRY PROPERTIES MODAL */}
+      {propsModal && (
+        <div
+          onClick={(e) => { if (e.target === e.currentTarget) setPropsModal(null) }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl ring-1 ring-black/[0.08] dark:bg-neutral-900 dark:ring-white/[0.1]">
+            <div className="text-sm font-semibold">{propsModal.name}</div>
+            <div className="mt-3 space-y-1.5 text-xs text-neutral-600 dark:text-neutral-300">
+              <div className="flex justify-between gap-2"><span className="text-neutral-400">包内路径</span><span className="truncate">{propsModal.fullPath}</span></div>
+              <div className="flex justify-between gap-2"><span className="text-neutral-400">类型</span><span>{propsModal.isDir ? '文件夹' : (propsModal.ext || '文件')}</span></div>
+              <div className="flex justify-between gap-2"><span className="text-neutral-400">原始大小</span><span>{propsModal.isDir ? '—' : formatTotalBytes(propsModal.size)}</span></div>
+              <div className="flex justify-between gap-2"><span className="text-neutral-400">压缩后大小</span><span>{propsModal.isDir ? '—' : formatTotalBytes(propsModal.packedSize)}</span></div>
+              <div className="flex justify-between gap-2"><span className="text-neutral-400">修改时间</span><span>{propsModal.mtime || '—'}</span></div>
+              <div className="flex justify-between gap-2"><span className="text-neutral-400">加密状态</span><span>{propsModal.encrypted ? '已加密' : '未加密'}</span></div>
+            </div>
+            <div className="mt-4 flex justify-end">
+              <button onClick={() => setPropsModal(null)} className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700">确定</button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* UNIFIED CONFLICT / OVERWRITE MODAL (shared across compress, expand, SFX, volume & in-archive add) */}

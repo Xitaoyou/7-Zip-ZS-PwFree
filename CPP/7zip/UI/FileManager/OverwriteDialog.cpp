@@ -417,6 +417,21 @@ bool COverwriteDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
       return false;
     }
 
+    case 0x02E0: // WM_DPICHANGED
+    {
+      const RECT *prc = (const RECT *)lParam;
+      const int dpi = HIWORD(wParam);
+      if (prc)
+      {
+        const int w = prc->right - prc->left;
+        const int h = prc->bottom - prc->top;
+        ::SetWindowPos(*this, NULL, prc->left, prc->top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        ComputeModernLayout(w, h, dpi);
+        ::InvalidateRect(*this, NULL, FALSE);
+      }
+      return true;
+    }
+
     case WM_PAINT:
     {
       PAINTSTRUCT ps;

@@ -1,11 +1,11 @@
 {
-    "version": "3.8.7",
+    "version": "3.8.8",
     "description": "UnlockZip - Modern archive manager based on 7-Zip-Zstandard with smart auto-unlock, instant preview, and Windows 11 native context menu.",
     "homepage": "https://github.com/Xitaoyou/7-Zip-ZS-PwFree",
     "license": "LGPL-2.1-or-later",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases/download/v3.8.7/UnlockZip-x64-portable.zip",
+            "url": "https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases/download/v3.8.8/UnlockZip-x64-portable.zip",
             "hash": ""
         }
     },

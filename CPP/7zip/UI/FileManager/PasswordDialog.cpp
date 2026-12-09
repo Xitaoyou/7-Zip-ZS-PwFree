@@ -168,8 +168,8 @@ void CPasswordDialog::ComputeLayout(int w, int h, int dpi)
 
   const int inpY = NModernWin32::ScalePx(62, dpi);
   const int inpH = NModernWin32::ScalePx(38, dpi);
-  const int vW = NModernWin32::ScalePx(68, dpi);
-  const int eW = NModernWin32::ScalePx(44, dpi);
+  const int vW = NModernWin32::ScalePx(36, dpi);
+  const int eW = NModernWin32::ScalePx(30, dpi);
   const int bGap = NModernWin32::ScalePx(4, dpi);
   _rcInputBox = { pad, inpY, w - pad, inpY + inpH };
   _rcVault = { _rcInputBox.right - vW - bGap, inpY + bGap, _rcInputBox.right - bGap, inpY + inpH - bGap };
@@ -519,6 +519,34 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
       return false;
     }
 
+    case 0x02E0: // WM_DPICHANGED
+    {
+      const RECT *prc = (const RECT *)lParam;
+      const int dpi = HIWORD(wParam);
+      if (prc)
+      {
+        const int w = prc->right - prc->left;
+        const int h = prc->bottom - prc->top;
+        ::SetWindowPos(*this, NULL, prc->left, prc->top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        ComputeLayout(w, h, dpi);
+        if (_editFont) { ::DeleteObject(_editFont); _editFont = NULL; }
+        _editFont = ::CreateFontW(-NModernWin32::ScalePx(14, dpi), 0, 0, 0, FW_NORMAL,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+        if (_editFont)
+          ::SendMessageW(_passwordEdit, WM_SETFONT, (WPARAM)_editFont, FALSE);
+        const int ePadX = NModernWin32::ScalePx(12, dpi);
+        const int ePadY = NModernWin32::ScalePx(10, dpi);
+        ::SetWindowPos(_passwordEdit, NULL,
+            _rcInputBox.left + ePadX, _rcInputBox.top + ePadY,
+            (_rcEye.left - _rcInputBox.left) - ePadX - NModernWin32::ScalePx(4, dpi),
+            (_rcInputBox.bottom - _rcInputBox.top) - ePadY * 2,
+            SWP_NOZORDER);
+        ::InvalidateRect(*this, NULL, FALSE);
+      }
+      return true;
+    }
+
     case WM_PAINT:
     {
       PAINTSTRUCT ps;
@@ -603,12 +631,48 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
         NModernWin32::DrawRoundRect(g, (float)_rcInputBox.left + 0.5f, (float)_rcInputBox.top + 0.5f,
             (float)(_rcInputBox.right - _rcInputBox.left) - 1.0f, (float)(_rcInputBox.bottom - _rcInputBox.top) - 1.0f, inpR, inpPen);
 
-        NModernWin32::DrawPillButton(g, _rcEye,
-            ShowPassword ? L"\x9690\x85CF" : L"\x663E\x793A",
-            pal, 0, _hoverBtn == 2, _pressedBtn == 2, (float)NModernWin32::ScalePx(10, dpi));
-        NModernWin32::DrawPillButton(g, _rcVault,
-            L"\x5BC6\x7801\x672C \x25BE",
-            pal, 0, _hoverBtn == 3, _pressedBtn == 3, (float)NModernWin32::ScalePx(10, dpi));
+        // Pure vector icon buttons (Eye + Vault)
+        auto drawIconBg = [&](const RECT &brc, bool hov, bool prs) {
+          if (!hov && !prs) return;
+          Gdiplus::SolidBrush bg(prs ? pal.Border : pal.SurfaceHover);
+          NModernWin32::FillRoundRect(g, (float)brc.left, (float)brc.top,
+              (float)(brc.right - brc.left), (float)(brc.bottom - brc.top),
+              (float)NModernWin32::ScalePx(6, dpi), bg);
+        };
+        drawIconBg(_rcEye, _hoverBtn == 2, _pressedBtn == 2);
+        drawIconBg(_rcVault, _hoverBtn == 3, _pressedBtn == 3);
+        {
+          const float ex = (_rcEye.left + _rcEye.right) * 0.5f;
+          const float ey = (_rcEye.top + _rcEye.bottom) * 0.5f;
+          const float rx = (float)NModernWin32::ScalePx(7, dpi);
+          const float ry = (float)NModernWin32::ScalePx(4, dpi);
+          Gdiplus::Pen ep(_hoverBtn == 2 ? pal.TextPrimary : pal.TextSecondary, 1.4f);
+          g.DrawArc(&ep, ex - rx, ey - ry, rx * 2.0f, ry * 2.0f, 180.0f, 180.0f);
+          g.DrawArc(&ep, ex - rx, ey - ry, rx * 2.0f, ry * 2.0f, 0.0f, 180.0f);
+          Gdiplus::SolidBrush pb(_hoverBtn == 2 ? pal.TextPrimary : pal.TextSecondary);
+          const float pr = (float)NModernWin32::ScalePx(2, dpi);
+          g.FillEllipse(&pb, ex - pr, ey - pr, pr * 2.0f, pr * 2.0f);
+          if (ShowPassword)
+          {
+            const float slashLen = (float)NModernWin32::ScalePx(6, dpi);
+            g.DrawLine(&ep, ex - slashLen, ey + slashLen * 0.7f, ex + slashLen, ey - slashLen * 0.7f);
+          }
+        }
+        {
+          const float vx = (_rcVault.left + _rcVault.right) * 0.5f - (float)NModernWin32::ScalePx(3, dpi);
+          const float vy = (_rcVault.top + _rcVault.bottom) * 0.5f;
+          Gdiplus::Pen kp(_hoverBtn == 3 ? pal.Accent : pal.TextSecondary, 1.4f);
+          const float kr = (float)NModernWin32::ScalePx(3, dpi);
+          g.DrawEllipse(&kp, vx - kr * 2.0f, vy - kr, kr * 2.0f, kr * 2.0f);
+          g.DrawLine(&kp, vx, vy, vx + kr * 2.2f, vy);
+          g.DrawLine(&kp, vx + kr * 1.4f, vy, vx + kr * 1.4f, vy + kr * 0.9f);
+          g.DrawLine(&kp, vx + kr * 2.2f, vy, vx + kr * 2.2f, vy + kr * 0.9f);
+          // Tiny chevron
+          const float cx = (float)(_rcVault.right - NModernWin32::ScalePx(8, dpi));
+          const float ch = (float)NModernWin32::ScalePx(2, dpi);
+          g.DrawLine(&kp, cx - ch, vy - ch * 0.4f, cx, vy + ch * 0.6f);
+          g.DrawLine(&kp, cx, vy + ch * 0.6f, cx + ch, vy - ch * 0.4f);
+        }
 
         // Layer 3: Divider + 3 Smart Unlock Cards (Cloud -> Local -> Recovery)
         const int divY = _rcCloud.top - NModernWin32::ScalePx(20, dpi);
@@ -734,6 +798,7 @@ bool CPasswordDialog::OnInit()
   HideItem(IDX_PASSWORD_SHOW);
   HideItem(IDOK);
   HideItem(IDCANCEL);
+  HideItem(IDE_PASSWORD_PASSWORD);
 
   const int dpi = NModernWin32::GetDpiForWnd(*this);
   const int w = NModernWin32::ScalePx(424, dpi);
@@ -745,20 +810,19 @@ bool CPasswordDialog::OnInit()
   ::SetWindowPos(*this, NULL, x, y, w, h, SWP_NOZORDER | SWP_FRAMECHANGED);
   ComputeLayout(w, h, dpi);
 
-  typedef HRESULT (WINAPI *PFN_SetWindowTheme)(HWND, LPCWSTR, LPCWSTR);
-  HMODULE hUx = ::GetModuleHandleW(L"uxtheme.dll");
-  if (!hUx) hUx = ::LoadLibraryW(L"uxtheme.dll");
-  if (hUx)
+  const int ePadX = NModernWin32::ScalePx(12, dpi);
+  const int ePadY = NModernWin32::ScalePx(10, dpi);
+  HWND hNewEdit = ::CreateWindowExW(0, L"EDIT", L"",
+      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_PASSWORD,
+      _rcInputBox.left + ePadX, _rcInputBox.top + ePadY,
+      (_rcEye.left - _rcInputBox.left) - ePadX - NModernWin32::ScalePx(4, dpi),
+      (_rcInputBox.bottom - _rcInputBox.top) - ePadY * 2,
+      *this, (HMENU)(UINT_PTR)IDE_PASSWORD_PASSWORD, ::GetModuleHandleW(NULL), NULL);
+  if (hNewEdit)
   {
-    PFN_SetWindowTheme pfn = (PFN_SetWindowTheme)::GetProcAddress(hUx, "SetWindowTheme");
-    if (pfn) pfn(_passwordEdit, L"", L"");
+    _passwordEdit.Detach();
+    _passwordEdit.Attach(hNewEdit);
   }
-  LONG_PTR est = ::GetWindowLongPtrW(_passwordEdit, GWL_STYLE);
-  est &= ~WS_BORDER;
-  ::SetWindowLongPtrW(_passwordEdit, GWL_STYLE, est);
-  LONG_PTR eex = ::GetWindowLongPtrW(_passwordEdit, GWL_EXSTYLE);
-  eex &= ~WS_EX_CLIENTEDGE;
-  ::SetWindowLongPtrW(_passwordEdit, GWL_EXSTYLE, eex);
 
   _editFont = ::CreateFontW(-NModernWin32::ScalePx(14, dpi), 0, 0, 0, FW_NORMAL,
       FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -766,13 +830,6 @@ bool CPasswordDialog::OnInit()
   if (_editFont)
     ::SendMessageW(_passwordEdit, WM_SETFONT, (WPARAM)_editFont, FALSE);
 
-  const int ePadX = NModernWin32::ScalePx(12, dpi);
-  const int ePadY = NModernWin32::ScalePx(9, dpi);
-  ::SetWindowPos(_passwordEdit, NULL,
-      _rcInputBox.left + ePadX, _rcInputBox.top + ePadY,
-      (_rcEye.left - _rcInputBox.left) - ePadX - NModernWin32::ScalePx(6, dpi),
-      (_rcInputBox.bottom - _rcInputBox.top) - ePadY * 2,
-      SWP_NOZORDER | SWP_FRAMECHANGED);
   SetTextSpec();
   ::SetFocus(_passwordEdit);
   return false;
