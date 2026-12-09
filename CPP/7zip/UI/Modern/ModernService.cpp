@@ -1764,7 +1764,9 @@ struct CModernService::Impl
     NWildcard::CCensor censor;
     for (unsigned i = 0; i < inputs.Size(); i++)
     {
-      const UString &p = inputs[i];
+      UString p = inputs[i];
+      while (p.Len() > 3 && (p.Back() == L'\\' || p.Back() == L'/'))
+        p.DeleteBack();
       const int slash = p.ReverseFind_PathSepar();
       UString prefix, name;
       if (slash >= 0)
@@ -1776,6 +1778,8 @@ struct CModernService::Impl
       {
         name = p;
       }
+      if (name.IsEmpty())
+        continue;
       NWildcard::CItem item;
       item.PathParts.Add(name);
       item.Recursive = true;
@@ -1802,18 +1806,7 @@ struct CModernService::Impl
     {
       LoadGlobalCodecs();
       CUpdateOptions uo;
-      uo.Commands.Clear();
-      {
-        CUpdateArchiveCommand cmd;
-        if (updateMode == L"update")
-          cmd.ActionSet = NUpdateArchive::k_ActionSet_Update;
-        else if (updateMode == L"sync")
-          cmd.ActionSet = NUpdateArchive::k_ActionSet_Sync;
-        else
-          cmd.ActionSet = NUpdateArchive::k_ActionSet_Add;
-        cmd.ArchivePath.ParseFromPath(outPath, k_ArcNameMode_Exact);
-        uo.Commands.Add(cmd);
-      }
+      uo.ArcNameMode = k_ArcNameMode_Exact;
       uo.DeleteAfterCompressing = deleteAfter;
       uo.MethodMode.Type_Defined = true;
       const int fmtIdx = g_CodecsObj->FindFormatForArchiveType(format);
@@ -1828,6 +1821,20 @@ struct CModernService::Impl
           uo.SfxMode = true;
           uo.SfxModule = us2fs(sfxFile);
         }
+      }
+
+      uo.SetArcPath(g_CodecsObj, outPath);
+      uo.Commands.Clear();
+      {
+        CUpdateArchiveCommand cmd;
+        if (updateMode == L"update")
+          cmd.ActionSet = NUpdateArchive::k_ActionSet_Update;
+        else if (updateMode == L"sync")
+          cmd.ActionSet = NUpdateArchive::k_ActionSet_Sync;
+        else
+          cmd.ActionSet = NUpdateArchive::k_ActionSet_Add;
+        cmd.ArchivePath = uo.ArchivePath;
+        uo.Commands.Add(cmd);
       }
 
       {
@@ -2001,11 +2008,13 @@ struct CModernService::Impl
     }
 
     CUpdateOptions uo;
+    uo.ArcNameMode = k_ArcNameMode_Exact;
+    uo.SetArcPath(g_CodecsObj, arcPath);
     uo.Commands.Clear();
     {
       CUpdateArchiveCommand cmd;
       cmd.ActionSet = isDelete ? NUpdateArchive::k_ActionSet_Delete : NUpdateArchive::k_ActionSet_Add;
-      cmd.ArchivePath.ParseFromPath(arcPath, k_ArcNameMode_Exact);
+      cmd.ArchivePath = uo.ArchivePath;
       uo.Commands.Add(cmd);
     }
 
@@ -3204,7 +3213,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     res += cmi.MenuIcons.Val ? L"true" : L"false";
     res += L",\"contextMenuCascaded\":";
     res += cmi.Cascaded.Val ? L"true" : L"false";
-    res += L",\"version\":\"v3.5.1\"}";
+    res += L",\"version\":\"v3.5.2\"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
   }

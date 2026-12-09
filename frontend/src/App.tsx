@@ -509,8 +509,20 @@ export default function App() {
   return (
     <div
       onDragOver={(e) => { e.preventDefault(); setDragActive(true) }}
-      onDragLeave={() => setDragActive(false)}
-      onDrop={(e) => { e.preventDefault(); setDragActive(false) }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragActive(false)
+      }}
+      onDrop={(e) => {
+        e.preventDefault()
+        setDragActive(false)
+        const files = Array.from(e.dataTransfer?.files || [])
+        const wv = (window as unknown as {
+          chrome?: { webview?: { postMessageWithAdditionalObjects?: (msg: unknown, objs: unknown[]) => void } }
+        }).chrome?.webview
+        if (files.length > 0 && wv?.postMessageWithAdditionalObjects) {
+          wv.postMessageWithAdditionalObjects({ type: 'drop' }, files)
+        }
+      }}
       className="flex h-full w-full flex-col overflow-hidden bg-[#F7F8FA] text-neutral-900 dark:bg-[#141417] dark:text-neutral-100"
     >
       {/* Ultra-minimal 44px Titlebar */}
@@ -1151,8 +1163,8 @@ export default function App() {
 
       {/* BATCH MULTI-ARCHIVE EXTRACT VIEW */}
       {view === 'batch' && (
-        <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-6">
-          <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-[0_2px_12px_rgba(0,0,0,0.03)] ring-1 ring-black/[0.06] dark:bg-[#1B1B20] dark:shadow-none dark:ring-white/[0.08]">
+        <main className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-6 py-6">
+          <div className="my-auto w-full max-w-lg rounded-2xl bg-white p-6 shadow-[0_2px_12px_rgba(0,0,0,0.03)] ring-1 ring-black/[0.06] dark:bg-[#1B1B20] dark:shadow-none dark:ring-white/[0.08]">
             <h2 className="text-[15px] font-semibold">批量解压 · {batchArchives.length} 个压缩包</h2>
             <p className="mt-1 text-xs text-neutral-400">将自动调用 PwFree 解密并分别解压到各自同名文件夹</p>
 
@@ -1211,8 +1223,8 @@ export default function App() {
 
       {/* CLEAN COMPRESS WORKBENCH WITH FULL ADVANCED OPTIONS */}
       {view === 'compress' && (
-        <main className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-6">
-          <div className="w-full max-w-xl rounded-2xl bg-white p-6 shadow-[0_2px_12px_rgba(0,0,0,0.03)] ring-1 ring-black/[0.06] dark:bg-[#1B1B20] dark:shadow-none dark:ring-white/[0.08]">
+        <main className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-6 py-6">
+          <div className="my-auto w-full max-w-xl rounded-2xl bg-white p-6 shadow-[0_2px_12px_rgba(0,0,0,0.03)] ring-1 ring-black/[0.06] dark:bg-[#1B1B20] dark:shadow-none dark:ring-white/[0.08]">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-[15px] font-semibold">
                 新建压缩包
@@ -1305,11 +1317,28 @@ export default function App() {
             <div className="mt-5 space-y-4">
               <div>
                 <label className="mb-1.5 block text-xs text-neutral-500 dark:text-neutral-400">保存到</label>
-                <input
-                  value={compOutPath}
-                  onChange={(e) => setCompOutPath(e.target.value)}
-                  className="w-full rounded-xl border border-black/[0.09] bg-transparent px-3 py-2 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1]"
-                />
+                <div className="relative flex items-center">
+                  <input
+                    value={compOutPath}
+                    onChange={(e) => setCompOutPath(e.target.value)}
+                    placeholder="选择或输入压缩包保存路径..."
+                    className="w-full rounded-xl border border-black/[0.09] bg-transparent py-2 pl-3 pr-9 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1]"
+                  />
+                  <button
+                    type="button"
+                    title="选择保存目录"
+                    onClick={async () => {
+                      const res = await ipcCall<{ path: string | null }>('dialog.selectFolder')
+                      if (!res.path) return
+                      const dir = res.path.replace(/[\\/]+$/, '')
+                      const curName = compOutPath.trim().split(/[\\/]/).pop() || `archive.${compFormat}`
+                      setCompOutPath(`${dir}\\${curName}`)
+                    }}
+                    className="absolute right-1.5 flex h-7 w-7 items-center justify-center rounded-lg text-neutral-400 transition hover:bg-black/[0.06] hover:text-blue-600 dark:hover:bg-white/[0.08] dark:hover:text-blue-400"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">

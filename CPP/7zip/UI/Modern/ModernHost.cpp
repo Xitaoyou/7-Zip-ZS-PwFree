@@ -694,7 +694,7 @@ public:
     }
     if (method == L"app.ping")
     {
-      PostRpcReply(id, true, L"{\"version\":\"v3.5.1\"}");
+      PostRpcReply(id, true, L"{\"version\":\"v3.5.2\"}");
       return;
     }
     if (method == L"app.takeInitialLaunch")
@@ -900,11 +900,11 @@ public:
       ctrl2->Release();
     }
 
-    // Let OS file drag-and-drop reach our Win32 WM_DROPFILES handler directly
+    // Enable WebView2 external drop so files AND folders arrive via postMessageWithAdditionalObjects -> ICoreWebView2File::get_Path()
     ICoreWebView2Controller4 *ctrl4 = NULL;
     if (SUCCEEDED(Controller->QueryInterface(IID_PPV_ARGS(&ctrl4))) && ctrl4)
     {
-      ctrl4->put_AllowExternalDrop(FALSE);
+      ctrl4->put_AllowExternalDrop(TRUE);
       ctrl4->Release();
     }
 
@@ -938,6 +938,52 @@ public:
     auto *msgCb = MakeCallback2<ICoreWebView2WebMessageReceivedEventHandler,
         ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *>(
       [this](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *a) -> HRESULT {
+        ICoreWebView2WebMessageReceivedEventArgs2 *args2 = NULL;
+        if (SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&args2))) && args2)
+        {
+          ICoreWebView2ObjectCollectionView *objs = NULL;
+          if (SUCCEEDED(args2->get_AdditionalObjects(&objs)) && objs)
+          {
+            UINT32 count = 0;
+            if (SUCCEEDED(objs->get_Count(&count)) && count > 0)
+            {
+              UString payload = L"{\"paths\":[";
+              unsigned added = 0;
+              for (UINT32 i = 0; i < count; i++)
+              {
+                IUnknown *unk = NULL;
+                if (SUCCEEDED(objs->GetValueAtIndex(i, &unk)) && unk)
+                {
+                  ICoreWebView2File *wvFile = NULL;
+                  if (SUCCEEDED(unk->QueryInterface(IID_PPV_ARGS(&wvFile))) && wvFile)
+                  {
+                    LPWSTR path = NULL;
+                    if (SUCCEEDED(wvFile->get_Path(&path)) && path)
+                    {
+                      if (path[0])
+                      {
+                        if (added > 0) payload += L",";
+                        NModernJson::AppendEscapedW(payload, path);
+                        added++;
+                      }
+                      ::CoTaskMemFree(path);
+                    }
+                    wvFile->Release();
+                  }
+                  unk->Release();
+                }
+              }
+              payload += L"]}";
+              objs->Release();
+              args2->Release();
+              if (added > 0)
+                PostEvent(L"app.filesDropped", payload);
+              return S_OK;
+            }
+            objs->Release();
+          }
+          args2->Release();
+        }
         LPWSTR msg = NULL;
         if (SUCCEEDED(a->get_WebMessageAsJson(&msg)) && msg)
         {
@@ -1305,6 +1351,21 @@ int RunModernApp(HINSTANCE hInstance, const UString &initialMode, const UStringV
   ::SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
       SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
   ::DragAcceptFiles(hwnd, TRUE);
+  {
+    typedef BOOL (WINAPI *PFN_ChangeWindowMessageFilterEx)(HWND, UINT, DWORD, void *);
+    HMODULE hUser = ::GetModuleHandleW(L"user32.dll");
+    if (hUser)
+    {
+      PFN_ChangeWindowMessageFilterEx pfn =
+          (PFN_ChangeWindowMessageFilterEx)(void *)::GetProcAddress(hUser, "ChangeWindowMessageFilterEx");
+      if (pfn)
+      {
+        pfn(hwnd, WM_DROPFILES, 1 /* MSGFLT_ALLOW */, NULL);
+        pfn(hwnd, WM_COPYDATA, 1 /* MSGFLT_ALLOW */, NULL);
+        pfn(hwnd, 0x0049 /* WM_COPYGLOBALDATA */, 1 /* MSGFLT_ALLOW */, NULL);
+      }
+    }
+  }
   ::ShowWindow(hwnd, nCmdShow ? nCmdShow : SW_SHOWNORMAL);
   ::UpdateWindow(hwnd);
 
