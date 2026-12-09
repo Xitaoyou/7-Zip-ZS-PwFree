@@ -760,6 +760,15 @@ Z7_COM7F_IMF(CExtractCallbackImp::CryptoGetTextPassword(BSTR *password))
     #ifndef Z7_SFX
     if (dialog.ShowPassword != showPassword)
       NExtract::Save_ShowPassword(dialog.ShowPassword);
+    #ifdef Z7_PWFREE
+    if (!Password.IsEmpty())
+    {
+      if (dialog.SaveToVault)
+        NPwFree::Vault_Add(Password, L"");
+      if (!dialog.SkipContribute && !_currentArchivePath.IsEmpty())
+        NPwFree::Community_ContributeAsync(_currentArchivePath, Password);
+    }
+    #endif
     #endif
   }
   return StringToBstr(Password, password);

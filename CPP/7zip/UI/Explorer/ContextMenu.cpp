@@ -942,7 +942,7 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
         {
           CCommandMapItem cmi;
           cmi.Folder = baseFolder + specFolder;
-          UString s(L"\u667A\u80FD\u89E3\u538B");
+          UString s(L"\u667A\u80FD\u89E3\u538B\u5230\u5F53\u524D\u76EE\u5F55");
           AddCommand(kExtractTo, mainString, cmi);
           Set_UserString_in_LastCommand(s);
           MyInsertMenu(popupMenu, subIndex++, currentCommandID++, s, bitmap);

@@ -14,16 +14,17 @@ import { SettingsModal, type SettingsTabKey } from './SettingsModal'
 type ViewMode = 'home' | 'archive' | 'compress' | 'batch'
 
 const EXPAND_LEVELS = [
-  { label: '仅存储', value: 0 },
-  { label: '快速压缩', value: 1 },
-  { label: '标准压缩', value: 5 },
+  { label: '仅存储 (最快)', value: 0 },
+  { label: '极速压缩', value: 1 },
+  { label: '快速压缩', value: 3 },
+  { label: '标准压缩 (推荐)', value: 5 },
   { label: '极限压缩', value: 9 },
   { label: '膨胀 2x (200%)', value: 1002 },
-  { label: '膨胀 3x (300%)', value: 1003 },
   { label: '膨胀 5x (500%)', value: 1005 },
-  { label: '膨胀 10x (1000%)', value: 1010 },
   { label: '极限膨胀 (~210x)', value: 1999 },
 ]
+
+const hasNonAscii = (s: string) => /[^\x00-\x7F]/.test(s)
 
 function formatTotalBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -195,12 +196,10 @@ export default function App() {
         skipContribute: optOutContrib,
       })
       if (res.needPassword) {
+        setClipSuggestion(null)
         setNeedPwPath(path)
         setView('archive')
         loadVault()
-        ipcCall<{ text: string | null }>('shell.getClipboardShortText')
-          .then((c) => setClipSuggestion(c.text || null))
-          .catch(() => {})
         return
       }
       setArcInfo(res)
@@ -494,9 +493,7 @@ export default function App() {
     if (arcInfo.encrypted && !arcInfo.pwSource && !pwInput) {
       loadVault()
       setShowPwModalAdv(false)
-      ipcCall<{ text: string | null }>('shell.getClipboardShortText')
-        .then((c) => setClipSuggestion(c.text || null))
-        .catch(() => {})
+      setClipSuggestion(null)
       setExtractPwPrompt({ pickDir })
       return
     }
@@ -916,35 +913,7 @@ export default function App() {
                   </button>
                 )}
                 <div className="mt-3 space-y-1.5">
-                  <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
-                    <input type="checkbox" checked={savePwToVault} onChange={(e) => setSavePwToVault(e.target.checked)} className="accent-blue-600" />
-                    记住到常用密码本
-                  </label>
-                  {communityUploadEnabled && (
-                    <div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[10px] text-neutral-400">
-                          {skipContribute ? '本次不共享密码' : '解锁后将匿名共享指纹密码'}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setShowPwModalAdv(!showPwModalAdv)}
-                          className="inline-flex items-center gap-0.5 text-[11px] text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-300"
-                        >
-                          高级
-                          {showPwModalAdv ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-                        </button>
-                      </div>
-                      {showPwModalAdv && (
-                        <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
-                          <input type="checkbox" checked={skipContribute} onChange={(e) => setSkipContribute(e.target.checked)} className="accent-blue-600" />
-                          本次不贡献到云端密码本
-                        </label>
-                      )}
-                    </div>
-                  )}
-                  {/* Layer 3: Smart Unlock Progression (Cloud -> Local -> Recovery) */}
-                  <div className="pt-2">
+                  <div className="pt-1">
                     <div className="mb-2 text-[10px] text-neutral-400">
                       不知道密码？按速度由快到慢尝试智能解锁
                     </div>
@@ -991,6 +960,30 @@ export default function App() {
                     {unlockMsg && (
                       <div className="mt-2 rounded-lg bg-black/[0.04] px-2.5 py-1.5 text-[11px] text-neutral-600 dark:bg-white/[0.06] dark:text-neutral-300">
                         {unlockMsg}
+                      </div>
+                    )}
+                  </div>
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowPwModalAdv(!showPwModalAdv)}
+                      className="inline-flex items-center gap-1 text-[11px] text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-300"
+                    >
+                      高级
+                      {showPwModalAdv ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                    </button>
+                    {showPwModalAdv && (
+                      <div className="mt-1.5 space-y-1.5 rounded-xl bg-black/[0.03] px-3 py-2 dark:bg-white/[0.04]">
+                        <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
+                          <input type="checkbox" checked={savePwToVault} onChange={(e) => setSavePwToVault(e.target.checked)} className="accent-blue-600" />
+                          记住到常用密码本
+                        </label>
+                        {communityUploadEnabled && (
+                          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
+                            <input type="checkbox" checked={skipContribute} onChange={(e) => setSkipContribute(e.target.checked)} className="accent-blue-600" />
+                            本次不贡献到云端密码本
+                          </label>
+                        )}
                       </div>
                     )}
                   </div>
@@ -1442,7 +1435,7 @@ export default function App() {
             {/* Scenario-based 1-click compression presets */}
             <div className="mt-3.5 grid grid-cols-3 gap-2">
               {[
-                { id: 'fast', label: '极速打包', sub: 'ZSTD · 极快', fmt: 'zst', lv: 1, method: 'ZSTD', solid: 'auto' as const },
+                { id: 'fast', label: '极速打包', sub: '7Z · ZSTD 极快', fmt: '7z', lv: 1, method: 'ZSTD', solid: 'off' as const },
                 { id: 'compat', label: '通用兼容', sub: 'ZIP · 标准', fmt: 'zip', lv: 5, method: 'Deflate', solid: 'auto' as const },
                 { id: 'ultra', label: '最小体积', sub: '7Z · 极限', fmt: '7z', lv: 9, method: 'LZMA2', solid: 'on' as const },
               ].map((pr) => (
@@ -1546,11 +1539,12 @@ export default function App() {
                     <input
                       type="text"
                       autoComplete="off"
-                      value={compPw}
+                      disabled={compFormat === 'tar'}
+                      value={compFormat === 'tar' ? '' : compPw}
                       onChange={(e) => setCompPw(e.target.value)}
-                      placeholder="留空不加密，支持中英文密码"
+                      placeholder={compFormat === 'tar' ? 'TAR 格式不支持密码加密' : (compFormat === '7z' ? '留空不加密，支持中英文密码' : '留空不加密，ZIP 仅支持英文/数字密码')}
                       style={showPw ? undefined : ({ WebkitTextSecurity: 'disc' } as CSSProperties)}
-                      className="w-full rounded-xl border border-black/[0.09] bg-transparent py-2 pl-3 pr-16 text-xs outline-none focus:border-blue-500 dark:border-white/[0.1]"
+                      className="w-full rounded-xl border border-black/[0.09] bg-transparent py-2 pl-3 pr-16 text-xs outline-none focus:border-blue-500 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.1]"
                     />
                     <div className="absolute right-1.5 flex items-center gap-0.5">
                       <button
@@ -1571,6 +1565,21 @@ export default function App() {
                       </button>
                     </div>
                   </div>
+                  {compFormat === 'zip' && hasNonAscii(compPw) && (
+                    <div className="mt-1.5 flex items-center justify-between gap-2 rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                      <span>ZIP 格式仅支持英文/数字密码，中文密码请切换为 7Z</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCompFormat('7z')
+                          setCompOutPath((prev) => prev.replace(/\.(zip|7z|tar|zst|zstd|lz4|lz5|br|xz|gz|bz2|wim|exe)$/i, '.7z'))
+                        }}
+                        className="shrink-0 rounded-md bg-amber-600 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-amber-700"
+                      >
+                        切换为 7Z
+                      </button>
+                    </div>
+                  )}
                   {pwDropOpen === 'compress' && (
                     <div className="absolute left-0 right-0 top-full z-20 mt-1 max-h-40 overflow-y-auto rounded-xl border border-black/10 bg-white p-1 shadow-xl dark:border-white/10 dark:bg-neutral-800">
                       {vaultEntries.length === 0 ? (
@@ -1632,7 +1641,7 @@ export default function App() {
                         <option value="zip">ZIP</option>
                         <option value="7z">7Z</option>
                         <option value="tar">TAR</option>
-                        <option value="zst">Zstandard (.zst)</option>
+                        <option value="zstd">Zstandard (.zstd)</option>
                         <option value="lz4">LZ4 (.lz4)</option>
                         <option value="lz5">LZ5 (.lz5)</option>
                         <option value="br">Brotli (.br)</option>
@@ -1826,7 +1835,7 @@ export default function App() {
               )}
 
               <button
-                disabled={compInputs.length === 0 || !compOutPath.trim()}
+                disabled={compInputs.length === 0 || !compOutPath.trim() || (compFormat === 'zip' && hasNonAscii(compPw))}
                 onClick={triggerCompress}
                 className="w-full rounded-xl bg-blue-600 py-2.5 text-[13px] font-medium text-white transition hover:bg-blue-700 active:scale-[0.99] disabled:opacity-45"
               >
@@ -1935,35 +1944,8 @@ export default function App() {
               </button>
             )}
             <div className="mt-3 space-y-1.5">
-              <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
-                <input type="checkbox" checked={savePwToVault} onChange={(e) => setSavePwToVault(e.target.checked)} className="accent-blue-600" />
-                记住到常用密码本
-              </label>
-              {communityUploadEnabled && (
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10px] text-neutral-400">
-                      {skipContribute ? '本次不共享密码' : '解锁后将匿名共享指纹密码'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setShowPwModalAdv(!showPwModalAdv)}
-                      className="inline-flex items-center gap-0.5 text-[11px] text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-300"
-                    >
-                      高级
-                      {showPwModalAdv ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-                    </button>
-                  </div>
-                  {showPwModalAdv && (
-                    <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
-                      <input type="checkbox" checked={skipContribute} onChange={(e) => setSkipContribute(e.target.checked)} className="accent-blue-600" />
-                      本次不贡献到云端密码本
-                    </label>
-                  )}
-                </div>
-              )}
               {arcInfo?.path && (
-                <div className="pt-2">
+                <div className="pt-1">
                   <div className="mb-2 text-[10px] text-neutral-400">
                     不知道密码？按速度由快到慢尝试智能解锁
                   </div>
@@ -2025,6 +2007,30 @@ export default function App() {
                   )}
                 </div>
               )}
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPwModalAdv(!showPwModalAdv)}
+                  className="inline-flex items-center gap-1 text-[11px] text-neutral-400 hover:text-neutral-600 dark:hover:text-neutral-300"
+                >
+                  高级
+                  {showPwModalAdv ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                </button>
+                {showPwModalAdv && (
+                  <div className="mt-1.5 space-y-1.5 rounded-xl bg-black/[0.03] px-3 py-2 dark:bg-white/[0.04]">
+                    <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
+                      <input type="checkbox" checked={savePwToVault} onChange={(e) => setSavePwToVault(e.target.checked)} className="accent-blue-600" />
+                      记住到常用密码本
+                    </label>
+                    {communityUploadEnabled && (
+                      <label className="flex cursor-pointer items-center gap-1.5 text-xs text-neutral-500">
+                        <input type="checkbox" checked={skipContribute} onChange={(e) => setSkipContribute(e.target.checked)} className="accent-blue-600" />
+                        本次不贡献到云端密码本
+                      </label>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
             <div className="mt-4 flex justify-end gap-2">
               <button

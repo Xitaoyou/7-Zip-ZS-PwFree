@@ -254,9 +254,7 @@ HRESULT CompressFiles(
 
       if (fastRc)
       {
-        params += " -mx=1 -mmt=on";
-        if (arcType == L"7z")
-          params += " -md=4m";
+        params += " -mx=0 -mmt=on";
       }
       else
       {

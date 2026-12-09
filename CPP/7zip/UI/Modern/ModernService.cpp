@@ -2367,7 +2367,7 @@ struct CModernService::Impl
       UString outTrim = curOut;
       while (outTrim.Len() > 3 && (outTrim.Back() == L'\\' || outTrim.Back() == L'/'))
         outTrim.DeleteBack();
-      UString args = L"x -spe -aoa ";
+      UString args = L"x -spe ";
       if (motw) args += L"-snz ";
       args += L"-o";
       args += QuoteArg(outTrim);
@@ -3669,7 +3669,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     arg->Str1 = taskId;
     arg->Str2 = params.GetStr(L"outDir");
     arg->Str3 = params.GetStr(L"password");
-    arg->Str4 = params.GetStr(L"overwriteMode", L"overwrite");
+    arg->Str4 = params.GetStr(L"overwriteMode", L"ask");
     arg->Str5 = params.GetStr(L"pathMode", L"full");
     arg->Bool1 = params.GetBool(L"toSubfolder", true);
     arg->Bool2 = params.GetBool(L"deleteAfter", false);
