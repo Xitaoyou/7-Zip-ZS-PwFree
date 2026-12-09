@@ -116,7 +116,7 @@ export default function App() {
   const [openFolder, setOpenFolder] = useState(true)
   const [deleteAfterExt, setDeleteAfterExt] = useState(false)
   const [extAdvanced, setExtAdvanced] = useState(false)
-  const [extOverwrite, setExtOverwrite] = useState<'overwrite' | 'skip' | 'rename'>('overwrite')
+  const [extOverwrite, setExtOverwrite] = useState<'ask' | 'overwrite' | 'skip' | 'rename'>('ask')
   const [extPathMode, setExtPathMode] = useState<'full' | 'none'>('full')
   const [extMotw, setExtMotw] = useState(true)
 
@@ -347,7 +347,7 @@ export default function App() {
         openArchive(ev.path, ev.password, arcCodepage, false, true)
       } else if (arcInfo && arcInfo.path === ev.path) {
         setPwInput(ev.password)
-        setArcInfo((prev) => (prev && prev.path === ev.path ? { ...prev, pwSource: ev.pwSource || 'cloud' } : prev))
+        setArcInfo((prev) => (prev && prev.path === ev.path ? { ...prev, pwSource: ev.pwSource || 'clipboard' } : prev))
       }
     })
     const offEdited = ipcOn<{ ok: boolean }>('archive.edited', () => {
@@ -1142,9 +1142,10 @@ export default function App() {
                     <span className="text-[11px] text-neutral-400">覆盖策略</span>
                     <select
                       value={extOverwrite}
-                      onChange={(e) => setExtOverwrite(e.target.value as 'overwrite' | 'skip' | 'rename')}
+                      onChange={(e) => setExtOverwrite(e.target.value as 'ask' | 'overwrite' | 'skip' | 'rename')}
                       className="rounded-md border border-black/10 bg-white px-2 py-0.5 text-[11px] dark:border-white/10 dark:bg-neutral-800"
                     >
+                      <option value="ask">每次询问（推荐）</option>
                       <option value="overwrite">全部覆盖</option>
                       <option value="skip">跳过已有</option>
                       <option value="rename">自动重命名</option>

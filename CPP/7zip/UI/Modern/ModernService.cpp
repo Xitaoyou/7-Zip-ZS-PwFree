@@ -1198,7 +1198,6 @@ struct CModernService::Impl
   {
     Impl *Svc;
     UString ArcPath;
-    bool HeadersEncrypted;
   };
 
   static DWORD WINAPI BgUnlockThreadProc(LPVOID lp)
@@ -1206,47 +1205,51 @@ struct CModernService::Impl
     CBgUnlockArg *arg = (CBgUnlockArg *)lp;
     if (!arg) return 0;
     #ifdef Z7_PWFREE
-    NFind::CFileInfo fi;
-    UInt64 fsize = 0, fmtime = 0;
-    if (fi.Find(us2fs(arg->ArcPath)))
+    if (::InterlockedCompareExchange(&arg->Svc->BgUnlockCancelFlag, 0, 0) == 0 &&
+        ::InterlockedCompareExchange(&arg->Svc->ShutdownFlag, 0, 0) == 0 &&
+        ::OpenClipboard(NULL))
     {
-      fsize = fi.Size;
-      fmtime = ((UInt64)fi.MTime.dwHighDateTime << 32) | fi.MTime.dwLowDateTime;
-    }
-    NPwFree::CRequest req;
-    FString fPath = us2fs(arg->ArcPath);
-    req.ArcPath = &fPath;
-    req.Size = fsize;
-    req.MTime = fmtime;
-    req.FormatIndex = (UInt32)(Int32)-1;
-    req.HeadersEncrypted = arg->HeadersEncrypted;
-
-    NPwFree::CAnswer ans;
-    const HRESULT hr = NPwFree::Resolve(req, ans, &arg->Svc->BgUnlockCancelFlag);
-    if (hr == S_OK && !ans.Password.IsEmpty() &&
-        ::InterlockedCompareExchange(&arg->Svc->BgUnlockCancelFlag, 0, 0) == 0 &&
-        ::InterlockedCompareExchange(&arg->Svc->ShutdownFlag, 0, 0) == 0)
-    {
-      UString pwSrc;
-      for (unsigned i = 0; i < ans.ProviderName.Len(); i++)
-        pwSrc += (wchar_t)(Byte)ans.ProviderName[i];
-
-      ::EnterCriticalSection(&arg->Svc->Cs);
-      if (arg->Svc->ArcPath == arg->ArcPath)
+      HANDLE hClip = ::GetClipboardData(CF_UNICODETEXT);
+      UString clipPw;
+      if (hClip)
       {
-        arg->Svc->ArcPassword = ans.Password;
-        arg->Svc->PwSource = pwSrc;
+        const wchar_t *ws = (const wchar_t *)::GlobalLock(hClip);
+        if (ws)
+        {
+          clipPw = ws;
+          ::GlobalUnlock(hClip);
+        }
       }
-      ::LeaveCriticalSection(&arg->Svc->Cs);
+      ::CloseClipboard();
+      clipPw.Trim();
+      if (!clipPw.IsEmpty() && clipPw.Len() <= 128 &&
+          ::InterlockedCompareExchange(&arg->Svc->BgUnlockCancelFlag, 0, 0) == 0)
+      {
+        AString utf8;
+        ConvertUnicodeToUTF8(clipPw, utf8);
+        NPwFree::IVerify *ver = NPwFree::CreateVerifier(us2fs(arg->ArcPath), (UInt32)(Int32)-1);
+        const bool ok = (ver && ver->Check((const Byte *)(const char *)utf8, utf8.Len()));
+        delete ver;
+        if (ok &&
+            ::InterlockedCompareExchange(&arg->Svc->BgUnlockCancelFlag, 0, 0) == 0 &&
+            ::InterlockedCompareExchange(&arg->Svc->ShutdownFlag, 0, 0) == 0)
+        {
+          ::EnterCriticalSection(&arg->Svc->Cs);
+          if (arg->Svc->ArcPath == arg->ArcPath)
+          {
+            arg->Svc->ArcPassword = clipPw;
+            arg->Svc->PwSource = L"clipboard";
+          }
+          ::LeaveCriticalSection(&arg->Svc->Cs);
 
-      UString ev = L"{\"path\":";
-      NModernJson::AppendEscapedW(ev, arg->ArcPath);
-      ev += L",\"password\":";
-      NModernJson::AppendEscapedW(ev, ans.Password);
-      ev += L",\"pwSource\":";
-      NModernJson::AppendEscapedW(ev, pwSrc);
-      ev += L"}";
-      arg->Svc->Sink->SendEvent(L"archive.unlocked", ev);
+          UString ev = L"{\"path\":";
+          NModernJson::AppendEscapedW(ev, arg->ArcPath);
+          ev += L",\"password\":";
+          NModernJson::AppendEscapedW(ev, clipPw);
+          ev += L",\"pwSource\":\"clipboard\"}";
+          arg->Svc->Sink->SendEvent(L"archive.unlocked", ev);
+        }
+      }
     }
     #endif
     ::InterlockedDecrement(&arg->Svc->ActiveWorkers);
@@ -1254,24 +1257,19 @@ struct CModernService::Impl
     return 0;
   }
 
-  void StartSilentBgUnlock(const UString &path, bool headersEncrypted)
+  void StartSilentBgUnlock(const UString &path)
   {
     #ifdef Z7_PWFREE
-    NPwFree::CSettings pws;
-    pws.Load();
-    if (!pws.Enabled || (!pws.UseCloud && !pws.UseLocalDict))
-      return;
     ::InterlockedExchange(&BgUnlockCancelFlag, 0);
     CBgUnlockArg *arg = new CBgUnlockArg();
     arg->Svc = this;
     arg->ArcPath = path;
-    arg->HeadersEncrypted = headersEncrypted;
     ::InterlockedIncrement(&ActiveWorkers);
     HANDLE h = ::CreateThread(NULL, 0, BgUnlockThreadProc, arg, 0, NULL);
     if (h) ::CloseHandle(h);
     else { ::InterlockedDecrement(&ActiveWorkers); delete arg; }
     #else
-    (void)path; (void)headersEncrypted;
+    (void)path;
     #endif
   }
 
@@ -1470,9 +1468,9 @@ struct CModernService::Impl
     res += L"}";
     Sink->SendRpcReply(id, true, res);
 
-    // Non-header encrypted archive (e.g. ZIP): silently unlock in background without disturbing user!
+    // Non-header encrypted archive (e.g. ZIP): silently try 1-shot clipboard unlock in background without disturbing user!
     if (enc && pass.IsEmpty())
-      StartSilentBgUnlock(finalPath, false);
+      StartSilentBgUnlock(finalPath);
   }
 
   void HandleQueryEntries(Int64 id, UString dir, UString search, unsigned offset, unsigned limit)
@@ -1672,10 +1670,10 @@ struct CModernService::Impl
 
       UString args = (pathMode == L"none") ? L"e " : L"x ";
       args += L"-spe ";
-      if (overwriteMode == L"skip") args += L"-aos ";
+      if (overwriteMode == L"overwrite") args += L"-aoa ";
+      else if (overwriteMode == L"skip") args += L"-aos ";
       else if (overwriteMode == L"rename") args += L"-aou ";
       else if (overwriteMode == L"renameExisting") args += L"-aot ";
-      else args += L"-aoa ";
       if (motw) args += L"-snz ";
       if (!arcCp.IsEmpty() && arcCp != L"auto")
       {
