@@ -68,12 +68,32 @@ export interface AppSettings {
   contextMenuCascaded: boolean;
   fastRightClickCompress?: boolean;
   showRecoveryHint?: boolean;
+  /**
+   * Native contract field (settings.get / settings.set round-trip it when the
+   * host build supports it). Older hosts omit it, which is why it is optional.
+   * The UI treats `undefined` as "onboarding state unknown" and falls back to
+   * the persisted local flag instead of showing the modal spuriously.
+   */
+  onboardingCompleted?: boolean;
   version: string;
 }
 
+/** Options accepted by {@link ipcCall}. */
+export interface IpcCallOptions {
+  /**
+   * Milliseconds to wait for the host reply.
+   * Defaults to {@link DEFAULT_IPC_TIMEOUT_MS}; pass `0` to wait forever.
+   */
+  timeoutMs?: number;
+}
+
+export const DEFAULT_IPC_TIMEOUT_MS = 30_000;
+
 type PendingCall = {
+  method: string;
   resolve: (val: unknown) => void;
   reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout> | null;
 };
 
 let seq = 1;
@@ -91,41 +111,112 @@ declare global {
   }
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Shape of a message coming back from the native host. */
+type InboundMessage = {
+  id?: unknown;
+  event?: unknown;
+  ok?: unknown;
+  result?: unknown;
+  error?: unknown;
+  payload?: unknown;
+};
+
 let initialized = false;
 function ensureInit() {
   if (initialized) return;
   initialized = true;
   window.chrome?.webview?.addEventListener('message', (ev) => {
-    const msg = ev.data as { id?: number; event?: string; ok?: boolean; result?: unknown; error?: string; payload?: unknown };
-    if (!msg) return;
-    if (typeof msg.id === 'number') {
-      const p = pending.get(msg.id);
-      if (p) {
-        pending.delete(msg.id);
-        if (msg.ok) p.resolve(msg.result);
-        else p.reject(new Error(msg.error || 'IPC error'));
+    const raw = ev?.data;
+    // Anything that is not a plain object is not part of the protocol.
+    if (!isPlainObject(raw)) return;
+    const msg = raw as InboundMessage;
+
+    if (typeof msg.id === 'number' && Number.isFinite(msg.id)) {
+      const call = pending.get(msg.id);
+      // Unknown or already-settled id (e.g. it timed out): drop silently.
+      if (!call) return;
+      pending.delete(msg.id);
+      if (call.timer !== null) clearTimeout(call.timer);
+      if (msg.ok === true) {
+        call.resolve(msg.result);
+      } else {
+        const detail = typeof msg.error === 'string' && msg.error.length > 0 ? msg.error : 'IPC error';
+        call.reject(new Error(`${detail} (${call.method})`));
       }
       return;
     }
-    if (msg.event) {
+
+    if (typeof msg.event === 'string') {
       const set = listeners.get(msg.event);
-      if (set) {
-        set.forEach((fn) => fn(msg.payload));
+      if (!set) return;
+      // Iterate a copy: a listener that unsubscribes itself must not mutate the
+      // set while it is being traversed.
+      for (const fn of Array.from(set)) {
+        try {
+          fn(msg.payload);
+        } catch (err) {
+          // One broken listener must not stop delivery to the others.
+          console.error(`ipcOn("${msg.event}") listener failed`, err);
+        }
       }
     }
   });
 }
 
-export function ipcCall<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+/**
+ * Invoke a native RPC method.
+ *
+ * A reply that never arrives must not leak the entry in {@link pending} or
+ * leave the caller hanging forever, so every call is bounded by `timeoutMs`
+ * (default 30s, `0` disables). Long-running host operations that can legally
+ * exceed the default — archive.open with cloud + dictionary unlocking, for
+ * example — must pass an explicit value.
+ */
+export function ipcCall<T = unknown>(
+  method: string,
+  params: Record<string, unknown> = {},
+  options: IpcCallOptions = {},
+): Promise<T> {
   ensureInit();
+  const requested = options.timeoutMs;
+  const timeoutMs =
+    typeof requested === 'number' && Number.isFinite(requested) && requested >= 0
+      ? requested
+      : DEFAULT_IPC_TIMEOUT_MS;
   const id = seq++;
+
   return new Promise<T>((resolve, reject) => {
-    if (!window.chrome?.webview) {
+    const bridge = window.chrome?.webview;
+    if (!bridge) {
       reject(new Error('WebView2 bridge unavailable'));
       return;
     }
-    pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-    window.chrome.webview.postMessage({ id, method, params });
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        // Only settle if this call is still outstanding.
+        if (!pending.has(id)) return;
+        pending.delete(id);
+        reject(new Error(`IPC timeout after ${timeoutMs}ms (${method})`));
+      }, timeoutMs);
+    }
+
+    pending.set(id, { method, resolve: resolve as (v: unknown) => void, reject, timer });
+
+    try {
+      bridge.postMessage({ id, method, params });
+    } catch (err) {
+      // postMessage is expected to be side-effect free; if it throws the reply
+      // can never arrive, so settle now instead of waiting for the timeout.
+      pending.delete(id);
+      if (timer !== null) clearTimeout(timer);
+      reject(err instanceof Error ? err : new Error(String(err)));
+    }
   });
 }
 

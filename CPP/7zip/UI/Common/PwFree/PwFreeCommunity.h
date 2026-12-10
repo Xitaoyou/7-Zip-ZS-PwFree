@@ -24,8 +24,7 @@ unsigned Community_SyncDelta(bool forceNow, UInt64 *outCursor = NULL);
 // Loads locally cached incremental community wordlist into 'outPasswords'.
 bool Community_LoadCachedDelta(CObjectVector<UString> &outPasswords);
 
-// Opt-in async contribution: if CommunityUpload is enabled in settings, spawns a
-// detached background thread to upload (fullHash, fileSize, password). Never blocks.
+// Starts an asynchronous contribution after checking onboarding and upload consent.
 void Community_ContributeAsync(const FString &arcPath, const UString &password);
 
 // Returns current local delta cursor & cached wordlist count.

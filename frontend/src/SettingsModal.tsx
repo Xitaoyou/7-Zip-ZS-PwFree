@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import {
   CheckCircle2, ChevronDown, ChevronRight, Copy, Cpu, ExternalLink, Eye, EyeOff,
   FileType2, FolderArchive, Hash, KeyRound, MousePointerClick, Plus, RefreshCw,
@@ -20,6 +20,11 @@ type TabKey = SettingsTabKey
 export function SettingsModal({ initialTab = 'general', initialToolPath = '', onClose, onSettingsChanged }: Props) {
   const [tab, setTab] = useState<TabKey>(initialTab)
   const [cfg, setCfg] = useState<AppSettings | null>(null)
+  const [loadError, setLoadError] = useState('')
+  // True while a settings.set round-trip is in flight; blocks a second write so
+  // two rapid toggles cannot land out of order.
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState('')
   const [updStatus, setUpdStatus] = useState<string>('')
   const [downloadUrl, setDownloadUrl] = useState<string>('')
   const [checking, setChecking] = useState(false)
@@ -29,10 +34,16 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
   const [vault, setVault] = useState<VaultEntry[]>([])
   const [newPw, setNewPw] = useState('')
   const [newNote, setNewNote] = useState('')
-  const [showPlain, setShowPlain] = useState(false)
+  /**
+   * Per-row reveal. A single global toggle used to unmask every stored password
+   * at once, which turned one click into a full vault disclosure while
+   * screen-sharing.
+   */
+  const [revealed, setRevealed] = useState<Set<string>>(new Set())
   const [showImport, setShowImport] = useState(false)
   const [importText, setImportText] = useState('')
   const [vaultMsg, setVaultMsg] = useState('')
+  const [confirmExport, setConfirmExport] = useState(false)
 
   // File Associations state
   const [assocList, setAssocList] = useState<AssocFormat[]>([])
@@ -67,27 +78,55 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
   const reloadVault = () => {
     ipcCall<{ entries: VaultEntry[] }>('vault.list')
       .then((r) => setVault(r.entries || []))
-      .catch(() => {})
+      .catch(() => setVaultMsg('读取密码本失败'))
   }
 
   const reloadAssoc = () => {
     ipcCall<{ formats: AssocFormat[] }>('assoc.get')
       .then((r) => setAssocList(r.formats || []))
-      .catch(() => {})
+      .catch(() => setAssocMsg('读取文件关联失败'))
   }
 
   const reloadWin11Status = () => {
     ipcCall<{ registered: boolean; available: boolean }>('win11menu.status')
       .then(setWin11Status)
-      .catch(() => {})
+      .catch(() => setWin11Msg('读取右键菜单状态失败'))
   }
 
+  /**
+   * Load the settings once. A failure keeps the panel on an explicit error state
+   * with a retry button instead of the previous permanent "加载设置中...".
+   */
+  const loadSettings = useCallback(() => {
+    setLoadError('')
+    ipcCall<AppSettings>('settings.get')
+      .then((s) => {
+        setCfg(s)
+        setLoadError('')
+      })
+      .catch((e: unknown) => {
+        setLoadError(e instanceof Error ? e.message : '无法读取设置')
+      })
+  }, [])
+
   useEffect(() => {
-    ipcCall<AppSettings>('settings.get').then(setCfg).catch(() => {})
+    loadSettings()
     reloadVault()
     reloadAssoc()
     reloadWin11Status()
-  }, [])
+  }, [loadSettings])
+
+  // The panel is modal, so Escape must close it from anywhere inside — the
+  // window-level handler in App only knows about the App's own layers.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.stopPropagation()
+      onClose()
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [onClose])
 
   const applyAssoc = async (nextExts: string[], label: string) => {
     setAssocBusy(true)
@@ -102,25 +141,97 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
     }
   }
 
-  const save = (next: AppSettings) => {
+  /**
+   * Persist a settings change.
+   *
+   * The previous implementation was fire-and-forget: the UI state and the parent
+   * app were updated optimistically, the `settings.set` rejection was swallowed,
+   * and a failed write left the screen claiming a value the machine did not have.
+   * Now the write is awaited and a failure rolls the optimistic update back and
+   * says so.
+   */
+  const save = async (next: AppSettings) => {
+    const previous = cfg
+    if (!previous) return
     setCfg(next)
     onSettingsChanged(next)
-    ipcCall('settings.set', next as unknown as Record<string, unknown>).catch(() => {})
+    setSaveError('')
+    setSaving(true)
+    try {
+      await ipcCall('settings.set', next as unknown as Record<string, unknown>)
+    } catch (e: unknown) {
+      // Roll back to the last known-good configuration.
+      setCfg(previous)
+      onSettingsChanged(previous)
+      setSaveError(e instanceof Error ? e.message : '保存设置失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  /**
+   * Toggle cloud decryption and keep the upload opt-in consistent with it.
+   *
+   * Enabling cloud decryption turns anonymous contribution on (matching the
+   * native default and the onboarding copy); it stays a normal checkbox the user
+   * can clear afterwards. Disabling cloud decryption forces upload off, because
+   * a client that never talks to the vault must not write to it either.
+   */
+  const setCloudDecrypt = (enabled: boolean) => {
+    if (!cfg) return
+    if (enabled) {
+      void save({ ...cfg, pwFreeCloud: true, communityUpload: true })
+    } else {
+      void save({ ...cfg, pwFreeCloud: false, communityUpload: false })
+    }
+  }
+
+  /** Total switch: turning decryption off also parks the cloud toggle. */
+  const setPwFreeEnabled = (enabled: boolean) => {
+    if (!cfg) return
+    if (enabled) {
+      void save({ ...cfg, pwFreeEnabled: true })
+    } else {
+      void save({ ...cfg, pwFreeEnabled: false, pwFreeCloud: false, communityUpload: false })
+    }
   }
 
   const addVaultItem = async () => {
     const pw = newPw.trim()
     if (!pw) return
-    await ipcCall('vault.add', { password: pw, note: newNote.trim() }).catch(() => {})
-    setNewPw('')
-    setNewNote('')
-    setVaultMsg('已保存到加密密码本')
-    reloadVault()
+    try {
+      await ipcCall('vault.add', { password: pw, note: newNote.trim() })
+      setNewPw('')
+      setNewNote('')
+      setVaultMsg('已保存到加密密码本')
+      reloadVault()
+    } catch (e: unknown) {
+      setVaultMsg(e instanceof Error ? `保存失败：${e.message}` : '保存失败')
+    }
   }
 
   const removeVaultItem = async (password: string) => {
-    await ipcCall('vault.remove', { password }).catch(() => {})
-    reloadVault()
+    try {
+      await ipcCall('vault.remove', { password })
+      setRevealed((prev) => {
+        if (!prev.has(password)) return prev
+        const next = new Set(prev)
+        next.delete(password)
+        return next
+      })
+      reloadVault()
+    } catch (e: unknown) {
+      setVaultMsg(e instanceof Error ? `删除失败：${e.message}` : '删除失败')
+    }
+  }
+
+  const toggleReveal = (password: string) => {
+    setRevealed((prev) => {
+      const next = new Set(prev)
+      if (next.has(password)) next.delete(password)
+      else next.add(password)
+      return next
+    })
   }
 
   const doImport = async () => {
@@ -133,12 +244,20 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
   }
 
   const doExport = async () => {
-    const res = await ipcCall<{ text: string }>('vault.export').catch(() => ({ text: '' }))
-    if (res.text) {
-      await navigator.clipboard?.writeText(res.text).catch(() => {})
-      setVaultMsg('已复制全部常用密码到剪贴板')
-    } else {
-      setVaultMsg('当前密码本为空')
+    try {
+      const res = await ipcCall<{ text: string }>('vault.export')
+      if (!res.text) {
+        setVaultMsg('当前密码本为空')
+        return
+      }
+      if (!navigator.clipboard) {
+        setVaultMsg('当前环境不支持剪贴板写入，请改用文件导出')
+        return
+      }
+      await navigator.clipboard.writeText(res.text)
+      setVaultMsg('已复制全部常用密码到剪贴板，请尽快清空剪贴板')
+    } catch (e: unknown) {
+      setVaultMsg(e instanceof Error ? `导出失败：${e.message}` : '导出失败')
     }
   }
 
@@ -202,7 +321,10 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
       <div className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-black/10 bg-white shadow-2xl dark:border-white/10 dark:bg-neutral-900">
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between border-b border-black/[0.06] px-5 py-3.5 dark:border-white/[0.08]">
-          <h2 className="text-[15px] font-semibold">设置中心</h2>
+          <div className="flex items-center gap-2">
+            <h2 className="text-[15px] font-semibold">设置中心</h2>
+            {saving && <span className="text-[11px] text-neutral-400">保存中…</span>}
+          </div>
           <button
             onClick={onClose}
             className="flex h-7 w-7 items-center justify-center rounded-lg text-neutral-500 transition hover:bg-black/5 dark:text-neutral-400 dark:hover:bg-white/10"
@@ -237,8 +359,28 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
 
           {/* Content */}
           <div className="flex-1 overflow-y-auto p-5 text-[13px]">
+            {saveError && (
+              <div className="mb-3 flex items-start justify-between gap-2 rounded-xl border border-red-500/40 bg-red-500/[0.08] px-3 py-2 text-[11px] text-red-700 dark:text-red-400">
+                <span className="break-all">保存设置失败，已还原为上一次的配置：{saveError}</span>
+                <button onClick={() => setSaveError('')} className="shrink-0 font-medium hover:underline">知道了</button>
+              </div>
+            )}
             {!cfg ? (
-              <div className="py-12 text-center text-xs text-neutral-400">加载设置中...</div>
+              <div className="py-12 text-center text-xs text-neutral-400">
+                {loadError ? (
+                  <>
+                    <div className="mb-2 text-red-600 dark:text-red-400">无法读取设置：{loadError}</div>
+                    <button
+                      onClick={loadSettings}
+                      className="rounded-lg border border-black/10 px-3 py-1 text-[11px] text-neutral-600 hover:bg-black/5 dark:border-white/10 dark:text-neutral-300 dark:hover:bg-white/5"
+                    >
+                      重试
+                    </button>
+                  </>
+                ) : (
+                  '加载设置中...'
+                )}
+              </div>
             ) : (
               <>
                 {tab === 'general' && (
@@ -249,7 +391,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         {(['system', 'light', 'dark'] as const).map((t) => (
                           <button
                             key={t}
-                            onClick={() => save({ ...cfg, theme: t })}
+                            onClick={() => void save({ ...cfg, theme: t })}
                             className={`rounded-xl border px-3 py-2 text-xs font-medium transition ${
                               cfg.theme === t
                                 ? 'border-blue-500 bg-blue-500/10 text-blue-600 dark:text-blue-400'
@@ -272,7 +414,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         <input
                           type="checkbox"
                           checked={cfg.defaultSmartExtract}
-                          onChange={(e) => save({ ...cfg, defaultSmartExtract: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, defaultSmartExtract: e.target.checked })}
                           className="h-4 w-4 shrink-0 accent-blue-600"
                         />
                       </label>
@@ -282,7 +424,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                           type="checkbox"
                           disabled={cfg.defaultSmartExtract}
                           checked={cfg.defaultToSubfolder}
-                          onChange={(e) => save({ ...cfg, defaultToSubfolder: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, defaultToSubfolder: e.target.checked })}
                           className="h-4 w-4 accent-blue-600"
                         />
                       </label>
@@ -291,7 +433,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         <input
                           type="checkbox"
                           checked={cfg.defaultOpenFolder}
-                          onChange={(e) => save({ ...cfg, defaultOpenFolder: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, defaultOpenFolder: e.target.checked })}
                           className="h-4 w-4 accent-blue-600"
                         />
                       </label>
@@ -303,7 +445,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         <input
                           type="checkbox"
                           checked={cfg.defaultDeleteAfter}
-                          onChange={(e) => save({ ...cfg, defaultDeleteAfter: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, defaultDeleteAfter: e.target.checked })}
                           className="h-4 w-4 shrink-0 accent-blue-600"
                         />
                       </label>
@@ -398,13 +540,6 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                       </div>
                       <div className="flex items-center gap-1.5">
                         <button
-                          onClick={() => setShowPlain(!showPlain)}
-                          title={showPlain ? '隐藏明文' : '显示明文'}
-                          className="rounded-lg border border-black/10 p-1.5 text-neutral-500 hover:bg-black/5 dark:border-white/10 dark:hover:bg-white/5"
-                        >
-                          {showPlain ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                        </button>
-                        <button
                           onClick={() => setShowImport(!showImport)}
                           title="批量导入"
                           className="inline-flex items-center gap-1 rounded-lg border border-black/10 px-2 py-1 text-[11px] text-neutral-600 hover:bg-black/5 dark:border-white/10 dark:text-neutral-300 dark:hover:bg-white/5"
@@ -413,7 +548,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                           导入
                         </button>
                         <button
-                          onClick={doExport}
+                          onClick={() => setConfirmExport(true)}
                           title="复制导出"
                           className="inline-flex items-center gap-1 rounded-lg border border-black/10 px-2 py-1 text-[11px] text-neutral-600 hover:bg-black/5 dark:border-white/10 dark:text-neutral-300 dark:hover:bg-white/5"
                         >
@@ -422,6 +557,27 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         </button>
                       </div>
                     </div>
+
+                    {confirmExport && (
+                      <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/[0.08] p-3 text-[11px] text-amber-800 dark:text-amber-300">
+                        <div className="font-medium">确认把全部密码以明文复制到剪贴板？</div>
+                        <div className="text-amber-700/90 dark:text-amber-300/80">
+                          剪贴板对所有程序可读，且可能被剪贴板历史记录留存。共 {vault.length} 条。
+                        </div>
+                        <div className="flex justify-end gap-2">
+                          <button onClick={() => setConfirmExport(false)} className="px-2.5 py-1 text-neutral-500">取消</button>
+                          <button
+                            onClick={() => {
+                              setConfirmExport(false)
+                              void doExport()
+                            }}
+                            className="rounded-lg bg-amber-600 px-3 py-1 font-medium text-white hover:bg-amber-700"
+                          >
+                            确认导出
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Add form */}
                     <div className="flex gap-2">
@@ -473,14 +629,16 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                           暂无保存的常用密码
                         </div>
                       ) : (
-                        vault.map((v) => (
+                        vault.map((v, i) => {
+                          const plain = revealed.has(v.password)
+                          return (
                           <div
-                            key={v.password}
+                            key={`${i}:${v.password}`}
                             className="flex items-center justify-between gap-2 rounded-xl border border-black/[0.06] bg-neutral-50/70 px-3 py-2 text-xs dark:border-white/[0.07] dark:bg-neutral-800/40"
                           >
                             <div className="flex min-w-0 items-center gap-2">
                               <span className="truncate font-mono font-medium">
-                                {showPlain ? v.password : '•'.repeat(Math.min(12, Math.max(4, v.password.length)))}
+                                {plain ? v.password : '•'.repeat(Math.min(12, Math.max(4, v.password.length)))}
                               </span>
                               {v.note && (
                                 <span className="truncate rounded-md bg-black/[0.05] px-1.5 py-0.5 text-[10px] text-neutral-500 dark:bg-white/[0.07] dark:text-neutral-400">
@@ -488,15 +646,25 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                                 </span>
                               )}
                             </div>
-                            <button
-                              onClick={() => removeVaultItem(v.password)}
-                              title="删除"
-                              className="shrink-0 rounded-md p-1 text-neutral-400 hover:bg-red-500/10 hover:text-red-500"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                onClick={() => toggleReveal(v.password)}
+                                title={plain ? '隐藏此条明文' : '显示此条明文'}
+                                className="rounded-md p-1 text-neutral-400 hover:bg-black/5 hover:text-neutral-700 dark:hover:bg-white/10 dark:hover:text-neutral-200"
+                              >
+                                {plain ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                              </button>
+                              <button
+                                onClick={() => removeVaultItem(v.password)}
+                                title="删除"
+                                className="rounded-md p-1 text-neutral-400 hover:bg-red-500/10 hover:text-red-500"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
                           </div>
-                        ))
+                          )
+                        })
                       )}
                     </div>
                   </div>
@@ -514,7 +682,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         <input
                           type="checkbox"
                           checked={cfg.contextMenuIcons}
-                          onChange={(e) => save({ ...cfg, contextMenuIcons: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, contextMenuIcons: e.target.checked })}
                           className="h-4 w-4 shrink-0 accent-blue-600"
                         />
                       </label>
@@ -526,7 +694,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         <input
                           type="checkbox"
                           checked={cfg.contextMenuCascaded}
-                          onChange={(e) => save({ ...cfg, contextMenuCascaded: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, contextMenuCascaded: e.target.checked })}
                           className="h-4 w-4 shrink-0 accent-blue-600"
                         />
                       </label>
@@ -541,7 +709,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         <input
                           type="checkbox"
                           checked={cfg.fastRightClickCompress !== false}
-                          onChange={(e) => save({ ...cfg, fastRightClickCompress: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, fastRightClickCompress: e.target.checked })}
                           className="h-4 w-4 shrink-0 accent-blue-600"
                         />
                       </label>
@@ -629,7 +797,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         <input
                           type="checkbox"
                           checked={cfg.clipboardAutoTry !== false}
-                          onChange={(e) => save({ ...cfg, clipboardAutoTry: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, clipboardAutoTry: e.target.checked })}
                           className="h-4 w-4 shrink-0 accent-blue-600"
                         />
                       </label>
@@ -657,7 +825,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                           <input
                             type="checkbox"
                             checked={cfg.pwFreeEnabled}
-                            onChange={(e) => save({ ...cfg, pwFreeEnabled: e.target.checked })}
+                            onChange={(e) => setPwFreeEnabled(e.target.checked)}
                             className="h-3.5 w-3.5 accent-blue-600"
                           />
                         </label>
@@ -668,13 +836,15 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                             <span>云端匿名密码库</span>
                             <span className="rounded bg-black/[0.05] px-1.5 py-0.5 text-[10px] text-neutral-500 dark:bg-white/[0.08]">~200ms</span>
                           </div>
-                          <div className="text-[11px] text-neutral-400">仅查询单向指纹前 6 位（k-匿名），后台静默匹配，绝不上传文件</div>
+                          <div className="text-[11px] text-neutral-400">
+                            仅用单向指纹前 6 位（k-匿名）查询密码库，绝不上传文件内容。开启云端即同时开启匿名贡献，可单独关闭贡献。
+                          </div>
                         </div>
                         <input
                           type="checkbox"
                           disabled={!cfg.pwFreeEnabled}
                           checked={cfg.pwFreeCloud}
-                          onChange={(e) => save({ ...cfg, pwFreeCloud: e.target.checked })}
+                          onChange={(e) => setCloudDecrypt(e.target.checked)}
                           className="h-4 w-4 shrink-0 accent-blue-600 disabled:opacity-40"
                         />
                       </label>
@@ -690,7 +860,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                           type="checkbox"
                           disabled={!cfg.pwFreeEnabled}
                           checked={cfg.pwFreeLocal}
-                          onChange={(e) => save({ ...cfg, pwFreeLocal: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, pwFreeLocal: e.target.checked })}
                           className="h-4 w-4 shrink-0 accent-blue-600 disabled:opacity-40"
                         />
                       </label>
@@ -702,7 +872,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         <input
                           type="checkbox"
                           checked={cfg.showRecoveryHint !== false}
-                          onChange={(e) => save({ ...cfg, showRecoveryHint: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, showRecoveryHint: e.target.checked })}
                           className="h-4 w-4 shrink-0 accent-blue-600"
                         />
                       </label>
@@ -757,14 +927,22 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                               <div>
                                 <div className="font-medium">自动增量上传压缩包密码（全局开关）</div>
                                 <div className="mt-0.5 text-[11px] leading-relaxed text-neutral-400">
-                                  默认关闭。开启后，成功解压或新建加密压缩包时仅上传不可逆内容指纹与密码（绝不上传文件名/路径），单次操作可在高级选项中勾选「本次不贡献」。
+                                  默认开启（随云端匿名密码库一起开启，可在上方单独关闭）。开启后，成功解压或新建加密压缩包时仅上传
+                                  <span className="font-medium text-neutral-500 dark:text-neutral-300">不可逆内容指纹与密码</span>
+                                  ，绝不上传文件名、路径或文件内容；每次操作还可在「高级选项」中勾选「本次不贡献」临时跳过。
                                 </div>
+                                {!cfg.pwFreeCloud && (
+                                  <div className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+                                    当前未开启云端匿名密码库，上传不会生效。
+                                  </div>
+                                )}
                               </div>
                               <input
                                 type="checkbox"
-                                checked={cfg.communityUpload}
-                                onChange={(e) => save({ ...cfg, communityUpload: e.target.checked })}
-                                className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
+                                disabled={!cfg.pwFreeCloud}
+                                checked={cfg.communityUpload && cfg.pwFreeCloud}
+                                onChange={(e) => void save({ ...cfg, communityUpload: e.target.checked })}
+                                className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600 disabled:opacity-40"
                               />
                             </label>
                           </div>
@@ -1027,7 +1205,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         <input
                           type="checkbox"
                           checked={!!cfg.largePages}
-                          onChange={(e) => save({ ...cfg, largePages: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, largePages: e.target.checked })}
                           className="h-4 w-4 accent-blue-600"
                         />
                       </label>
@@ -1036,7 +1214,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         <input
                           type="checkbox"
                           checked={cfg.defaultMotw !== false}
-                          onChange={(e) => save({ ...cfg, defaultMotw: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, defaultMotw: e.target.checked })}
                           className="h-4 w-4 accent-blue-600"
                         />
                       </label>
@@ -1052,7 +1230,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         <input
                           type="checkbox"
                           checked={cfg.autoUpdate}
-                          onChange={(e) => save({ ...cfg, autoUpdate: e.target.checked })}
+                          onChange={(e) => void save({ ...cfg, autoUpdate: e.target.checked })}
                           className="h-4 w-4 accent-blue-600"
                         />
                       </label>
@@ -1096,7 +1274,12 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         <li>• 100% 开源可审计，零广告、零后台遥测、零捆绑推广。</li>
                         <li>• 个人常用密码本通过 Windows DPAPI 当前用户密钥加密存储于本地。</li>
                         <li>• 云端密码库查询采用 k-匿名 6 位前缀，服务端无法获知完整文件指纹。</li>
-                        <li>• 社区匿名密码共享默认开启，仅上报单向内容指纹，绝不上传文件名或文件内容，可随时在「智能解密 → 高级设置」关闭。</li>
+                        <li>
+                          • 云端匿名密码库与匿名贡献<strong className="font-medium">随首次引导的选择一同开启</strong>
+                          ，默认开启。贡献内容仅包含压缩包内容指纹（单向哈希）与密码，不含文件名、路径或文件内容；
+                          可在「智能解密 → 高级设置」单独关闭贡献，或在设置中整体关闭云端密码库。
+                        </li>
+                        <li>• 选择「仅使用本地模式」时，程序不会向任何服务器发起密码库请求。</li>
                       </ul>
                     </div>
                   </div>

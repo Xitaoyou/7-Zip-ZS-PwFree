@@ -171,6 +171,19 @@ static HRESULT FetchOnce(const CUrlParts &parts, UInt32 timeoutMs,
   DWORD_PTR contextVal = (DWORD_PTR)&secureFailure;
   AString temp;
   ::WinHttpSetOption(request, WINHTTP_OPTION_CONTEXT_VALUE, &contextVal, sizeof(contextVal));
+  // Explicitly prevent TLS downgrade during redirects for HTTPS requests.
+  if (parts.Https)
+  {
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    if (!::WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)))
+    {
+      ::WinHttpCloseHandle(request);
+      ::WinHttpCloseHandle(connect);
+      ::WinHttpCloseHandle(session);
+      errorText = L"cannot enforce HTTPS redirects";
+      return S_FALSE;
+    }
+  }
   ::WinHttpSetStatusCallback(request, StatusCallback, WINHTTP_CALLBACK_FLAG_SECURE_FAILURE, 0);
 
   UString extraHeaders;

@@ -310,7 +310,7 @@ bool Read_Info(const FString &path, CEntryInfo &info)
   return true;
 }
 
-bool FileMd5_Hex(const FString &path, AString &hex, volatile long *cancel)
+bool FileMd5_Hex(const FString &path, AString &hex, const std::atomic<bool> *cancel)
 {
   hex.Empty();
   NFile::NIO::CInFile file;
@@ -321,7 +321,7 @@ bool FileMd5_Hex(const FString &path, AString &hex, volatile long *cancel)
   CByteBuffer buf(1 << 16);
   for (;;)
   {
-    if (cancel && *cancel != 0)
+    if (cancel && cancel->load())
     {
       file.Close();
       return false;

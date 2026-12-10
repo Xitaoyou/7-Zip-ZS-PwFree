@@ -1,6 +1,7 @@
 CFLAGS = $(CFLAGS) \
   -DZ7_LANG \
   -DZ7_DEVICE_FILE \
+  -DZ7_WIN32_WINNT_MIN=0x0600 \
   -DZ7_EXPANDER_HEADLESS \
 
 LIBS = $(LIBS) comctl32.lib htmlhelp.lib comdlg32.lib Mpr.lib Gdi32.lib dwmapi.lib gdiplus.lib shlwapi.lib version.lib ../../../../ThirdParty/WebView2/$O/WebView2LoaderStatic.lib delayimp.lib

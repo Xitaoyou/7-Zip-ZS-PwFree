@@ -3,6 +3,8 @@
 #ifndef ZIP7_INC_PW_FREE_CHAIN_H
 #define ZIP7_INC_PW_FREE_CHAIN_H
 
+#include <atomic>
+
 #include "../../../../Common/Common.h"
 #include "../../../../Common/MyString.h"
 
@@ -50,19 +52,19 @@ public:
 
 IProvider *CreateSeedProvider(const CRequest &req);
 IProvider *CreateCacheProvider(const CRequest &req);
-IProvider *CreateDictProvider(const CRequest &req, const CSettings &st, volatile long *cancel);
-IProvider *CreateCloudProvider(const CRequest &req, const CSettings &st, volatile long *cancel);
+IProvider *CreateDictProvider(const CRequest &req, const CSettings &st, const std::atomic<bool> *cancel);
+IProvider *CreateCloudProvider(const CRequest &req, const CSettings &st, const std::atomic<bool> *cancel);
 IProvider *CreateMaskProvider(const CRequest &req, const CSettings &st);
 
 /*
   Runs the providers in cost order against 'verify'.
 
   Returns S_OK with 'password' filled, S_FALSE when nothing matched, E_ABORT
-  when *cancel became non-zero. 'providerName' receives the provider id of the
+  when cancellation was requested. 'providerName' receives the provider id of the
   hit. 'elapsedMs' receives the wall time of the whole run.
 */
 HRESULT RunChain(const CRequest &req, const CSettings &st, IVerify &verify,
-    UString &password, AString &providerName, unsigned &elapsedMs, volatile long *cancel);
+    UString &password, AString &providerName, unsigned &elapsedMs, const std::atomic<bool> *cancel);
 
 }
 

@@ -30,82 +30,75 @@ static const UInt32 kLangIDs[] =
 #endif
 
 #ifndef Z7_SFX
-static const UINT kMsgUnlockDone = WM_APP + 10;
+static const UINT_PTR kUnlockTimer = 1;
 
-struct CUnlockThreadArg
+struct CPasswordUnlockRequest
 {
-  HWND Hwnd;
-  int Mode; // 1=cloud, 2=local
-  UString ArcPath;
-  volatile long *CancelFlag;
-};
-
-struct CUnlockThreadRes
-{
+  UInt64 Generation;
   int Mode;
+  UString ArcPath;
+  std::shared_ptr<std::atomic<bool> > Cancel;
+  std::atomic<bool> Ready;
   bool Found;
   bool FromCommunity;
-  DWORD ElapsedMs;
   UString Password;
+
+  CPasswordUnlockRequest(UInt64 generation, int mode, const UString &path,
+      const std::shared_ptr<std::atomic<bool> > &cancel):
+      Generation(generation), Mode(mode), ArcPath(path), Cancel(cancel),
+      Ready(false), Found(false), FromCommunity(false) {}
 };
 
-static DWORD WINAPI UnlockDialogWorkerProc(LPVOID lp)
+static void UnlockDialogWorker(CPasswordUnlockRequest &request)
 {
-  CUnlockThreadArg *arg = (CUnlockThreadArg *)lp;
-  if (!arg) return 0;
-  CUnlockThreadRes *res = new CUnlockThreadRes();
-  res->Mode = arg->Mode;
-  res->Found = false;
-  res->FromCommunity = false;
-  res->ElapsedMs = 0;
-  const DWORD t0 = ::GetTickCount();
-
   #ifdef Z7_PWFREE
-  if (!arg->ArcPath.IsEmpty())
+  if (!request.ArcPath.IsEmpty() && !request.Cancel->load())
   {
-    if (arg->Mode == 1)
+    if (request.Mode == 1)
     {
+      if (!NPwFree::GetSettings().CanUseCloud())
+        return;
       CObjectVector<UString> cands;
-      if (NPwFree::Community_LookupByPrefix(us2fs(arg->ArcPath), cands) && !cands.IsEmpty())
+      if (NPwFree::Community_LookupByPrefix(us2fs(request.ArcPath), cands) && !cands.IsEmpty())
       {
-        NPwFree::IVerify *ver = NPwFree::CreateVerifier(us2fs(arg->ArcPath), (UInt32)(Int32)-1);
+        NPwFree::IVerify *ver = NPwFree::CreateVerifier(us2fs(request.ArcPath), (UInt32)(Int32)-1);
         for (unsigned i = 0; i < cands.Size(); i++)
         {
-          if (::InterlockedCompareExchange(arg->CancelFlag, 0, 0) != 0) break;
+          if (request.Cancel->load()) break;
           AString utf8;
           ConvertUnicodeToUTF8(cands[i], utf8);
           if (ver && ver->Check((const Byte *)(const char *)utf8, utf8.Len()))
           {
-            res->Found = true;
-            res->FromCommunity = true;
-            res->Password = cands[i];
+            request.Found = true;
+            request.FromCommunity = true;
+            request.Password = cands[i];
             break;
           }
         }
         delete ver;
       }
-      if (!res->Found && ::InterlockedCompareExchange(arg->CancelFlag, 0, 0) == 0)
+      if (!request.Found && !request.Cancel->load())
       {
         NWindows::NFile::NFind::CFileInfo fi;
         UInt64 fsize = 0, fmtime = 0;
-        if (fi.Find(us2fs(arg->ArcPath)))
+        if (fi.Find(us2fs(request.ArcPath)))
         {
           fsize = fi.Size;
           fmtime = ((UInt64)fi.MTime.dwHighDateTime << 32) | fi.MTime.dwLowDateTime;
         }
         NPwFree::CRequest req;
-        FString fp = us2fs(arg->ArcPath);
+        FString fp = us2fs(request.ArcPath);
         req.ArcPath = &fp;
         req.Size = fsize;
         req.MTime = fmtime;
         req.FormatIndex = (UInt32)(Int32)-1;
         req.HeadersEncrypted = true;
         NPwFree::CAnswer ans;
-        if (NPwFree::Resolve(req, ans, arg->CancelFlag) == S_OK && !ans.Password.IsEmpty())
+        if (NPwFree::Resolve(req, ans, request.Cancel.get()) == S_OK && !ans.Password.IsEmpty())
         {
-          res->Found = true;
-          res->FromCommunity = (ans.ProviderName == "Community");
-          res->Password = ans.Password;
+          request.Found = true;
+          request.FromCommunity = (ans.ProviderName == "Community");
+          request.Password = ans.Password;
         }
       }
     }
@@ -113,32 +106,44 @@ static DWORD WINAPI UnlockDialogWorkerProc(LPVOID lp)
     {
       NWindows::NFile::NFind::CFileInfo fi;
       UInt64 fsize = 0, fmtime = 0;
-      if (fi.Find(us2fs(arg->ArcPath)))
+      if (fi.Find(us2fs(request.ArcPath)))
       {
         fsize = fi.Size;
         fmtime = ((UInt64)fi.MTime.dwHighDateTime << 32) | fi.MTime.dwLowDateTime;
       }
       NPwFree::CRequest req;
-      FString fp = us2fs(arg->ArcPath);
+      FString fp = us2fs(request.ArcPath);
       req.ArcPath = &fp;
       req.Size = fsize;
       req.MTime = fmtime;
       req.FormatIndex = (UInt32)(Int32)-1;
       req.HeadersEncrypted = true;
       NPwFree::CAnswer ans;
-      if (NPwFree::Resolve(req, ans, arg->CancelFlag) == S_OK && !ans.Password.IsEmpty())
+      if (NPwFree::ResolveLocal(req, ans, request.Cancel.get()) == S_OK && !ans.Password.IsEmpty())
       {
-        res->Found = true;
-        res->Password = ans.Password;
+        request.Found = true;
+        request.Password = ans.Password;
       }
     }
   }
   #endif
 
-  res->ElapsedMs = ::GetTickCount() - t0;
-  if (!::PostMessageW(arg->Hwnd, kMsgUnlockDone, 0, (LPARAM)res))
-    delete res;
-  delete arg;
+}
+
+static DWORD WINAPI UnlockDialogWorkerProc(LPVOID param)
+{
+  std::unique_ptr<std::shared_ptr<CPasswordUnlockRequest> > arg(
+      static_cast<std::shared_ptr<CPasswordUnlockRequest> *>(param));
+  CPasswordUnlockRequest &request = **arg;
+  try
+  {
+    UnlockDialogWorker(request);
+  }
+  catch (...)
+  {
+    request.Found = false;
+  }
+  request.Ready.store(true, std::memory_order_release);
   return 0;
 }
 #endif
@@ -339,20 +344,28 @@ void CPasswordDialog::ShowVaultMenu()
   #endif
 }
 
+void CPasswordDialog::CancelAsyncUnlock()
+{
+  ++_unlockGeneration;
+  if (_unlockCancel)
+    _unlockCancel->store(true);
+  _unlockCancel.reset();
+  _unlockRequest.reset();
+  _unlockBusy = 0;
+  ::KillTimer(*this, kUnlockTimer);
+}
+
 void CPasswordDialog::StartAsyncUnlock(int mode)
 {
   if (_unlockBusy == mode)
   {
-    ::InterlockedExchange(&_unlockCancel, 1);
-    _unlockBusy = 0;
+    CancelAsyncUnlock();
     _inlineOk = false;
     _inlineStatus = L"\x5DF2\x505C\x6B62\x667A\x80FD\x89E3\x5BC6";
     ::InvalidateRect(*this, NULL, FALSE);
     return;
   }
-  if (_unlockBusy != 0)
-    ::InterlockedExchange(&_unlockCancel, 1);
-  ::InterlockedExchange(&_unlockCancel, 0);
+  CancelAsyncUnlock();
   _unlockBusy = mode;
   _inlineOk = false;
   _inlineStatus = (mode == 1)
@@ -360,14 +373,24 @@ void CPasswordDialog::StartAsyncUnlock(int mode)
       : L"\x6B63\x5728\x8FD0\x884C\x672C\x5730\x9AD8\x9891\x5B57\x5178\x7834\x89E3\xFF08\x518D\x70B9\x4E00\x6B21\x53EF\x505C\x6B62\xFF09...";
   ::InvalidateRect(*this, NULL, FALSE);
 
-  CUnlockThreadArg *arg = new CUnlockThreadArg();
-  arg->Hwnd = *this;
-  arg->Mode = mode;
-  arg->ArcPath = ArchivePath;
-  arg->CancelFlag = &_unlockCancel;
-  HANDLE h = ::CreateThread(NULL, 0, UnlockDialogWorkerProc, arg, 0, NULL);
-  if (h) ::CloseHandle(h);
-  else { delete arg; _unlockBusy = 0; }
+  _unlockCancel = std::make_shared<std::atomic<bool> >(false);
+  _unlockRequest = std::make_shared<CPasswordUnlockRequest>(
+      _unlockGeneration, mode, ArchivePath, _unlockCancel);
+  if (!::SetTimer(*this, kUnlockTimer, 50, NULL))
+  {
+    CancelAsyncUnlock();
+    return;
+  }
+  std::shared_ptr<CPasswordUnlockRequest> *arg =
+      new std::shared_ptr<CPasswordUnlockRequest>(_unlockRequest);
+  HANDLE thread = ::CreateThread(NULL, 0, UnlockDialogWorkerProc, arg, 0, NULL);
+  if (thread)
+    ::CloseHandle(thread);
+  else
+  {
+    delete arg;
+    CancelAsyncUnlock();
+  }
 }
 
 void CPasswordDialog::LaunchRecoveryTool()
@@ -398,7 +421,7 @@ void CPasswordDialog::LaunchRecoveryTool()
 
 bool CPasswordDialog::OnDestroy()
 {
-  ::InterlockedExchange(&_unlockCancel, 1);
+  CancelAsyncUnlock();
   if (_editBrush) { ::DeleteObject(_editBrush); _editBrush = NULL; }
   if (_editFont) { ::DeleteObject(_editFont); _editFont = NULL; }
   return false;
@@ -423,31 +446,27 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
       return true;
     }
 
-    case kMsgUnlockDone:
+    case WM_TIMER:
     {
-      CUnlockThreadRes *res = (CUnlockThreadRes *)lParam;
-      if (res)
+      if (wParam != kUnlockTimer)
+        break;
+      const std::shared_ptr<CPasswordUnlockRequest> request = _unlockRequest;
+      if (!request || request->Generation != _unlockGeneration ||
+          request->Cancel->load() || !request->Ready.load(std::memory_order_acquire))
+        return true;
+      CancelAsyncUnlock();
+      if (request->Found && !request->Password.IsEmpty())
       {
-        if (_unlockBusy == res->Mode)
-          _unlockBusy = 0;
-        if (res->Found && !res->Password.IsEmpty())
-        {
-          Password = res->Password;
-          UnlockedFromCloud = res->FromCommunity;
-          delete res;
-          End(IDOK);
-          return true;
-        }
-        if (::InterlockedCompareExchange(&_unlockCancel, 0, 0) == 0)
-        {
-          _inlineOk = false;
-          _inlineStatus = (res->Mode == 1)
-              ? L"\x4E91\x5E93\x6682\x672A\x6536\x5F55\x8BE5\x5305\x5BC6\x7801\xFF0C\x53EF\x5C1D\x8BD5\x672C\x5730\x7834\x89E3"
-              : L"\x672C\x5730\x9AD8\x9891\x5B57\x5178\x672A\x547D\x4E2D\xFF0C\x8BF7\x5C1D\x8BD5\x53F3\x4FA7\x5BC6\x7801\x6062\x590D";
-          ::InvalidateRect(*this, NULL, FALSE);
-        }
-        delete res;
+        Password = request->Password;
+        UnlockedFromCloud = request->FromCommunity;
+        End(IDOK);
+        return true;
       }
+      _inlineOk = false;
+      _inlineStatus = (request->Mode == 1)
+          ? L"\x4E91\x5E93\x6682\x672A\x6536\x5F55\x8BE5\x5305\x5BC6\x7801\xFF0C\x53EF\x5C1D\x8BD5\x672C\x5730\x7834\x89E3"
+          : L"\x672C\x5730\x9AD8\x9891\x5B57\x5178\x672A\x547D\x4E2D\xFF0C\x8BF7\x5C1D\x8BD5\x53F3\x4FA7\x5BC6\x7801\x6062\x590D";
+      ::InvalidateRect(*this, NULL, FALSE);
       return true;
     }
 
@@ -497,7 +516,7 @@ bool CPasswordDialog::OnMessage(UINT message, WPARAM wParam, LPARAM lParam)
       ::InvalidateRect(*this, NULL, FALSE);
       if (was != 0 && was == hit)
       {
-        if (hit == 1 || hit == 8) { ::InterlockedExchange(&_unlockCancel, 1); End(IDCANCEL); return true; }
+        if (hit == 1 || hit == 8) { CancelAsyncUnlock(); End(IDCANCEL); return true; }
         if (hit == 2)
         {
           ReadControls();
@@ -784,7 +803,7 @@ bool CPasswordDialog::OnInit()
   {
     NPwFree::CSettings pws;
     pws.Load();
-    _communityEnabled = pws.CommunityUpload;
+    _communityEnabled = pws.CanUpload();
   }
   #endif
 

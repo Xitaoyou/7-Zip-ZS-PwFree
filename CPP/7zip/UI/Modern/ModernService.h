@@ -3,6 +3,8 @@
 #ifndef ZIP7_INC_MODERN_SERVICE_H
 #define ZIP7_INC_MODERN_SERVICE_H
 
+#include <memory>
+
 #include "../../../Common/MyString.h"
 #include "ModernJson.h"
 
@@ -45,7 +47,7 @@ public:
 
   struct Impl;
 private:
-  Impl *_impl;
+  std::shared_ptr<Impl> _impl;
 
   CModernService(const CModernService &);
   CModernService &operator=(const CModernService &);

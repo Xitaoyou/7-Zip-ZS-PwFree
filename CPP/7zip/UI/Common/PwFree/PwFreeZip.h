@@ -3,6 +3,8 @@
 #ifndef ZIP7_INC_PW_FREE_ZIP_H
 #define ZIP7_INC_PW_FREE_ZIP_H
 
+#include <atomic>
+
 #include "../../../../Common/Common.h"
 #include "../../../../Common/MyBuffer.h"
 #include "../../../../Common/MyString.h"
@@ -41,7 +43,7 @@ struct CEntryInfo
 };
 
 // Lower case hex MD5 of the whole archive, the fingerprint the cloud lookup uses.
-bool FileMd5_Hex(const FString &path, AString &hex, volatile long *cancel = NULL);
+bool FileMd5_Hex(const FString &path, AString &hex, const std::atomic<bool> *cancel = NULL);
 
 /*
   Reads and inflates the first entry of a ZIP archive (stored or deflated,

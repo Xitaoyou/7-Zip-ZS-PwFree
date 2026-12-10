@@ -9,5 +9,15 @@
       "database_name": "unlockzip-pwvault-db",
       "database_id": "142d77ed-6856-4354-86d1-8d56b168024d"
     }
-  ]
+  ],
+  "vars": {
+    // Comma-separated browser origins allowed to call the API cross-origin.
+    // The native client sends no Origin header and is unaffected, so leaving
+    // this empty (default) closes the API to web pages entirely.
+    "ALLOWED_ORIGINS": ""
+  }
+  // Secrets are NOT stored here. Set them once per environment:
+  //   wrangler secret put CLIENT_HMAC_KEY
+  // Local development only (bypasses the CF-Connecting-IP requirement for
+  // contributions): wrangler dev --var ALLOW_UNATTRIBUTED_WRITES:1
 }

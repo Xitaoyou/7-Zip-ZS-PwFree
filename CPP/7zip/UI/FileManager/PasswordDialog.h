@@ -8,6 +8,13 @@
 
 #include "PasswordDialogRes.h"
 
+#ifndef Z7_SFX
+#include <atomic>
+#include <memory>
+
+struct CPasswordUnlockRequest;
+#endif
+
 class CPasswordDialog: public NWindows::NControl::CModalDialog
 {
   NWindows::NControl::CEdit _passwordEdit;
@@ -16,7 +23,9 @@ class CPasswordDialog: public NWindows::NControl::CModalDialog
   HBRUSH _editBrush;
   HFONT _editFont;
   int _unlockBusy;
-  volatile long _unlockCancel;
+  UInt64 _unlockGeneration;
+  std::shared_ptr<std::atomic<bool> > _unlockCancel;
+  std::shared_ptr<CPasswordUnlockRequest> _unlockRequest;
   UString _inlineStatus;
   bool _inlineOk;
   bool _advOpen;
@@ -30,6 +39,7 @@ class CPasswordDialog: public NWindows::NControl::CModalDialog
   int HitTestBtn(int x, int y) const;
   void ShowVaultMenu();
   void StartAsyncUnlock(int mode);
+  void CancelAsyncUnlock();
   void LaunchRecoveryTool();
   virtual bool OnMessage(UINT message, WPARAM wParam, LPARAM lParam) Z7_override;
   virtual bool OnDestroy() Z7_override;
@@ -56,7 +66,7 @@ public:
   CPasswordDialog():
     #ifndef Z7_SFX
     _modernDark(false), _editBrush(NULL), _editFont(NULL),
-    _unlockBusy(0), _unlockCancel(0), _inlineOk(false), _advOpen(false), _communityEnabled(false),
+    _unlockBusy(0), _unlockGeneration(0), _inlineOk(false), _advOpen(false), _communityEnabled(false),
     _hoverBtn(0), _pressedBtn(0),
     #endif
     ShowPassword(false), SaveToVault(false), SkipContribute(false), UnlockedFromCloud(false) {}

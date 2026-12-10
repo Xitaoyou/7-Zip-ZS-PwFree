@@ -49,7 +49,7 @@ static UString GetApiBaseUrl()
   HKEY hKey = NULL;
   if (::RegOpenKeyExW(HKEY_CURRENT_USER, kRegKeyPwFree, 0, KEY_READ, &hKey) == ERROR_SUCCESS)
   {
-    wchar_t buf[256];
+    wchar_t buf[256] = {};
     DWORD sz = sizeof(buf), type = 0;
     const LONG rc = ::RegQueryValueExW(hKey, L"CommunityApiUrl", NULL, &type, (LPBYTE)buf, &sz);
     ::RegCloseKey(hKey);
@@ -58,7 +58,9 @@ static UString GetApiBaseUrl()
       buf[255] = 0;
       UString s(buf);
       while (!s.IsEmpty() && s.Back() == L'/') s.DeleteBack();
-      if (!s.IsEmpty()) return s;
+      if (s.IsPrefixedBy(L"https://") && s.Len() > 8)
+        return s;
+      return UString();
     }
   }
 #endif
@@ -283,7 +285,8 @@ static bool HttpPostJson(const UString &url, const AString &jsonBody, const UStr
   uc.dwHostNameLength = Z7_ARRAY_SIZE(hostBuf);
   uc.lpszUrlPath = pathBuf;
   uc.dwUrlPathLength = Z7_ARRAY_SIZE(pathBuf);
-  if (!::WinHttpCrackUrl(url, (DWORD)url.Len(), 0, &uc))
+  if (!::WinHttpCrackUrl(url, (DWORD)url.Len(), 0, &uc) ||
+      uc.nScheme != INTERNET_SCHEME_HTTPS)
     return false;
 
   HINTERNET hSession = ::WinHttpOpen(L"UnlockZip/3.8", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -295,14 +298,16 @@ static bool HttpPostJson(const UString &url, const AString &jsonBody, const UStr
   bool ok = false;
   if (hConn)
   {
-    const DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
     HINTERNET hReq = ::WinHttpOpenRequest(hConn, L"POST", pathBuf, NULL,
-        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
     if (hReq)
     {
       UString hdr(L"Content-Type: application/json; charset=utf-8\r\n");
       hdr += extraHeaders;
-      if (::WinHttpSendRequest(hReq, hdr, (DWORD)hdr.Len(),
+      DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+      if (::WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)) &&
+          GetSettings().CanUpload() &&
+          ::WinHttpSendRequest(hReq, hdr, (DWORD)hdr.Len(),
           (LPVOID)(const char *)jsonBody, (DWORD)jsonBody.Len(), (DWORD)jsonBody.Len(), 0) &&
           ::WinHttpReceiveResponse(hReq, NULL))
       {
@@ -334,7 +339,8 @@ static DWORD WINAPI ContribThreadProc(LPVOID param)
   {
     AString hex64;
     UInt64 fileSize = 0;
-    if (Community_ComputeFingerprint(arg->ArcPath, hex64, fileSize) && fileSize > 0)
+    if (GetSettings().CanUpload() &&
+        Community_ComputeFingerprint(arg->ArcPath, hex64, fileSize) && fileSize > 0)
     {
       AString pwUtf8;
       ConvertUnicodeToUTF8(arg->Password, pwUtf8);
@@ -388,8 +394,11 @@ static DWORD WINAPI ContribThreadProc(LPVOID param)
           body += "}";
 
           UString url = GetApiBaseUrl();
-          url += L"/api/v1/contribute";
-          HttpPostJson(url, body, extraHdr, 5000);
+          if (!url.IsEmpty())
+          {
+            url += L"/api/v1/contribute";
+            HttpPostJson(url, body, extraHdr, 5000);
+          }
         }
       }
     }
@@ -462,12 +471,16 @@ bool Community_ComputeFingerprint(const FString &arcPath, AString &outHex64, UIn
 bool Community_LookupByPrefix(const FString &arcPath, CObjectVector<UString> &outPasswords)
 {
   outPasswords.Clear();
+  if (!GetSettings().CanUseCloud())
+    return false;
+  UString url = GetApiBaseUrl();
+  if (url.IsEmpty())
+    return false;
   AString fullHash;
   UInt64 fileSize = 0;
   if (!Community_ComputeFingerprint(arcPath, fullHash, fileSize) || fullHash.Len() < 6)
     return false;
 
-  UString url = GetApiBaseUrl();
   url += L"/api/v1/lookup?prefix=";
   for (unsigned i = 0; i < 6; i++)
     url += (wchar_t)fullHash[i];
@@ -478,7 +491,8 @@ bool Community_LookupByPrefix(const FString &arcPath, CObjectVector<UString> &ou
 
   AString resp;
   UString err;
-  if (NPwHttp::Get(url, 3000, resp, err, false) != S_OK || resp.IsEmpty())
+  if (!GetSettings().CanUseCloud() ||
+      NPwHttp::Get(url, 3000, resp, err, false) != S_OK || resp.IsEmpty())
     return false;
 
   // Parse items array: [{"hash":"...","password":"...","confirms":...}, ...]
@@ -517,12 +531,16 @@ unsigned Community_SyncDelta(bool forceNow, UInt64 *outCursor)
   const UInt64 now = NowTickMs();
   UInt64 cursor = ReadDeltaCursor();
   if (outCursor) *outCursor = cursor;
+  if (!GetSettings().CanUseCloud())
+    return 0;
+  UString url = GetApiBaseUrl();
+  if (url.IsEmpty())
+    return 0;
 
   if (!forceNow && g_LastDeltaSyncTick != 0 && (now - g_LastDeltaSyncTick) < (10ULL * 60ULL * 1000ULL))
     return 0;
   g_LastDeltaSyncTick = now;
 
-  UString url = GetApiBaseUrl();
   url += L"/api/v1/dict/delta?since=";
   wchar_t curBuf[32];
   ConvertUInt64ToString(cursor, curBuf);
@@ -638,7 +656,7 @@ void Community_ContributeAsync(const FString &arcPath, const UString &password)
     return;
   CSettings st;
   st.Load();
-  if (!st.CommunityUpload)
+  if (!st.CanUpload())
     return;
 
   CContribArg *arg = new CContribArg();

@@ -231,10 +231,10 @@ void Dict_Clear()
 }
 
 HRESULT LoadDict(const UString &url, UInt32 timeoutMs, UInt64 deadline,
-    bool allowHttpFallback, volatile long *cancel, CDictHandle &out)
+    bool allowHttpFallback, const std::atomic<bool> *cancel, CDictHandle &out)
 {
   out.Reset();
-  if (cancel && *cancel != 0)
+  if (cancel && cancel->load())
     return E_ABORT;
 
   const UInt64 now = NowMs();
@@ -360,7 +360,7 @@ HRESULT LoadDict(const UString &url, UInt32 timeoutMs, UInt64 deadline,
     if (cached.IsValid()) { out = cached; return S_OK; }
     return S_FALSE;
   }
-  if (cancel && *cancel != 0)
+  if (cancel && cancel->load())
     return E_ABORT;
 
   CByteBuffer decoded;

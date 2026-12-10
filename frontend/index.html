@@ -3,6 +3,28 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--
+      Content-Security-Policy.
+      This is the ONLY channel for a CSP in the shipped app: the UI is served
+      from memory by ModernService at https://app.unlockzip.local/index.html and
+      the response carries no CSP header, so the policy has to live in the page.
+
+      Notes on the two 'unsafe-inline' entries below:
+      * script-src needs 'unsafe-inline' because the production bundle is a
+        single HTML file (vite-plugin-singlefile inlines the whole JS bundle and
+        the modulepreload polyfill). Remote script hosts, data:/blob: scripts and
+        eval are still blocked, which is the attack we actually care about.
+      * style-src needs 'unsafe-inline' for React inline styles and for the
+        inlined stylesheet.
+
+      SVG is deliberately NOT executable: img-src allows data: so previews can
+      render bitmaps, and the preview path rejects any MIME type outside the
+      bitmap allowlist (image/svg+xml included) before a data: URL is built.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://icon.unlockzip.local; font-src 'self' data:; connect-src 'self'; object-src 'none'; media-src 'none'; worker-src 'none'; child-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none';"
+    />
     <title>UnlockZip</title>
   </head>
   <body class="select-none overflow-hidden bg-transparent antialiased">

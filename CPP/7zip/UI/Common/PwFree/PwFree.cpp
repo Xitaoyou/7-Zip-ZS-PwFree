@@ -110,7 +110,7 @@ ESource SourceFromProviderName(const AString &name)
 }
 
 static HRESULT ResolveWithSettings(const CRequest &req, const CSettings &st,
-    CAnswer &ans, volatile long *cancel)
+    CAnswer &ans, const std::atomic<bool> *cancel)
 {
   ans.Clear();
 
@@ -156,10 +156,17 @@ static HRESULT ResolveWithSettings(const CRequest &req, const CSettings &st,
   return S_OK;
 }
 
-HRESULT Resolve(const CRequest &req, CAnswer &ans, volatile long *cancel)
+HRESULT Resolve(const CRequest &req, CAnswer &ans, const std::atomic<bool> *cancel)
 {
   const CSettings st = GetSettings();
   return ResolveWithSettings(req, st, ans, cancel);
+}
+
+HRESULT ResolveLocal(const CRequest &req, CAnswer &ans, const std::atomic<bool> *cancel)
+{
+  CSettings settings = GetSettings();
+  settings.UseCloud = false;
+  return ResolveWithSettings(req, settings, ans, cancel);
 }
 
 HRESULT FindPassword_ForArc(const UString &arcPath, bool headersEncrypted, UString &password)
@@ -175,7 +182,7 @@ HRESULT FindPassword_ForArc2(const UString &arcPath, bool headersEncrypted,
 }
 
 HRESULT FindPassword_ForArc2(const UString &arcPath, bool headersEncrypted,
-    UString &password, UString &note, volatile long *cancel)
+    UString &password, UString &note, const std::atomic<bool> *cancel)
 {
   note.Empty();
   const CSettings st = GetSettings();

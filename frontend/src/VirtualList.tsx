@@ -10,15 +10,62 @@ function formatBytes(bytes: number, isDir: boolean): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
 }
 
-const PREVIEWABLE_EXTS = new Set([
-  'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico',
+/**
+ * Bitmap formats the preview drawer is allowed to render.
+ *
+ * SVG is deliberately absent even though the host reports `image/svg+xml` for
+ * `.svg` entries: SVG is an executable document format, and the preview path
+ * feeds bytes into an `<img src="data:...">` URL. Entries with an SVG extension
+ * are therefore not treated as previewable at all.
+ */
+const PREVIEWABLE_BITMAP_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico'])
+
+/** Extensions rendered as text rather than as an image. */
+const PREVIEWABLE_TEXT_EXTS = new Set([
   'txt', 'md', 'json', 'xml', 'csv', 'log', 'ini', 'yml', 'yaml',
   'js', 'ts', 'tsx', 'jsx', 'py', 'c', 'cpp', 'h', 'hpp', 'cs', 'go', 'rs', 'java',
   'css', 'html', 'sh', 'ps1', 'bat', 'sql', 'toml'
 ])
 
+export type PreviewKind = 'image' | 'text'
+
+/**
+ * Decide how an entry should be previewed, or `null` when it must not be
+ * previewed inline (SVG, unknown binary, directories, …).
+ */
+export function previewKindOf(it: ArchiveEntry): PreviewKind | null {
+  if (!it || it.isDir) return null
+  const ext = (it.ext || '').toLowerCase()
+  if (PREVIEWABLE_BITMAP_EXTS.has(ext)) return 'image'
+  if (PREVIEWABLE_TEXT_EXTS.has(ext)) return 'text'
+  return null
+}
+
 export function isPreviewableEntry(it: ArchiveEntry): boolean {
-  return !it.isDir && PREVIEWABLE_EXTS.has((it.ext || '').toLowerCase())
+  return previewKindOf(it) !== null
+}
+
+/**
+ * True when a keystroke belongs to a text field rather than to the file list.
+ *
+ * Only `INPUT`/`TEXTAREA`/`SELECT` were previously excluded, so contenteditable
+ * editors and any element that merely *contains* a focused field still lost
+ * Ctrl+A and the arrow keys to the list.
+ */
+function isEditableTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  if (!el) return false
+  const tag = el.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (el.isContentEditable) return true
+  // The event target can be a non-editable wrapper while a field inside it has
+  // focus (e.g. a click on padding inside a form row).
+  const active = document.activeElement as HTMLElement | null
+  if (active && active !== el) {
+    if (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT') return true
+    if (active.isContentEditable) return true
+  }
+  return false
 }
 
 interface Props {
@@ -35,6 +82,11 @@ interface Props {
   onRowContextMenu?: (item: ArchiveEntry, x: number, y: number) => void
   onDeleteSelected?: () => void
   onFocusSearch?: () => void
+  /**
+   * True while an overlay (modal, dialog, command palette) owns the keyboard.
+   * The list then keeps its hands off global shortcuts.
+   */
+  keyboardSuspended?: boolean
 }
 
 const ROW_H = 38
@@ -42,7 +94,7 @@ const ROW_H = 38
 export function VirtualArchiveList({
   items, canGoUp, selected, activePreviewPath, onSelectChange,
   onGoUp, onOpenDir, onPreviewFile, onQuickPreview, onDragOut,
-  onRowContextMenu, onDeleteSelected, onFocusSearch
+  onRowContextMenu, onDeleteSelected, onFocusSearch, keyboardSuspended = false
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [scrollTop, setScrollTop] = useState(0)
@@ -52,7 +104,9 @@ export function VirtualArchiveList({
   const anchorPathRef = useRef<string | null>(null)
   const dragPendingRef = useRef<{ x: number; y: number; fullPath: string } | null>(null)
   const dragSuppressClickRef = useRef(false)
+  const suppressTimerRef = useRef<number | null>(null)
   const marqueePendingRef = useRef<{ startX: number; startY: number; scrollTop0: number; ctrl: boolean; baseSel: Set<string> } | null>(null)
+  const listContentRef = useRef<HTMLDivElement>(null)
   const [marqueeBox, setMarqueeBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null)
 
   const sortedItems = useMemo(() => {
@@ -98,6 +152,7 @@ export function VirtualArchiveList({
 
       const mq = marqueePendingRef.current
       const el = containerRef.current
+      const listEl = listContentRef.current
       if (mq && el) {
         if ((e.buttons & 1) === 0) {
           marqueePendingRef.current = null
@@ -116,12 +171,19 @@ export function VirtualArchiveList({
           const height = Math.min(rect.height - top, Math.abs(curY - mq.startY))
           setMarqueeBox({ left, top, width, height })
 
-          const contentTop = top + el.scrollTop - 4
-          const contentBottom = top + height + el.scrollTop - 4
+          // `top` is measured in viewport space, while rows live in the scroll
+          // container's content space. Converting each corner exactly once —
+          // and anchoring rows on the list element's real offset instead of a
+          // hardcoded padding value — keeps the selection aligned after any
+          // amount of scrolling.
+          const viewportToContent = el.scrollTop
+          const contentTop = top + viewportToContent
+          const contentBottom = top + height + viewportToContent
+          const listOffsetTop = listEl ? listEl.offsetTop : 0
           const next = mq.ctrl ? new Set(mq.baseSel) : new Set<string>()
           const offsetRows = canGoUp ? 1 : 0
           for (let i = 0; i < sortedItems.length; i++) {
-            const rowTop = (i + offsetRows) * ROW_H
+            const rowTop = listOffsetTop + (i + offsetRows) * ROW_H
             const rowBot = rowTop + ROW_H
             if (rowBot > contentTop && rowTop < contentBottom) {
               next.add(sortedItems[i].fullPath)
@@ -135,11 +197,15 @@ export function VirtualArchiveList({
       dragPendingRef.current = null
       marqueePendingRef.current = null
       setMarqueeBox(null)
-      setTimeout(() => { dragSuppressClickRef.current = false }, 50)
+      if (suppressTimerRef.current !== null) window.clearTimeout(suppressTimerRef.current)
+      suppressTimerRef.current = window.setTimeout(() => {
+        suppressTimerRef.current = null
+        dragSuppressClickRef.current = false
+      }, 50)
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      // An open modal/palette or a focused text field owns the keyboard.
+      if (keyboardSuspended || isEditableTarget(e.target)) return
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault()
         onSelectChange(new Set(sortedItems.map((it) => it.fullPath)))
@@ -165,7 +231,8 @@ export function VirtualArchiveList({
           onSelectChange(new Set([target.fullPath]))
           const el = containerRef.current
           if (el) {
-            const rowTop = (nextIdx + (canGoUp ? 1 : 0)) * ROW_H
+            const listOffsetTop = listContentRef.current ? listContentRef.current.offsetTop : 0
+            const rowTop = listOffsetTop + (nextIdx + (canGoUp ? 1 : 0)) * ROW_H
             if (rowTop < el.scrollTop) el.scrollTop = rowTop
             else if (rowTop + ROW_H > el.scrollTop + el.clientHeight) el.scrollTop = rowTop + ROW_H - el.clientHeight
           }
@@ -193,8 +260,12 @@ export function VirtualArchiveList({
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
       window.removeEventListener('keydown', onKeyDown)
+      if (suppressTimerRef.current !== null) {
+        window.clearTimeout(suppressTimerRef.current)
+        suppressTimerRef.current = null
+      }
     }
-  }, [sortedItems, canGoUp, selected, onSelectChange, onDragOut, onGoUp, onOpenDir, onQuickPreview, onPreviewFile, onDeleteSelected, onFocusSearch])
+  }, [sortedItems, canGoUp, selected, onSelectChange, onDragOut, onGoUp, onOpenDir, onQuickPreview, onPreviewFile, onDeleteSelected, onFocusSearch, keyboardSuspended])
 
   useEffect(() => {
     const el = containerRef.current
@@ -287,7 +358,7 @@ export function VirtualArchiveList({
             className="pointer-events-none absolute z-20 rounded border border-blue-500/80 bg-blue-500/15"
           />
         )}
-        <div style={{ height: totalRows * ROW_H, position: 'relative' }}>
+        <div ref={listContentRef} style={{ height: totalRows * ROW_H, position: 'relative' }}>
           {visibleRows.map((row) => {
             const top = row.rowIndex * ROW_H
             if (row.isUp) {

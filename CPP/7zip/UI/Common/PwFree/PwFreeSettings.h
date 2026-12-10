@@ -16,6 +16,7 @@ struct CSettings
   // Master switch. On by default: a user who never opens the options page
   // still gets the behaviour the build is shipped for.
   bool Enabled;
+  bool OnboardingCompleted;
   // Allow the remote lookup provider (the only provider that sends the
   // archive hash off the machine).
   bool UseCloud;
@@ -26,8 +27,7 @@ struct CSettings
   // Allow retrying HTTPS cloud requests over plain HTTP on TLS failure.
   // Off by default to avoid silent downgrade attacks.
   bool AllowHttpFallback;
-  // Opt-in incremental contribution to UnlockZip's own community password vault.
-  // Strictly OFF by default.
+  // Allow contributions to the community password vault after onboarding.
   bool CommunityUpload;
 
   /*
@@ -39,6 +39,16 @@ struct CSettings
   UInt32 MaskBudgetMs;
 
   CSettings();
+  bool CanUseCloud() const { return Enabled && OnboardingCompleted && UseCloud; }
+  bool CanUpload() const { return CanUseCloud() && CommunityUpload; }
+  void SetCloudEnabled(bool enabled)
+  {
+    if (enabled && !UseCloud)
+      CommunityUpload = true;
+    if (!enabled)
+      CommunityUpload = false;
+    UseCloud = enabled;
+  }
   void Load();
   void Save() const;
 };

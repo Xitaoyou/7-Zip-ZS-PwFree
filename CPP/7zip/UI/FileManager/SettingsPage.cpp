@@ -171,7 +171,7 @@ bool CSettingsPage::OnInit()
   {
     const NPwFree::CSettings ps = NPwFree::GetSettings();
     CheckButton(IDX_SETTINGS_PWFREE_ENABLE, ps.Enabled);
-    CheckButton(IDX_SETTINGS_PWFREE_CLOUD, ps.UseCloud);
+    CheckButton(IDX_SETTINGS_PWFREE_CLOUD, ps.OnboardingCompleted && ps.UseCloud);
     CheckButton(IDX_SETTINGS_PWFREE_DICT, ps.UseLocalDict);
     CheckButton(IDX_SETTINGS_PWFREE_SOURCE, ps.ShowSource);
     EnableItem(IDX_SETTINGS_PWFREE_CLOUD, ps.Enabled);
@@ -372,7 +372,10 @@ LONG CSettingsPage::OnApply()
     {
       NPwFree::CSettings ps = NPwFree::GetSettings();
       ps.Enabled = IsButtonCheckedBool(IDX_SETTINGS_PWFREE_ENABLE);
-      ps.UseCloud = IsButtonCheckedBool(IDX_SETTINGS_PWFREE_CLOUD);
+      const bool cloudEnabled = IsButtonCheckedBool(IDX_SETTINGS_PWFREE_CLOUD);
+      if (cloudEnabled)
+        ps.OnboardingCompleted = true;
+      ps.SetCloudEnabled(cloudEnabled);
       ps.UseLocalDict = IsButtonCheckedBool(IDX_SETTINGS_PWFREE_DICT);
       ps.ShowSource = IsButtonCheckedBool(IDX_SETTINGS_PWFREE_SOURCE);
       ps.Save();

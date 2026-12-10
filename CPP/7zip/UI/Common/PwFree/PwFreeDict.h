@@ -3,6 +3,8 @@
 #ifndef ZIP7_INC_PW_FREE_DICT_H
 #define ZIP7_INC_PW_FREE_DICT_H
 
+#include <atomic>
+
 #include "../../../../Common/Common.h"
 #include "../../../../Common/MyBuffer.h"
 #include "../../../../Common/MyString.h"
@@ -54,7 +56,7 @@ public:
   "no deadline". Returns S_FALSE when the dictionary is unavailable.
 */
 HRESULT LoadDict(const UString &url, UInt32 timeoutMs, UInt64 deadline,
-    bool allowHttpFallback, volatile long *cancel, CDictHandle &out);
+    bool allowHttpFallback, const std::atomic<bool> *cancel, CDictHandle &out);
 
 // Forgets every decoded dictionary (used by "reload" and by the tests).
 void Dict_Clear();

@@ -11,6 +11,7 @@ using namespace NWindows;
 static LPCTSTR const kKeyPath = TEXT("Software\\7-Zip-Zstandard\\PwFree");
 
 static LPCTSTR const kVal_Enabled     = TEXT("Enabled");
+static LPCTSTR const kVal_Onboarding  = TEXT("OnboardingCompleted");
 static LPCTSTR const kVal_UseCloud    = TEXT("UseCloud");
 static LPCTSTR const kVal_UseLocalDic = TEXT("UseLocalDict");
 static LPCTSTR const kVal_ShowSource  = TEXT("ShowSource");
@@ -24,11 +25,12 @@ namespace NPwFree {
 
 CSettings::CSettings():
     Enabled(true),
-    UseCloud(true),
+    OnboardingCompleted(false),
+    UseCloud(false),
     UseLocalDict(true),
     ShowSource(true),
     AllowHttpFallback(false),
-    CommunityUpload(true),
+    CommunityUpload(false),
     CloudBudgetMs(3000),
     DictBudgetMs(4000),
     // Off by default: a digits walk is only worth its time on a short numeric
@@ -45,11 +47,14 @@ void CSettings::Load()
     return;
 
   key.GetValue_bool_IfOk(kVal_Enabled, Enabled);
-  key.GetValue_bool_IfOk(kVal_UseCloud, UseCloud);
+  if (key.GetValue_bool_IfOk(kVal_Onboarding, OnboardingCompleted) == ERROR_SUCCESS)
+    key.GetValue_bool_IfOk(kVal_UseCloud, UseCloud);
   key.GetValue_bool_IfOk(kVal_UseLocalDic, UseLocalDict);
   key.GetValue_bool_IfOk(kVal_ShowSource, ShowSource);
   key.GetValue_bool_IfOk(kVal_HttpFallback, AllowHttpFallback);
+  CommunityUpload = UseCloud;
   key.GetValue_bool_IfOk(kVal_CommunityUp, CommunityUpload);
+  CommunityUpload = UseCloud && CommunityUpload;
   key.GetValue_UInt32_IfOk(kVal_CloudBudget, CloudBudgetMs);
   key.GetValue_UInt32_IfOk(kVal_DictBudget, DictBudgetMs);
   key.GetValue_UInt32_IfOk(kVal_MaskBudget, MaskBudgetMs);
@@ -62,11 +67,15 @@ void CSettings::Save() const
     return;
 
   key.SetValue(kVal_Enabled, Enabled);
+  if (!OnboardingCompleted)
+    key.SetValue(kVal_Onboarding, false);
   key.SetValue(kVal_UseCloud, UseCloud);
   key.SetValue(kVal_UseLocalDic, UseLocalDict);
   key.SetValue(kVal_ShowSource, ShowSource);
   key.SetValue(kVal_HttpFallback, AllowHttpFallback);
-  key.SetValue(kVal_CommunityUp, CommunityUpload);
+  key.SetValue(kVal_CommunityUp, UseCloud && CommunityUpload);
+  if (OnboardingCompleted)
+    key.SetValue(kVal_Onboarding, true);
   key.SetValue(kVal_CloudBudget, CloudBudgetMs);
   key.SetValue(kVal_DictBudget, DictBudgetMs);
   key.SetValue(kVal_MaskBudget, MaskBudgetMs);

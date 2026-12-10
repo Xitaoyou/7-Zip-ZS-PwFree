@@ -275,9 +275,9 @@ CCloudLookup::CCloudLookup(const FString &arcPath):
 {
 }
 
-bool CCloudLookup::Fetch(UInt32 timeoutMs, bool allowHttpFallback, volatile long *cancel)
+bool CCloudLookup::Fetch(UInt32 timeoutMs, bool allowHttpFallback, const std::atomic<bool> *cancel)
 {
-  if (cancel && *cancel != 0)
+  if (cancel && cancel->load())
     return false;
 
   AString md5;
@@ -290,7 +290,7 @@ bool CCloudLookup::Fetch(UInt32 timeoutMs, bool allowHttpFallback, volatile long
   const char *urls[2] = { kYunUrl, kCheckUrl };
   for (unsigned u = 0; u < 2 && !_ok; u++)
   {
-    if (cancel && *cancel != 0)
+    if (cancel && cancel->load())
       break;
 
     UString url = GetUnicodeString(urls[u]);
@@ -332,7 +332,7 @@ bool CCloudLookup::Fetch(UInt32 timeoutMs, bool allowHttpFallback, volatile long
   return _ok;
 }
 
-HRESULT CCloudLookup::Query(UInt32 timeoutMs, bool allowHttpFallback, volatile long *cancel)
+HRESULT CCloudLookup::Query(UInt32 timeoutMs, bool allowHttpFallback, const std::atomic<bool> *cancel)
 {
   if (!_tried)
   {

@@ -198,11 +198,17 @@ public:
   {
     _p = json;
     _end = json + len;
-    return ParseValue(out);
+    if (!ParseValue(out, 0))
+      return false;
+    SkipWs();
+    return _p == _end;
   }
 
-  bool ParseValue(CVal &out)
+private:
+  bool ParseValue(CVal &out, unsigned depth)
   {
+    if (depth > 64)
+      return false;
     out.Clear();
     SkipWs();
     if (_p >= _end) return false;
@@ -214,6 +220,7 @@ public:
     }
     if (c == L'{')
     {
+      if (depth == 64) return false;
       _p++;
       out.Type = kObject;
       SkipWs();
@@ -227,7 +234,7 @@ public:
         if (_p >= _end || *_p != L':') return false;
         _p++;
         CVal *val = new CVal();
-        if (!ParseValue(*val)) { delete val; return false; }
+        if (!ParseValue(*val, depth + 1)) { delete val; return false; }
         CKV &kv = out.Obj.AddNew();
         kv.Key = key;
         kv.Val = val;
@@ -241,6 +248,7 @@ public:
     }
     if (c == L'[')
     {
+      if (depth == 64) return false;
       _p++;
       out.Type = kArray;
       SkipWs();
@@ -248,7 +256,7 @@ public:
       while (_p < _end)
       {
         CVal &elem = out.Arr.AddNew();
-        if (!ParseValue(elem)) return false;
+        if (!ParseValue(elem, depth + 1)) return false;
         SkipWs();
         if (_p >= _end) return false;
         if (*_p == L']') { _p++; return true; }

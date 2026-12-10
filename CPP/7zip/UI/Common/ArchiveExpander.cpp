@@ -88,8 +88,8 @@ static void FileTimeToDos(const FILETIME &ft, UInt16 &dosTime, UInt16 &dosDate)
   }
 }
 
-static void CollectDirRecursive(const FString &dirPath, const UString &relPrefix,
-    CObjectVector<CInputEntry> &entries, UInt64 &totalBytes)
+static HRESULT CollectDirRecursive(const FString &dirPath, const UString &relPrefix,
+    CObjectVector<CInputEntry> &entries, UInt64 &totalBytes, IExpandProgressCallback *cb)
 {
   NFind::CEnumerator enumerator;
   FString prefix = dirPath;
@@ -98,6 +98,8 @@ static void CollectDirRecursive(const FString &dirPath, const UString &relPrefix
   NFind::CFileInfo fi;
   while (enumerator.Next(fi))
   {
+    if (cb && cb->ShouldCancelExpand())
+      return E_ABORT;
     if (fi.IsDots())
       continue;
     UString rel = relPrefix;
@@ -113,7 +115,7 @@ static void CollectDirRecursive(const FString &dirPath, const UString &relPrefix
       e.Size = 0;
       e.IsDir = true;
       FileTimeToDos(fi.MTime, e.DosTime, e.DosDate);
-      CollectDirRecursive(e.FullPath, rel, entries, totalBytes);
+      RINOK(CollectDirRecursive(e.FullPath, rel, entries, totalBytes, cb));
     }
     else
     {
@@ -126,10 +128,11 @@ static void CollectDirRecursive(const FString &dirPath, const UString &relPrefix
       totalBytes += fi.Size;
     }
   }
+  return S_OK;
 }
 
-static void CollectCensorEntries(const NWildcard::CCensor &censor,
-    CObjectVector<CInputEntry> &entries, UInt64 &totalBytes)
+static HRESULT CollectCensorEntries(const NWildcard::CCensor &censor,
+    CObjectVector<CInputEntry> &entries, UInt64 &totalBytes, IExpandProgressCallback *cb)
 {
   totalBytes = 0;
   FOR_VECTOR (p, censor.Pairs)
@@ -137,6 +140,8 @@ static void CollectCensorEntries(const NWildcard::CCensor &censor,
     const NWildcard::CPair &pair = censor.Pairs[p];
     FOR_VECTOR (i, pair.Head.IncludeItems)
     {
+      if (cb && cb->ShouldCancelExpand())
+        return E_ABORT;
       const NWildcard::CItem &item = pair.Head.IncludeItems[i];
       if (item.PathParts.IsEmpty())
         continue;
@@ -158,7 +163,7 @@ static void CollectCensorEntries(const NWildcard::CCensor &censor,
         e.Size = 0;
         e.IsDir = true;
         FileTimeToDos(fi.MTime, e.DosTime, e.DosDate);
-        CollectDirRecursive(full, rel, entries, totalBytes);
+        RINOK(CollectDirRecursive(full, rel, entries, totalBytes, cb));
       }
       else
       {
@@ -172,6 +177,7 @@ static void CollectCensorEntries(const NWildcard::CCensor &censor,
       }
     }
   }
+  return S_OK;
 }
 
 // Bit-level LSB-first writer for RFC 1951 DEFLATE streams
@@ -364,6 +370,11 @@ public:
 
   CExpandThread(): Censor(NULL), TargetPercent(300), Cb(NULL), Headless(false), Result(S_OK) {}
 
+  HRESULT CheckCancellation()
+  {
+    return Cb ? (Cb->ShouldCancelExpand() ? E_ABORT : S_OK) : Sync.CheckStop();
+  }
+
   HRESULT StartAndWait(HWND hwndParent)
   {
 #ifdef Z7_EXPANDER_HEADLESS
@@ -398,9 +409,11 @@ private:
 
   HRESULT Run()
   {
+    RINOK(CheckCancellation());
     CObjectVector<CInputEntry> entries;
     UInt64 totalBytes = 0;
-    CollectCensorEntries(*Censor, entries, totalBytes);
+    RINOK(CollectCensorEntries(*Censor, entries, totalBytes, Cb));
+    RINOK(CheckCancellation());
 
     Sync.Set_NumFilesTotal(entries.Size());
     Sync.Set_NumBytesTotal(totalBytes);
@@ -419,9 +432,9 @@ private:
     }
 
     FString outFs = us2fs(OutZipPath);
-    FString tempFs = outFs + FTEXT(".tmp");
+    NDir::CTempFile temp;
     NIO::COutFile out;
-    if (!out.Create_ALWAYS(tempFs))
+    if (!temp.Create(outFs, &out))
       return HRESULT_FROM_WIN32(::GetLastError());
 
     CObjectVector<CWrittenEntry> written;
@@ -433,7 +446,7 @@ private:
 
     FOR_VECTOR (idx, entries)
     {
-      RINOK(Sync.CheckStop());
+      RINOK(CheckCancellation());
       const CInputEntry &inEntry = entries[idx];
       Sync.Set_FilePath(fs2us(inEntry.FullPath), inEntry.IsDir);
       Sync.Set_NumFilesCur(idx + 1);
@@ -463,8 +476,6 @@ private:
 
       if (!WriteAll(out, lfh, 30) || !WriteAll(out, (const char *)we.ZipNameUtf8, nameLen))
       {
-        out.Close();
-        NDir::DeleteFileAlways(tempFs);
         return HRESULT_FROM_WIN32(::GetLastError());
       }
       curOffset += 30 + nameLen;
@@ -474,8 +485,6 @@ private:
         NIO::CInFile inFile;
         if (!inFile.Open(inEntry.FullPath))
         {
-          out.Close();
-          NDir::DeleteFileAlways(tempFs);
           return HRESULT_FROM_WIN32(::GetLastError());
         }
 
@@ -484,19 +493,18 @@ private:
         if (rem == 0)
         {
           // Empty file: single final fixed block with EOB
-          bw.WriteBits(1u, 1);
-          bw.WriteBits(1u, 2);
-          bw.WriteBits(0u, 7);
+          if (!bw.WriteBits(1u, 1) || !bw.WriteBits(1u, 2) || !bw.WriteBits(0u, 7))
+            return E_FAIL;
         }
         else
         {
           while (rem > 0)
           {
-            RINOK(Sync.CheckStop());
+            RINOK(CheckCancellation());
             const UInt32 chunk = (rem > ioBuf.Size()) ? (UInt32)ioBuf.Size() : (UInt32)rem;
             UInt32 readGot = 0;
             if (!inFile.Read(ioBuf, chunk, readGot) || readGot == 0)
-              break;
+              return E_FAIL;
             we.Crc32 = CrcUpdate(we.Crc32, ioBuf, readGot);
 
             size_t pos = 0;
@@ -505,29 +513,21 @@ private:
               const size_t take = ((readGot - pos) > blockPayloadSize) ? blockPayloadSize : (readGot - pos);
               const bool isLastChunk = (rem - readGot == 0) && (pos + take == readGot);
               if (!WriteDynamicBlockHeader(bw, isLastChunk))
-              {
-                out.Close();
-                NDir::DeleteFileAlways(tempFs);
                 return E_FAIL;
-              }
               for (size_t b = 0; b < take; b++)
               {
                 const Byte val = ioBuf[pos + b];
-                bw.WriteBits(t.LitCode[val], t.LitLen[val]);
+                if (!bw.WriteBits(t.LitCode[val], t.LitLen[val]))
+                  return E_FAIL;
               }
-              bw.WriteBits(t.LitCode[256], t.LitLen[256]); // EOB
+              if (!bw.WriteBits(t.LitCode[256], t.LitLen[256])) // EOB
+                return E_FAIL;
               pos += take;
             }
             rem -= readGot;
             processedBytes += readGot;
             if (Cb)
             {
-              if (Cb->ShouldCancelExpand())
-              {
-                out.Close();
-                NDir::DeleteFileAlways(tempFs);
-                return E_ABORT;
-              }
               Cb->OnExpandProgress(processedBytes, totalBytes, fs2us(inEntry.FullPath));
             }
             else
@@ -538,8 +538,6 @@ private:
         }
         if (!bw.FlushBits())
         {
-          out.Close();
-          NDir::DeleteFileAlways(tempFs);
           return HRESULT_FROM_WIN32(::GetLastError());
         }
         we.Crc32 = CRC_GET_DIGEST(we.Crc32);
@@ -555,7 +553,7 @@ private:
           WriteLe32(dd + 4, we.Crc32);
           WriteLe64(dd + 8, we.CompSize);
           WriteLe64(dd + 16, we.UncompSize);
-          if (!WriteAll(out, dd, 24)) { out.Close(); NDir::DeleteFileAlways(tempFs); return E_FAIL; }
+          if (!WriteAll(out, dd, 24)) return E_FAIL;
           curOffset += 24;
         }
         else
@@ -565,7 +563,7 @@ private:
           WriteLe32(dd + 4, we.Crc32);
           WriteLe32(dd + 8, (UInt32)we.CompSize);
           WriteLe32(dd + 12, (UInt32)we.UncompSize);
-          if (!WriteAll(out, dd, 16)) { out.Close(); NDir::DeleteFileAlways(tempFs); return E_FAIL; }
+          if (!WriteAll(out, dd, 16)) return E_FAIL;
           curOffset += 16;
         }
       }
@@ -581,6 +579,7 @@ private:
 
     FOR_VECTOR (i, written)
     {
+      RINOK(CheckCancellation());
       const CWrittenEntry &we = written[i];
       const bool z64Comp = (we.CompSize >= 0xFFFFFFFFULL);
       const bool z64Uncomp = (we.UncompSize >= 0xFFFFFFFFULL);
@@ -624,8 +623,6 @@ private:
           || !WriteAll(out, (const char *)we.ZipNameUtf8, nameLen)
           || (extraLen > 0 && !WriteAll(out, z64Extra, extraLen)))
       {
-        out.Close();
-        NDir::DeleteFileAlways(tempFs);
         return E_FAIL;
       }
       cdSize += 46 + nameLen + extraLen;
@@ -646,14 +643,14 @@ private:
       WriteLe64(z64Eocd + 32, numEntries);
       WriteLe64(z64Eocd + 40, cdSize);
       WriteLe64(z64Eocd + 48, cdOffset);
-      if (!WriteAll(out, z64Eocd, 56)) { out.Close(); NDir::DeleteFileAlways(tempFs); return E_FAIL; }
+      if (!WriteAll(out, z64Eocd, 56)) return E_FAIL;
 
       Byte z64Loc[20];
       memset(z64Loc, 0, sizeof(z64Loc));
       WriteLe32(z64Loc + 0, 0x07064B50u);
       WriteLe64(z64Loc + 8, z64EocdOffset);
       WriteLe32(z64Loc + 16, 1);
-      if (!WriteAll(out, z64Loc, 20)) { out.Close(); NDir::DeleteFileAlways(tempFs); return E_FAIL; }
+      if (!WriteAll(out, z64Loc, 20)) return E_FAIL;
     }
 
     Byte eocd[22];
@@ -663,15 +660,13 @@ private:
     WriteLe16(eocd + 10, (numEntries >= 0xFFFFu) ? 0xFFFFu : (UInt16)numEntries);
     WriteLe32(eocd + 12, (cdSize >= 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (UInt32)cdSize);
     WriteLe32(eocd + 16, (cdOffset >= 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (UInt32)cdOffset);
-    if (!WriteAll(out, eocd, 22)) { out.Close(); NDir::DeleteFileAlways(tempFs); return E_FAIL; }
+    if (!WriteAll(out, eocd, 22)) return E_FAIL;
 
-    out.Close();
-    NDir::DeleteFileAlways(outFs);
-    if (!NDir::MyMoveFile(tempFs, outFs))
-    {
-      NDir::DeleteFileAlways(tempFs);
+    if (!::FlushFileBuffers(out.GetHandle()) || !out.Close())
       return HRESULT_FROM_WIN32(::GetLastError());
-    }
+    RINOK(CheckCancellation());
+    if (!::MoveFileExW(temp.GetPath(), outFs, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+      return HRESULT_FROM_WIN32(::GetLastError());
     return S_OK;
   }
 };

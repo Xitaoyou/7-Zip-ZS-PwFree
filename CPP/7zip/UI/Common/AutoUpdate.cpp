@@ -7,6 +7,10 @@
 
 #include "AutoUpdate.h"
 #include "UiLang.h"
+#include "../../../Common/StringConvert.h"
+#include "../../../Common/UTFConvert.h"
+#include "../../../Windows/FileDir.h"
+#include "../Modern/ModernJson.h"
 
 namespace NAutoUpdate {
 
@@ -24,13 +28,15 @@ const wchar_t * const kCurVersionStr = L"v3.8.8";
 
 const wchar_t * const kApiHost = L"api.github.com";
 const wchar_t * const kApiPath = L"/repos/Xitaoyou/7-Zip-ZS-PwFree/releases/latest";
+const wchar_t * const kReleasePage = L"https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases/latest";
 
 typedef HINTERNET (WINAPI *PFN_WinHttpOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
 typedef HINTERNET (WINAPI *PFN_WinHttpConnect)(HINTERNET, LPCWSTR, INTERNET_PORT, DWORD);
 typedef HINTERNET (WINAPI *PFN_WinHttpOpenRequest)(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
 typedef BOOL (WINAPI *PFN_WinHttpSendRequest)(HINTERNET, LPCWSTR, DWORD, LPVOID, DWORD, DWORD, DWORD_PTR);
 typedef BOOL (WINAPI *PFN_WinHttpReceiveResponse)(HINTERNET, LPVOID);
-typedef BOOL (WINAPI *PFN_WinHttpQueryDataAvailable)(HINTERNET, LPDWORD);
+typedef BOOL (WINAPI *PFN_WinHttpQueryHeaders)(HINTERNET, DWORD, LPCWSTR, LPVOID, LPDWORD, LPDWORD);
+typedef BOOL (WINAPI *PFN_WinHttpSetOption)(HINTERNET, DWORD, LPVOID, DWORD);
 typedef BOOL (WINAPI *PFN_WinHttpReadData)(HINTERNET, LPVOID, DWORD, LPDWORD);
 typedef BOOL (WINAPI *PFN_WinHttpCloseHandle)(HINTERNET);
 typedef BOOL (WINAPI *PFN_WinHttpSetTimeouts)(HINTERNET, int, int, int, int);
@@ -44,7 +50,8 @@ struct CWinHttpApi
   PFN_WinHttpOpenRequest pOpenRequest;
   PFN_WinHttpSendRequest pSendRequest;
   PFN_WinHttpReceiveResponse pReceiveResponse;
-  PFN_WinHttpQueryDataAvailable pQueryData;
+  PFN_WinHttpQueryHeaders pQueryHeaders;
+  PFN_WinHttpSetOption pSetOption;
   PFN_WinHttpReadData pReadData;
   PFN_WinHttpCloseHandle pClose;
   PFN_WinHttpSetTimeouts pSetTimeouts;
@@ -60,13 +67,15 @@ struct CWinHttpApi
     pOpenRequest = (PFN_WinHttpOpenRequest)(void *)::GetProcAddress(Dll, "WinHttpOpenRequest");
     pSendRequest = (PFN_WinHttpSendRequest)(void *)::GetProcAddress(Dll, "WinHttpSendRequest");
     pReceiveResponse = (PFN_WinHttpReceiveResponse)(void *)::GetProcAddress(Dll, "WinHttpReceiveResponse");
-    pQueryData = (PFN_WinHttpQueryDataAvailable)(void *)::GetProcAddress(Dll, "WinHttpQueryDataAvailable");
+    pQueryHeaders = (PFN_WinHttpQueryHeaders)(void *)::GetProcAddress(Dll, "WinHttpQueryHeaders");
+    pSetOption = (PFN_WinHttpSetOption)(void *)::GetProcAddress(Dll, "WinHttpSetOption");
     pReadData = (PFN_WinHttpReadData)(void *)::GetProcAddress(Dll, "WinHttpReadData");
     pClose = (PFN_WinHttpCloseHandle)(void *)::GetProcAddress(Dll, "WinHttpCloseHandle");
     pSetTimeouts = (PFN_WinHttpSetTimeouts)(void *)::GetProcAddress(Dll, "WinHttpSetTimeouts");
     pCrackUrl = (PFN_WinHttpCrackUrl)(void *)::GetProcAddress(Dll, "WinHttpCrackUrl");
     return pOpen && pConnect && pOpenRequest && pSendRequest
-        && pReceiveResponse && pQueryData && pReadData && pClose;
+        && pReceiveResponse && pQueryHeaders && pSetOption && pReadData && pClose
+        && pCrackUrl && pSetTimeouts;
   }
 
   ~CWinHttpApi()
@@ -93,163 +102,158 @@ struct CThreadArg
   bool ManualCheck;
 };
 
-bool HttpGetToBuffer(CWinHttpApi &api, const wchar_t *host, INTERNET_PORT port,
-    const wchar_t *path, bool https, const wchar_t *headers, AString &outBuf, size_t maxBytes)
-{
-  outBuf.Empty();
-  HINTERNET hSession = api.pOpen(L"UnlockZip/2.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!hSession)
-    hSession = api.pOpen(L"UnlockZip/2.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!hSession)
-    return false;
-  if (api.pSetTimeouts)
-    api.pSetTimeouts(hSession, 6000, 6000, 8000, 15000);
+const wchar_t * const kReleaseAssetPrefix =
+    L"/Xitaoyou/7-Zip-ZS-PwFree/releases/download/";
 
-  HINTERNET hConnect = api.pConnect(hSession, host, port, 0);
-  HINTERNET hRequest = NULL;
-  bool ok = false;
-  if (hConnect)
+struct CUpdateUrl
+{
+  UString Host;
+  UString PathAndQuery;
+
+  bool Parse(CWinHttpApi &api, const UString &url)
   {
-    hRequest = api.pOpenRequest(hConnect, L"GET", path, NULL, WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
-    if (hRequest)
-    {
-      if (api.pSendRequest(hRequest, headers ? headers : WINHTTP_NO_ADDITIONAL_HEADERS,
-          headers ? (DWORD)-1L : 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
-          && api.pReceiveResponse(hRequest, NULL))
-      {
-        ok = true;
-        for (;;)
-        {
-          DWORD avail = 0;
-          if (!api.pQueryData(hRequest, &avail) || avail == 0)
-            break;
-          if ((size_t)outBuf.Len() + avail > maxBytes)
-          {
-            ok = false;
-            break;
-          }
-          char *buf = new char[avail + 1];
-          DWORD readBytes = 0;
-          if (api.pReadData(hRequest, buf, avail, &readBytes) && readBytes > 0)
-          {
-            buf[readBytes] = 0;
-            outBuf.AddFrom(buf, readBytes);
-          }
-          delete []buf;
-          if (readBytes == 0)
-            break;
-        }
-      }
-      api.pClose(hRequest);
-    }
-    api.pClose(hConnect);
+    for (unsigned i = 0; i < url.Len(); ++i)
+      if (url[i] <= L' ' || url[i] == L'\\' || url[i] == L'#')
+        return false;
+
+    URL_COMPONENTS uc = {};
+    uc.dwStructSize = sizeof(uc);
+    uc.dwHostNameLength = uc.dwUrlPathLength = uc.dwExtraInfoLength = (DWORD)-1;
+    uc.dwUserNameLength = uc.dwPasswordLength = (DWORD)-1;
+    if (!api.pCrackUrl(url, url.Len(), 0, &uc) ||
+        uc.nScheme != INTERNET_SCHEME_HTTPS || uc.nPort != INTERNET_DEFAULT_HTTPS_PORT ||
+        uc.dwUserNameLength || uc.dwPasswordLength || !uc.dwHostNameLength || !uc.dwUrlPathLength)
+      return false;
+    Host.SetFrom(uc.lpszHostName, uc.dwHostNameLength);
+    PathAndQuery.SetFrom(uc.lpszUrlPath, uc.dwUrlPathLength);
+    if (uc.dwExtraInfoLength)
+      PathAndQuery.AddFrom(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    return true;
   }
-  api.pClose(hSession);
-  return ok && !outBuf.IsEmpty();
+
+  bool IsReleaseAsset() const
+  {
+    if (Host.IsEqualTo_NoCase(L"objects.githubusercontent.com") ||
+        Host.IsEqualTo_NoCase(L"release-assets.githubusercontent.com"))
+      return true;
+    if (!Host.IsEqualTo_NoCase(L"github.com") || !PathAndQuery.IsPrefixedBy(kReleaseAssetPrefix))
+      return false;
+
+    // The repository route has exactly two more components: the tag and asset.
+    const UString tail = PathAndQuery.Ptr((unsigned)wcslen(kReleaseAssetPrefix));
+    const int slash = tail.Find(L'/');
+    if (slash <= 0 || (unsigned)(slash + 1) >= tail.Len() ||
+        tail.Find(L'/', (unsigned)slash + 1) >= 0)
+      return false;
+    for (unsigned i = 0; i < tail.Len(); ++i)
+    {
+      const wchar_t c = tail[i];
+      if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+            (c >= L'0' && c <= L'9') || c == L'.' || c == L'-' ||
+            c == L'_' || c == L'/'))
+        return false;
+    }
+    const UString tag = tail.Left((unsigned)slash);
+    const UString name = tail.Ptr((unsigned)slash + 1);
+    return tag != L"." && tag != L".." && name != L"." && name != L"..";
+  }
+};
+
+struct CHttpHandle
+{
+  CWinHttpApi &Api;
+  HINTERNET Handle;
+  CHttpHandle(CWinHttpApi &api, HINTERNET handle): Api(api), Handle(handle) {}
+  ~CHttpHandle() { if (Handle) Api.pClose(Handle); }
+};
+
+static HINTERNET OpenHttpSession(CWinHttpApi &api)
+{
+  HINTERNET session = api.pOpen(L"UnlockZip/2.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!session)
+    session = api.pOpen(L"UnlockZip/2.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  return session;
 }
 
-bool HttpDownloadFile(CWinHttpApi &api, const wchar_t *url, const wchar_t *destPath)
+template <class Write>
+bool HttpGet(CWinHttpApi &api, HINTERNET session, const CUpdateUrl &url,
+    const wchar_t *headers, Write write, UString &redirect)
 {
-  if (!api.pCrackUrl)
+  CHttpHandle connect(api, api.pConnect(session, url.Host, INTERNET_DEFAULT_HTTPS_PORT, 0));
+  if (!connect.Handle)
     return false;
-  wchar_t host[256];
-  wchar_t urlPath[2048];
-  URL_COMPONENTS uc;
-  memset(&uc, 0, sizeof(uc));
-  uc.dwStructSize = sizeof(uc);
-  uc.lpszHostName = host;
-  uc.dwHostNameLength = sizeof(host) / sizeof(host[0]);
-  uc.lpszUrlPath = urlPath;
-  uc.dwUrlPathLength = sizeof(urlPath) / sizeof(urlPath[0]);
-  if (!api.pCrackUrl(url, 0, 0, &uc))
+  CHttpHandle request(api, api.pOpenRequest(connect.Handle, L"GET", url.PathAndQuery,
+      NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
+  if (!request.Handle)
     return false;
 
-  HINTERNET hSession = api.pOpen(L"UnlockZip/2.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!hSession)
-    hSession = api.pOpen(L"UnlockZip/2.1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!hSession)
+  DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+  if (!api.pSetOption(request.Handle, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)) ||
+      !api.pSendRequest(request.Handle, headers, headers ? (DWORD)-1 : 0,
+          WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !api.pReceiveResponse(request.Handle, NULL))
     return false;
-  if (api.pSetTimeouts)
-    api.pSetTimeouts(hSession, 8000, 8000, 10000, 60000);
 
-  const bool https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-  HINTERNET hConnect = api.pConnect(hSession, host, uc.nPort, 0);
-  HINTERNET hRequest = NULL;
-  bool ok = false;
-  if (hConnect)
+  DWORD status = 0;
+  DWORD size = sizeof(status);
+  if (!api.pQueryHeaders(request.Handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+      WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX))
+    return false;
+
+  if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
   {
-    hRequest = api.pOpenRequest(hConnect, L"GET", urlPath, NULL, WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
-    if (hRequest)
-    {
-      if (api.pSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-          WINHTTP_NO_REQUEST_DATA, 0, 0, 0)
-          && api.pReceiveResponse(hRequest, NULL))
-      {
-        HANDLE hFile = ::CreateFileW(destPath, GENERIC_WRITE, 0, NULL,
-            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hFile != INVALID_HANDLE_VALUE)
-        {
-          DWORD totalWritten = 0;
-          ok = true;
-          for (;;)
-          {
-            DWORD avail = 0;
-            if (!api.pQueryData(hRequest, &avail) || avail == 0)
-              break;
-            if (avail > 65536)
-              avail = 65536;
-            BYTE *buf = new BYTE[avail];
-            DWORD readBytes = 0;
-            if (api.pReadData(hRequest, buf, avail, &readBytes) && readBytes > 0)
-            {
-              DWORD written = 0;
-              if (!::WriteFile(hFile, buf, readBytes, &written, NULL) || written != readBytes)
-                ok = false;
-              else
-                totalWritten += written;
-            }
-            delete []buf;
-            if (!ok || readBytes == 0)
-              break;
-          }
-          ::CloseHandle(hFile);
-          if (totalWritten < 100 * 1024)
-            ok = false;
-        }
-      }
-      api.pClose(hRequest);
-    }
-    api.pClose(hConnect);
+    wchar_t location[4096];
+    size = sizeof(location);
+    if (api.pQueryHeaders(request.Handle, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX,
+        location, &size, WINHTTP_NO_HEADER_INDEX))
+      redirect = location;
+    return false;
   }
-  api.pClose(hSession);
-  return ok;
+  if (status != 200)
+    return false;
+
+  char chunk[32 * 1024];
+  for (;;)
+  {
+    DWORD got = 0;
+    if (!api.pReadData(request.Handle, chunk, sizeof(chunk), &got))
+      return false;
+    if (!got)
+      return true;
+    if (!write(chunk, got))
+      return false;
+  }
 }
 
-bool ExtractJsonStringField(const AString &json, const char *key, AString &outVal, int startPos = 0)
+bool HttpDownloadFile(CWinHttpApi &api, UString url, NWindows::NFile::NIO::COutFile &output)
 {
-  AString pat("\"");
-  pat += key;
-  pat += "\"";
-  int pos = json.Find(pat, (unsigned)startPos);
-  if (pos < 0)
+  CHttpHandle session(api, OpenHttpSession(api));
+  if (!session.Handle || !api.pSetTimeouts(session.Handle, 8000, 8000, 10000, 30000))
     return false;
-  pos = json.Find(':', (unsigned)pos + pat.Len());
-  if (pos < 0)
-    return false;
-  pos = json.Find('"', (unsigned)pos + 1);
-  if (pos < 0)
-    return false;
-  int end = json.Find('"', (unsigned)pos + 1);
-  if (end < 0)
-    return false;
-  outVal.SetFrom(json.Ptr((unsigned)pos + 1), (unsigned)(end - pos - 1));
-  return true;
+
+  size_t written = 0;
+  for (unsigned hop = 0; hop < 5; ++hop)
+  {
+    CUpdateUrl parts;
+    if (!parts.Parse(api, url) || !parts.IsReleaseAsset())
+      return false;
+    UString redirect;
+    const bool success = HttpGet(api, session.Handle, parts, NULL,
+        [&](const char *bytes, DWORD size) {
+          const size_t maxBytes = (size_t)256 << 20;
+          if (size > maxBytes - written || !output.WriteFull(bytes, size))
+            return false;
+          written += size;
+          return true;
+        }, redirect);
+    if (success)
+      return written >= 100 * 1024;
+    if (redirect.IsEmpty())
+      return false;
+    url = redirect;
+  }
+  return false;
 }
 
 bool ParseVersionTuple(const char *tag, unsigned &maj, unsigned &min, unsigned &pat)
@@ -293,6 +297,74 @@ bool IsNewerVersion(unsigned maj, unsigned min, unsigned pat)
   return pat > kCurPatch;
 }
 
+static void PerformUpdateCheckCore(bool &fetchOk, bool &hasUpdate, UString &latestTag, UString &downloadUrl)
+{
+  fetchOk = false;
+  hasUpdate = false;
+  latestTag.Empty();
+  downloadUrl.Empty();
+
+  CWinHttpApi api;
+  if (!api.Load())
+    return;
+  CHttpHandle session(api, OpenHttpSession(api));
+  if (!session.Handle || !api.pSetTimeouts(session.Handle, 6000, 6000, 8000, 15000))
+    return;
+
+  CUpdateUrl endpoint;
+  endpoint.Host = kApiHost;
+  endpoint.PathAndQuery = kApiPath;
+  AString json;
+  UString redirect;
+  if (!HttpGet(api, session.Handle, endpoint, L"Accept: application/vnd.github+json\r\n",
+      [&](const char *bytes, DWORD size) {
+        if (size > 512 * 1024 - json.Len())
+          return false;
+        json.AddFrom(bytes, size);
+        return true;
+      }, redirect))
+    return;
+
+  UString jsonW;
+  NModernJson::CParser parser;
+  NModernJson::CVal release;
+  if (!ConvertUTF8ToUnicode(json, jsonW) ||
+      !parser.Parse(jsonW, jsonW.Len(), release) || release.Type != NModernJson::kObject)
+    return;
+  latestTag = release.GetStr(L"tag_name");
+  if (latestTag.IsEmpty() || latestTag.Len() > 64)
+    return;
+  AString tag;
+  ConvertUnicodeToUTF8(latestTag, tag);
+  unsigned maj = 0, min = 0, pat = 0;
+  if (!ParseVersionTuple(tag, maj, min, pat))
+    return;
+
+  fetchOk = true;
+  if (!IsNewerVersion(maj, min, pat))
+    return;
+
+  const NModernJson::CVal *assets = release.Get(L"assets");
+  if (!assets || assets->Type != NModernJson::kArray)
+    return;
+  const wchar_t * const setupName = L"UnlockZip-x64-setup.exe";
+  const UString expectedPath = UString(kReleaseAssetPrefix) + latestTag + L"/" + setupName;
+  for (unsigned i = 0; i < assets->Arr.Size(); ++i)
+  {
+    const NModernJson::CVal &asset = assets->Arr[i];
+    if (asset.GetStr(L"name") != setupName)
+      continue;
+    const UString url = asset.GetStr(L"browser_download_url");
+    CUpdateUrl parts;
+    if (!parts.Parse(api, url) || !parts.IsReleaseAsset() ||
+        (parts.Host.IsEqualTo_NoCase(L"github.com") && parts.PathAndQuery != expectedPath))
+      continue;
+    downloadUrl = url;
+    hasUpdate = true;
+    return;
+  }
+}
+
 DWORD WINAPI UpdateCheckThread(LPVOID param)
 {
   CThreadArg *arg = (CThreadArg *)param;
@@ -302,76 +374,7 @@ DWORD WINAPI UpdateCheckThread(LPVOID param)
 
   CUpdateResult *res = new CUpdateResult();
   res->ManualCheck = manualCheck;
-
-  CWinHttpApi api;
-  AString json;
-  if (api.Load())
-  {
-    AString tag;
-    if (HttpGetToBuffer(api, kApiHost, INTERNET_DEFAULT_HTTPS_PORT, kApiPath, true,
-        L"Accept: application/vnd.github+json\r\n", json, 512 * 1024))
-    {
-      ExtractJsonStringField(json, "tag_name", tag);
-    }
-
-    // Fallback to GitHub web releases/latest (immune to API 403 rate limits)
-    if (tag.IsEmpty())
-    {
-      AString html;
-      if (HttpGetToBuffer(api, L"github.com", INTERNET_DEFAULT_HTTPS_PORT,
-          L"/Xitaoyou/7-Zip-ZS-PwFree/releases/latest", true, NULL, html, 1024 * 1024))
-      {
-        const char *marker = "/Xitaoyou/7-Zip-ZS-PwFree/releases/tag/";
-        int p = html.Find(marker);
-        if (p >= 0)
-        {
-          p += (int)strlen(marker);
-          int end = p;
-          while (end < (int)html.Len() && html[end] != '"' && html[end] != '\'' && html[end] != '<' && html[end] != '?')
-            end++;
-          if (end > p)
-            tag.SetFrom(html.Ptr((unsigned)p), (unsigned)(end - p));
-        }
-      }
-    }
-
-    if (!tag.IsEmpty())
-    {
-      res->FetchOk = true;
-      for (unsigned i = 0; i < tag.Len(); i++)
-        res->LatestTag += (wchar_t)(Byte)tag[i];
-
-      unsigned maj = 0, min = 0, pat = 0;
-      if (ParseVersionTuple(tag, maj, min, pat) && IsNewerVersion(maj, min, pat))
-      {
-        res->HasUpdate = true;
-        int searchPos = 0;
-        for (;;)
-        {
-          AString url;
-          int foundPos = json.Find("\"browser_download_url\"", (unsigned)searchPos);
-          if (foundPos < 0)
-            break;
-          if (ExtractJsonStringField(json, "browser_download_url", url, foundPos))
-          {
-            if (url.Find("setup.exe") >= 0)
-            {
-              for (unsigned i = 0; i < url.Len(); i++)
-                res->DownloadUrl += (wchar_t)(Byte)url[i];
-              break;
-            }
-          }
-          searchPos = foundPos + 20;
-        }
-        if (res->DownloadUrl.IsEmpty())
-        {
-          res->DownloadUrl = L"https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases/download/";
-          res->DownloadUrl += res->LatestTag;
-          res->DownloadUrl += L"/UnlockZip-x64-setup.exe";
-        }
-      }
-    }
-  }
+  PerformUpdateCheckCore(res->FetchOk, res->HasUpdate, res->LatestTag, res->DownloadUrl);
 
   // Record check timestamp
   {
@@ -403,130 +406,26 @@ DWORD WINAPI UpdateCheckThread(LPVOID param)
   return 0;
 }
 
-static void PerformUpdateCheckCore(bool &fetchOk, bool &hasUpdate, UString &latestTag, UString &downloadUrl)
-{
-  fetchOk = false;
-  hasUpdate = false;
-  latestTag.Empty();
-  downloadUrl.Empty();
-
-  CWinHttpApi api;
-  if (!api.Load())
-    return;
-
-  AString json, tag;
-  if (HttpGetToBuffer(api, kApiHost, INTERNET_DEFAULT_HTTPS_PORT, kApiPath, true,
-      L"Accept: application/vnd.github+json\r\n", json, 512 * 1024))
-  {
-    ExtractJsonStringField(json, "tag_name", tag);
-  }
-  if (tag.IsEmpty())
-  {
-    AString html;
-    if (HttpGetToBuffer(api, L"github.com", INTERNET_DEFAULT_HTTPS_PORT,
-        L"/Xitaoyou/7-Zip-ZS-PwFree/releases/latest", true, NULL, html, 1024 * 1024))
-    {
-      const char *marker = "/Xitaoyou/7-Zip-ZS-PwFree/releases/tag/";
-      int p = html.Find(marker);
-      if (p >= 0)
-      {
-        p += (int)strlen(marker);
-        int end = p;
-        while (end < (int)html.Len() && html[end] != '"' && html[end] != '\'' && html[end] != '<' && html[end] != '?')
-          end++;
-        if (end > p)
-          tag.SetFrom(html.Ptr((unsigned)p), (unsigned)(end - p));
-      }
-    }
-  }
-  if (tag.IsEmpty())
-    return;
-
-  fetchOk = true;
-  for (unsigned i = 0; i < tag.Len(); i++)
-    latestTag += (wchar_t)(Byte)tag[i];
-
-  unsigned maj = 0, min = 0, pat = 0;
-  if (ParseVersionTuple(tag, maj, min, pat) && IsNewerVersion(maj, min, pat))
-  {
-    hasUpdate = true;
-    int searchPos = 0;
-    for (;;)
-    {
-      AString url;
-      const int foundPos = json.Find("\"browser_download_url\"", (unsigned)searchPos);
-      if (foundPos < 0)
-        break;
-      if (ExtractJsonStringField(json, "browser_download_url", url, foundPos))
-      {
-        if (url.Find("setup.exe") >= 0)
-        {
-          for (unsigned i = 0; i < url.Len(); i++)
-            downloadUrl += (wchar_t)(Byte)url[i];
-          break;
-        }
-      }
-      searchPos = foundPos + 20;
-    }
-    if (downloadUrl.IsEmpty())
-    {
-      downloadUrl = L"https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases/download/";
-      downloadUrl += latestTag;
-      downloadUrl += L"/UnlockZip-x64-setup.exe";
-    }
-  }
-}
-
-static bool LaunchSetupAfterExit(const UString &setupPath)
-{
-  // Wait ~2s via hidden cmd.exe so 7zFM.exe + WebView2 release all file handles
-  // before the installer overwrites C:\Program Files\7-Zip-Zstandard\7zFM.exe.
-  UString cmd = L"cmd.exe /c ping -n 3 127.0.0.1 >nul & start \"\" \"";
-  cmd += setupPath;
-  cmd += L"\"";
-  STARTUPINFOW si;
-  ZeroMemory(&si, sizeof(si));
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESHOWWINDOW;
-  si.wShowWindow = SW_HIDE;
-  PROCESS_INFORMATION pi;
-  ZeroMemory(&pi, sizeof(pi));
-  wchar_t cmdBuf[MAX_PATH * 2];
-  if (cmd.Len() + 1 < Z7_ARRAY_SIZE(cmdBuf))
-  {
-    memcpy(cmdBuf, (const wchar_t *)cmd, (cmd.Len() + 1) * sizeof(wchar_t));
-    if (::CreateProcessW(NULL, cmdBuf, NULL, NULL, FALSE,
-        CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi))
-    {
-      ::CloseHandle(pi.hThread);
-      ::CloseHandle(pi.hProcess);
-      return true;
-    }
-  }
-  return (INT_PTR)::ShellExecuteW(NULL, L"open", setupPath, NULL, NULL, SW_SHOWNORMAL) > 32;
-}
-
 static bool DownloadAndRunCore(const UString &downloadUrl)
 {
-  if (!downloadUrl.IsEmpty())
-  {
-    wchar_t tempDir[MAX_PATH];
-    if (::GetTempPathW(MAX_PATH, tempDir) > 0)
-    {
-      UString setupPath(tempDir);
-      setupPath += L"UnlockZip-setup-update.exe";
-      CWinHttpApi api;
-      if (api.Load() && HttpDownloadFile(api, downloadUrl, setupPath))
-      {
-        if (LaunchSetupAfterExit(setupPath))
-          return true;
-      }
-    }
-  }
-  ::ShellExecuteW(NULL, L"open",
-      L"https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases/latest",
-      NULL, NULL, SW_SHOWNORMAL);
-  return false;
+  using namespace NWindows::NFile;
+  if (downloadUrl.IsEmpty())
+    return false;
+
+  NDir::CTempDir dir;
+  if (!dir.Create(FTEXT("UnlockZipUpdate")))
+    return false;
+  const FString setupPath = dir.GetPath() + FTEXT("\\UnlockZip-setup.exe");
+  NIO::COutFile setup;
+  CWinHttpApi api;
+  if (!api.Load() || !setup.Create_NEW(setupPath) ||
+      !HttpDownloadFile(api, downloadUrl, setup) || !setup.Close())
+    return false;
+
+  if ((INT_PTR)::ShellExecuteW(NULL, L"open", fs2us(setupPath), NULL, NULL, SW_SHOWNORMAL) <= 32)
+    return false;
+  dir.DisableDeleting();
+  return true;
 }
 
 } // namespace
@@ -646,31 +545,10 @@ void HandleUpdateCheckResult(HWND hwndParent, LPARAM lParam)
 
   if (::MessageBoxW(hwndParent, prompt, title, MB_ICONQUESTION | MB_YESNO) == IDYES)
   {
-    bool launched = false;
-    if (!res->DownloadUrl.IsEmpty())
+    if (DownloadAndRunUpdate(res->DownloadUrl))
     {
-      wchar_t tempDir[MAX_PATH];
-      if (::GetTempPathW(MAX_PATH, tempDir) > 0)
-      {
-        UString setupPath(tempDir);
-        setupPath += L"UnlockZip-setup-update.exe";
-        CWinHttpApi api;
-        if (api.Load() && HttpDownloadFile(api, res->DownloadUrl, setupPath))
-        {
-          if ((INT_PTR)::ShellExecuteW(NULL, L"open", setupPath, NULL, NULL, SW_SHOWNORMAL) > 32)
-          {
-            launched = true;
-            if (hwndParent)
-              ::PostMessageW(hwndParent, WM_CLOSE, 0, 0);
-          }
-        }
-      }
-    }
-    if (!launched)
-    {
-      ::ShellExecuteW(NULL, L"open",
-          L"https://github.com/Xitaoyou/7-Zip-ZS-PwFree/releases/latest",
-          NULL, NULL, SW_SHOWNORMAL);
+      if (hwndParent)
+        ::PostMessageW(hwndParent, WM_CLOSE, 0, 0);
     }
   }
 
@@ -685,7 +563,12 @@ void CheckUpdateSync(CUpdateCheckInfo &info)
 
 bool DownloadAndRunUpdate(const UString &downloadUrl)
 {
-  return DownloadAndRunCore(downloadUrl);
+  if (downloadUrl.IsEmpty())
+    return false;
+  if (DownloadAndRunCore(downloadUrl))
+    return true;
+  ::ShellExecuteW(NULL, L"open", kReleasePage, NULL, NULL, SW_SHOWNORMAL);
+  return false;
 }
 
 const wchar_t *GetCurrentVersionStr()

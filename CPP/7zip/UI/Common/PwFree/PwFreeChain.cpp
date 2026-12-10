@@ -32,9 +32,9 @@ UInt64 Now()
 #endif
 }
 
-bool IsCancelled(volatile long *cancel)
+bool IsCancelled(const std::atomic<bool> *cancel)
 {
-  return cancel && *cancel != 0;
+  return cancel && cancel->load();
 }
 
 /* ---------------- seed ---------------- */
@@ -260,8 +260,9 @@ class CDictProvider Z7_final: public IProvider
   bool _hasLoaded;
   UInt32 _budgetMs;
   UInt64 _deadline;
+  bool _allowRemote;
   bool _allowHttpFallback;
-  volatile long *_cancel;
+  const std::atomic<bool> *_cancel;
 
   unsigned _dynamicNext;
   unsigned _dynamicMisses;
@@ -277,9 +278,10 @@ class CDictProvider Z7_final: public IProvider
   }
 
 public:
-  CDictProvider(const CRequest &req, const CSettings &st, volatile long *cancel):
+  CDictProvider(const CRequest &req, const CSettings &st, const std::atomic<bool> *cancel):
       _urlIndex(0), _hasLoaded(false), _budgetMs(st.DictBudgetMs),
-      _deadline(0), _allowHttpFallback(st.AllowHttpFallback), _cancel(cancel),
+      _deadline(0), _allowRemote(st.CanUseCloud()),
+      _allowHttpFallback(st.AllowHttpFallback), _cancel(cancel),
       _dynamicNext(8), _dynamicMisses(0)
   {
     UNUSED_VAR(req)
@@ -331,7 +333,8 @@ public:
         _dynamicNext++;
       }
 
-      const UInt32 reqTimeout = isDynamic ? 3000 : (_budgetMs ? _budgetMs : 120000);
+      const bool canFetch = _allowRemote && GetSettings().CanUseCloud();
+      const UInt32 reqTimeout = canFetch ? (isDynamic ? 3000 : (_budgetMs ? _budgetMs : 120000)) : 0;
       const HRESULT hr = LoadDict(url, reqTimeout,
           _deadline, _allowHttpFallback, _cancel, _loaded);
       if (hr == E_ABORT)
@@ -428,15 +431,13 @@ class CCloudProvider Z7_final: public IProvider
 {
   CCloudLookup _lookup;
   UInt32 _budgetMs;
-  bool _allowHttpFallback;
-  volatile long *_cancel;
+  const std::atomic<bool> *_cancel;
   bool _queried;
 
 public:
-  CCloudProvider(const CRequest &req, const CSettings &st, volatile long *cancel):
+  CCloudProvider(const CRequest &req, const CSettings &st, const std::atomic<bool> *cancel):
       _lookup(*req.ArcPath),
       _budgetMs(st.CloudBudgetMs),
-      _allowHttpFallback(st.AllowHttpFallback),
       _cancel(cancel),
       _queried(false)
   {
@@ -452,7 +453,9 @@ public:
     if (!_queried)
     {
       _queried = true;
-      _lookup.Query(_budgetMs, _allowHttpFallback, _cancel);
+      if (!GetSettings().CanUseCloud())
+        return S_FALSE;
+      _lookup.Query(_budgetMs, false, _cancel);
       if (IsCancelled(_cancel))
         return E_ABORT;
     }
@@ -469,7 +472,7 @@ class CVerifyPool
   static const unsigned kMaxWorkers = 16;
 
   const IVerify *_verify;
-  volatile long *_cancel;
+  const std::atomic<bool> *_cancel;
   UInt64 _deadline;
 
   const CObjectVector<AString> *_batch;
@@ -545,7 +548,7 @@ public:
     Stop();
   }
 
-  unsigned Start(const IVerify &verify, volatile long *cancel, UInt64 deadline)
+  unsigned Start(const IVerify &verify, const std::atomic<bool> *cancel, UInt64 deadline)
   {
     Stop();
     SYSTEM_INFO si;
@@ -650,11 +653,11 @@ public:
 
 IProvider *CreateSeedProvider(const CRequest &req) { return new CSeedProvider(req); }
 IProvider *CreateCacheProvider(const CRequest &req) { return new CCacheProvider(req); }
-IProvider *CreateDictProvider(const CRequest &req, const CSettings &st, volatile long *cancel)
+IProvider *CreateDictProvider(const CRequest &req, const CSettings &st, const std::atomic<bool> *cancel)
 {
   return new CDictProvider(req, st, cancel);
 }
-IProvider *CreateCloudProvider(const CRequest &req, const CSettings &st, volatile long *cancel)
+IProvider *CreateCloudProvider(const CRequest &req, const CSettings &st, const std::atomic<bool> *cancel)
 {
   return new CCloudProvider(req, st, cancel);
 }
@@ -664,7 +667,7 @@ IProvider *CreateMaskProvider(const CRequest &req, const CSettings &st)
 }
 
 HRESULT RunChain(const CRequest &req, const CSettings &st, IVerify &verify,
-    UString &password, AString &providerName, unsigned &elapsedMs, volatile long *cancel)
+    UString &password, AString &providerName, unsigned &elapsedMs, const std::atomic<bool> *cancel)
 {
   password.Empty();
   providerName.Empty();
@@ -676,11 +679,10 @@ HRESULT RunChain(const CRequest &req, const CSettings &st, IVerify &verify,
   providers.Add(CreateSeedProvider(req));
   providers.Add(CreateCacheProvider(req));
   providers.Add(new CVaultProvider());
-  if (st.UseCloud)
-    providers.Add(new CCommunityProvider(req, true));
+  providers.Add(new CCommunityProvider(req, st.CanUseCloud()));
   // Cloud lookup takes milliseconds-to-seconds and returns exact archive hits,
   // so it runs BEFORE the 120s dictionary scan.
-  if (st.UseCloud && req.ArcPath)
+  if (st.CanUseCloud() && req.ArcPath)
     providers.Add(CreateCloudProvider(req, st, cancel));
   if (st.UseLocalDict)
     providers.Add(CreateDictProvider(req, st, cancel));

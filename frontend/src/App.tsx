@@ -10,8 +10,46 @@ import {
 } from './ipc'
 import { VirtualArchiveList, isPreviewableEntry } from './VirtualList'
 import { SettingsModal, type SettingsTabKey } from './SettingsModal'
+import { OnboardingModal, type OnboardingChoice } from './OnboardingModal'
+import { readFlag, readStringArray, writeFlag, writeJson } from './storage'
 
 type ViewMode = 'home' | 'archive' | 'compress' | 'batch'
+
+/** localStorage key holding the persisted fingerprints of the first-run choice. */
+const ONBOARDING_KEY = 'unlockzip_onboarding_v1'
+
+/**
+ * Image MIME types the preview drawer is allowed to render as a `data:` URL.
+ *
+ * `readEntryBytes` maps the file extension to a MIME string, and an archive can
+ * contain any name it likes, so the server-supplied value must never be trusted
+ * verbatim. `image/svg+xml` is deliberately absent: an SVG loaded as a data URL
+ * is a document that can carry script, and the CSP cannot restrict a nested SVG
+ * document the way it restricts the page.
+ */
+const SAFE_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/bmp',
+  'image/x-icon',
+  'image/vnd.microsoft.icon',
+])
+
+/**
+ * Monotonic id source for IPC task ids.
+ *
+ * Progress events are correlated by `taskId`. Reusing the fixed strings 'ext',
+ * 'cmp', 'tst', 'add', 'del', 'bat' meant a stale event from an earlier run (or a
+ * second concurrent run of the same kind) could be attributed to the new one and
+ * drive the progress overlay with someone else's numbers.
+ */
+let taskSeq = 0
+function nextTaskId(kind: string): string {
+  taskSeq += 1
+  return `${kind}-${taskSeq}`
+}
 
 const EXPAND_LEVELS = [
   { label: '仅存储 (最快)', value: 0 },
@@ -62,9 +100,7 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>('general')
   const [settingsToolPath, setSettingsToolPath] = useState('')
   const [failedArcPath, setFailedArcPath] = useState('')
-  const [showArcTip, setShowArcTip] = useState<boolean>(() => {
-    try { return localStorage.getItem('unlockzip_tip_archive_v1') !== '1' } catch { return false }
-  })
+  const [showArcTip, setShowArcTip] = useState<boolean>(() => !readFlag('unlockzip_tip_archive_v1'))
   const [theme, setTheme] = useState<'system' | 'light' | 'dark'>('system')
   const [isDark, setIsDark] = useState(false)
   const [dragActive, setDragActive] = useState(false)
@@ -72,10 +108,19 @@ export default function App() {
   // Command Palette (Ctrl+K) & First-Run Onboarding (FTUE)
   const [showCmdPalette, setShowCmdPalette] = useState(false)
   const [cmdQuery, setCmdQuery] = useState('')
-  const [showFtue, setShowFtue] = useState(false)
-  const [ftueStep, setFtueStep] = useState(0)
-  const [ftueMsg, setFtueMsg] = useState('')
+  const [cmdIndex, setCmdIndex] = useState(0)
   const [clipSuggestion, setClipSuggestion] = useState<string | null>(null)
+
+  /**
+   * Onboarding gate.
+   *
+   * `settingsLoaded` is set once `settings.get` has resolved (successfully or
+   * not). `onboardingDone` starts as `null` meaning "not read yet" so the modal
+   * cannot flash before the settings are known; it is then read from
+   * localStorage because the native settings API has no such field.
+   */
+  const [settingsLoaded, setSettingsLoaded] = useState(false)
+  const [onboardingDone, setOnboardingDone] = useState<boolean | null>(null)
 
   // Archive Explorer state
   const [arcInfo, setArcInfo] = useState<OpenArchiveResult | null>(null)
@@ -119,6 +164,13 @@ export default function App() {
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewErr, setPreviewErr] = useState('')
   const [previewWidth, setPreviewWidth] = useState(340)
+  /**
+   * Drawer resize drag. The listeners live in an effect keyed on `resizing` so
+   * that unmounting the drawer mid-drag (or unmounting the whole app) removes
+   * them; the previous inline pair only cleaned up on the matching mouseup and
+   * leaked a mousemove handler that kept resizing a drawer that no longer existed.
+   */
+  const [resizing, setResizing] = useState(false)
   const [imgZoom, setImgZoom] = useState(1)
   const [imgRotate, setImgRotate] = useState(0)
   const [textEncoding, setTextEncoding] = useState<'auto' | 'utf8' | 'gbk' | 'sjis'>('auto')
@@ -166,13 +218,32 @@ export default function App() {
 
   // Progress overlay
   const [progress, setProgress] = useState<ProgressEvent | null>(null)
-  const [recentPaths, setRecentPaths] = useState<string[]>(() => {
-    try {
-      return JSON.parse(localStorage.getItem('unlockzip_recent') || '[]')
-    } catch {
-      return []
-    }
-  })
+  const [recentPaths, setRecentPaths] = useState<string[]>(() => readStringArray('unlockzip_recent'))
+  /**
+   * Set when the user dismisses a running progress overlay. There is no RPC to
+   * cancel a task (only `archive.cancelOpen`, which aborts a pending unlock), so
+   * "cancel" means "stop showing me this": later progress events for the same
+   * task are suppressed until the task reports `done`.
+   */
+  const [progressDismissed, setProgressDismissed] = useState(false)
+
+  /**
+   * Request-generation guards.
+   *
+   * Every async open/preview/query bumps its counter and captures the new value;
+   * a reply whose captured value is no longer current is dropped. Without this,
+   * opening archive B while A was still loading let A's (slower) reply overwrite
+   * B's freshly rendered listing, and a stale `archive.query` could repopulate a
+   * directory the user had already navigated away from.
+   */
+  const openSeqRef = useRef(0)
+  const previewSeqRef = useRef(0)
+  const querySeqRef = useRef(0)
+  const progressDismissedRef = useRef(false)
+
+  useEffect(() => {
+    progressDismissedRef.current = progressDismissed
+  }, [progressDismissed])
 
   const applyThemeClass = useCallback((t: 'system' | 'light' | 'dark') => {
     setTheme(t)
@@ -195,13 +266,44 @@ export default function App() {
     setShowRecoveryHint(s.showRecoveryHint !== false)
   }, [applyThemeClass])
 
+  /**
+   * Persist the first-run choice and apply it.
+   *
+   * The native side gates the cloud provider on its own `OnboardingCompleted`
+   * flag (`CanUseCloud()` requires it), so the flag has to be written here or
+   * choosing "cloud" would leave cloud decryption permanently inert. The local
+   * flag is still kept as a fallback for host builds that predate the field.
+   */
+  const finishOnboarding = useCallback(async (choice: OnboardingChoice) => {
+    writeFlag(ONBOARDING_KEY, true)
+    setOnboardingDone(true)
+    const next: Record<string, unknown> = {
+      onboardingCompleted: true,
+      pwFreeEnabled: true,
+      pwFreeCloud: choice.cloud,
+      communityUpload: choice.cloud && choice.upload,
+    }
+    try {
+      await ipcCall('settings.set', next)
+      setCommunityUploadEnabled(choice.cloud && choice.upload)
+    } catch (e: unknown) {
+      setToastMsg(e instanceof Error ? `保存引导设置失败：${e.message}` : '保存引导设置失败')
+    }
+  }, [])
+
   const loadVault = useCallback(() => {
     ipcCall<{ entries: VaultEntry[] }>('vault.list')
       .then((r) => setVaultEntries(r.entries || []))
-      .catch(() => {})
+      .catch((e: unknown) => {
+        // An unreadable vault is not fatal (the password box still works), but
+        // silently pretending it is empty hid a broken encrypted store.
+        setVaultEntries([])
+        setToastMsg(e instanceof Error ? `读取常用密码本失败：${e.message}` : '读取常用密码本失败')
+      })
   }, [])
 
   const openArchive = useCallback(async (path: string, password = '', codepage = 'auto', saveToVault = false, optOutContrib = false) => {
+    const gen = ++openSeqRef.current
     setArcErr('')
     setFailedArcPath('')
     setNeedPwPath(null)
@@ -217,7 +319,9 @@ export default function App() {
         codepage,
         saveToVault,
         skipContribute: optOutContrib,
-      })
+      }, { timeoutMs: 0 })
+      // A newer open superseded this one while it was in flight.
+      if (gen !== openSeqRef.current) return
       if (res.needPassword) {
         setClipSuggestion(null)
         setNeedPwPath(path)
@@ -243,10 +347,11 @@ export default function App() {
       })
       setRecentPaths((prev) => {
         const next = [res.path || path, ...prev.filter((x) => x !== (res.path || path))].slice(0, 4)
-        localStorage.setItem('unlockzip_recent', JSON.stringify(next))
+        writeJson('unlockzip_recent', next)
         return next
       })
     } catch (e) {
+      if (gen !== openSeqRef.current) return
       setArcErr(e instanceof Error ? e.message : '无法打开压缩包')
       setFailedArcPath(path)
     }
@@ -311,17 +416,26 @@ export default function App() {
       setSettingsTab('tools')
       setShowSettings(true)
     } else if (mode === 'extract-to') {
-      const pick = await ipcCall<{ path: string | null }>('dialog.selectFolder').catch(() => ({ path: null }))
+      const pick = await ipcCall<{ path: string | null }>('dialog.selectFolder').catch(
+        (e: unknown) => ({ path: null as string | null, error: e })
+      )
       if (pick.path) {
-        await ipcCall('archive.batchExtract', {
-          taskId: 'extto',
-          paths,
-          outDir: pick.path,
-          toSubfolder: paths.length > 1,
-          deleteAfter: false,
-          openFolder: true,
-          motw: true,
-        }).catch(() => {})
+        try {
+          await ipcCall('archive.batchExtract', {
+            taskId: nextTaskId('extto'),
+            paths,
+            outDir: pick.path,
+            toSubfolder: paths.length > 1,
+            deleteAfter: false,
+            openFolder: true,
+            motw: true,
+          }, { timeoutMs: 0 })
+        } catch (e: unknown) {
+          // The task runs asynchronously and reports through task.progress, so a
+          // rejection here means the request never even started. Swallowing it
+          // left the user staring at an unchanged window after a shell drop.
+          setToastMsg(e instanceof Error ? `解压到文件夹失败：${e.message}` : '解压到文件夹失败')
+        }
       } else {
         handleIncomingPaths(paths)
       }
@@ -332,13 +446,29 @@ export default function App() {
 
   useEffect(() => {
     ipcCall<AppSettings>('settings.get')
-      .then(applySettings)
-      .catch(() => {})
+      .then((s) => {
+        applySettings(s)
+        // The native host owns the authoritative flag now (its `CanUseCloud()`
+        // requires `OnboardingCompleted` before it will touch the network). The
+        // local flag remains the fallback for builds that predate the field.
+        setOnboardingDone(s.onboardingCompleted ?? readFlag(ONBOARDING_KEY))
+      })
+      .catch(() => {
+        // A failed read must not wedge the app behind an onboarding modal forever;
+        // fall back to the stored flag.
+        setOnboardingDone(readFlag(ONBOARDING_KEY))
+      })
+      .finally(() => setSettingsLoaded(true))
     const offProg = ipcOn<ProgressEvent>('task.progress', (ev) => {
+      // A task the user dismissed keeps running on the native side, but its
+      // events stop driving a modal they chose to close.
+      if (progressDismissedRef.current && !ev.done) return
+      if (ev.done) setProgressDismissed(false)
       setProgress(ev)
     })
     const offDelegated = ipcOn<{ phase?: string }>('task.delegated', (ev) => {
       setProgress(null)
+      setProgressDismissed(false)
       const label = ev?.phase === 'compress' ? '已交由原生 7zG 高速压缩' : ev?.phase === 'edit' ? '已交由原生 7zG 更新压缩包' : '已交由原生 7zG 高速解压'
       setToastMsg(label)
       setTimeout(() => setToastMsg((cur) => (cur === label ? null : cur)), 2400)
@@ -350,17 +480,13 @@ export default function App() {
       .then((r) => {
         const paths = r?.paths || []
         const mode = r?.mode || 'auto'
-        if (paths.length > 0) {
-          dispatchLaunch(mode, paths)
-        } else {
-          try {
-            if (localStorage.getItem('unlockzip_ftue_done') !== '1') {
-              setShowFtue(true)
-            }
-          } catch {}
-        }
+        if (paths.length > 0) dispatchLaunch(mode, paths)
       })
-      .catch(() => {})
+      .catch((e: unknown) => {
+        // Only the very first launch is affected; still worth surfacing instead of
+        // silently ignoring "double-clicked a .7z and nothing happened".
+        setToastMsg(e instanceof Error ? `读取启动参数失败：${e.message}` : '读取启动参数失败')
+      })
     return () => {
       offProg()
       offDelegated()
@@ -412,23 +538,58 @@ export default function App() {
     return () => mq.removeEventListener('change', onChange)
   }, [theme, applyThemeClass])
 
+  // Preview drawer resize drag (see `resizing`).
+  useEffect(() => {
+    if (!resizing) return
+    const onMove = (mv: MouseEvent) => {
+      // The drawer is anchored to the right edge, so dragging left widens it.
+      const fromRight = window.innerWidth - mv.clientX
+      setPreviewWidth(Math.max(240, Math.min(640, fromRight)))
+    }
+    const onUp = () => setResizing(false)
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+  }, [resizing])
+
   // Global keyboard shortcuts (Ctrl+K command palette, Esc closes overlays, Backspace goes up a folder)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName
+      const inField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+      // The first-run consent gate is modal: no shortcut may reach past it.
+      const onboardingOpen = settingsLoaded && onboardingDone === false
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        if (onboardingOpen) return
         e.preventDefault()
         setCmdQuery('')
+        setCmdIndex(0)
         setShowCmdPalette((prev) => !prev)
         return
       }
-      const tag = (e.target as HTMLElement | null)?.tagName
       if (e.key === 'Escape') {
+        // Innermost overlay first; every branch returns so one Escape closes
+        // exactly one layer.
         if (showCmdPalette) setShowCmdPalette(false)
+        else if (ctxMenu) setCtxMenu(null)
+        else if (propsModal) setPropsModal(null)
+        else if (conflictModal) setConflictModal(null)
         else if (showSettings) setShowSettings(false)
         else if (extractPwPrompt) setExtractPwPrompt(null)
-        else if (progress?.done) setProgress(null)
-      } else if (e.key === 'Backspace' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
-        if (view === 'archive' && !search && arcDir) {
+        else if (progress) {
+          // Running tasks keep going natively; this only dismisses the window.
+          setProgress(null)
+          setProgressDismissed(true)
+        }
+      } else if (e.key === 'Backspace' && !inField) {
+        // Backspace must not navigate the archive behind an open dialog.
+        const overlayOpen =
+          showCmdPalette || showSettings || !!extractPwPrompt || !!propsModal ||
+          !!conflictModal || !!ctxMenu || !!progress || onboardingOpen
+        if (!overlayOpen && view === 'archive' && !search && arcDir) {
           e.preventDefault()
           const parts = arcDir.split('/').filter(Boolean)
           parts.pop()
@@ -438,18 +599,37 @@ export default function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [showCmdPalette, showSettings, extractPwPrompt, progress, view, search, arcDir])
+  }, [showCmdPalette, showSettings, extractPwPrompt, progress, view, search, arcDir, ctxMenu, propsModal, conflictModal, settingsLoaded, onboardingDone])
 
+  /**
+   * Re-query the current directory / filter.
+   *
+   * Debounced because the search box is wired straight to `search`: every
+   * keystroke used to fire a full `archive.query` with `limit: 50000`, and a slow
+   * early reply could land after a later one and repopulate the list with stale
+   * results. The generation guard drops any reply that is no longer current.
+   */
   useEffect(() => {
     if (view !== 'archive' || !arcInfo) return
-    ipcCall<{ items: ArchiveEntry[] }>('archive.query', {
-      dir: arcDir,
-      search,
-      offset: 0,
-      limit: 50000,
-    })
-      .then((r) => setEntries(r.items || []))
-      .catch(() => {})
+    const gen = ++querySeqRef.current
+    const timer = window.setTimeout(() => {
+      ipcCall<{ items: ArchiveEntry[] }>(
+        'archive.query',
+        { dir: arcDir, search, offset: 0, limit: 50000 },
+        { timeoutMs: 20_000 }
+      )
+        .then((r) => {
+          if (gen !== querySeqRef.current) return
+          setEntries(r.items || [])
+        })
+        .catch(() => {
+          if (gen !== querySeqRef.current) return
+          // A failed query must not leave the previous directory's rows on screen
+          // pretending to be the new folder's contents.
+          setEntries([])
+        })
+    }, 150)
+    return () => window.clearTimeout(timer)
   }, [view, arcInfo, arcDir, search])
 
   const toggleLightDark = () => {
@@ -470,7 +650,7 @@ export default function App() {
       outDir = slash >= 0 ? arcInfo.path.slice(0, slash + 1) : '.'
     }
     await ipcCall('archive.extract', {
-      taskId: 'ext',
+      taskId: nextTaskId('ext'),
       outDir,
       smartExtract,
       toSubfolder,
@@ -541,11 +721,13 @@ export default function App() {
 
   const runCompressNow = async (outPath: string, overwriteExisting: boolean) => {
     if (!compInputs.length || !outPath) return
+    const taskId = nextTaskId('cmp')
+    setProgressDismissed(false)
     if (compLevel >= 1002) {
-      setProgress({ taskId: 'cmp', phase: 'compress', percent: 0, currentFile: '正在膨胀生成...', done: false })
+      setProgress({ taskId, phase: 'compress', percent: 0, currentFile: '正在膨胀生成...', done: false })
     }
     await ipcCall('compress.start', {
-      taskId: 'cmp',
+      taskId,
       inputs: compInputs,
       outPath,
       format: compFormat,
@@ -617,8 +799,17 @@ export default function App() {
     })
   }
 
+  /**
+   * Load one entry into the preview drawer.
+   *
+   * Guarded by a generation counter: clicking quickly through files (or changing
+   * the text encoding) issues overlapping `archive.readEntryBytes` calls, and
+   * without the guard a large file's slow reply could overwrite the small file
+   * the user had since opened.
+   */
   const openQuickPreview = useCallback(async (item: ArchiveEntry, encOverride?: 'auto' | 'utf8' | 'gbk' | 'sjis') => {
     const enc = encOverride || textEncoding
+    const gen = ++previewSeqRef.current
     setPreviewItem(item)
     if (!encOverride) {
       setImgZoom(1)
@@ -630,13 +821,26 @@ export default function App() {
     try {
       const res = await ipcCall<{ kind: 'image' | 'text'; mime?: string; base64?: string; text?: string; size?: number; truncated?: boolean }>(
         'archive.readEntryBytes',
-        { fullPath: item.fullPath, encoding: enc }
+        { fullPath: item.fullPath, encoding: enc },
+        { timeoutMs: 20_000 }
       )
+      if (gen !== previewSeqRef.current) return
+      // Never hand an unvetted MIME string to a data: URL. Anything that is not on
+      // the bitmap allowlist is shown as an error rather than rendered.
+      if (res.kind === 'image') {
+        const mime = (res.mime || '').toLowerCase()
+        if (!SAFE_IMAGE_MIMES.has(mime)) {
+          setPreviewData(null)
+          setPreviewErr(`出于安全考虑，不预览该类型（${mime || '未知类型'}）。`)
+          return
+        }
+      }
       setPreviewData(res)
     } catch (e) {
+      if (gen !== previewSeqRef.current) return
       setPreviewErr(e instanceof Error ? e.message : '无法预览此文件')
     } finally {
-      setPreviewLoading(false)
+      if (gen === previewSeqRef.current) setPreviewLoading(false)
     }
   }, [textEncoding])
 
@@ -964,9 +1168,9 @@ export default function App() {
                       {vaultEntries.length === 0 ? (
                         <div className="px-2.5 py-2 text-[11px] text-neutral-400">个人密码本为空</div>
                       ) : (
-                        vaultEntries.map((v) => (
+                        vaultEntries.map((v, vi) => (
                           <button
-                            key={v.password}
+                            key={`${vi}:${v.password}`}
                             type="button"
                             onClick={() => { setPwDropOpen(null); openArchive(needPwPath, v.password, arcCodepage, false, skipContribute) }}
                             className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-blue-600 hover:text-white"
@@ -1155,8 +1359,13 @@ export default function App() {
                   </button>
                   <button
                     onClick={() => {
-                      setProgress({ taskId: 'tst', phase: 'test', percent: 0, currentFile: '校验中...', done: false })
-                      ipcCall('archive.test', { taskId: 'tst' })
+                      const taskId = nextTaskId('tst')
+                      setProgressDismissed(false)
+                      setProgress({ taskId, phase: 'test', percent: 0, currentFile: '校验中...', done: false })
+                      ipcCall('archive.test', { taskId }).catch((e: unknown) => {
+                        setProgress(null)
+                        setToastMsg(e instanceof Error ? e.message : '测试失败')
+                      })
                     }}
                     className="rounded-lg px-2.5 py-1.5 text-xs text-neutral-500 transition hover:bg-black/[0.04] hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/[0.07]"
                   >
@@ -1181,13 +1390,13 @@ export default function App() {
                               overwriteLabel: '覆盖包内文件',
                               onOverwrite: () => {
                                 setConflictModal(null)
-                                ipcCall('archive.addFiles', { taskId: 'add', paths: res.paths })
+                                ipcCall('archive.addFiles', { taskId: nextTaskId('add'), paths: res.paths })
                               },
                             })
                             return
                           }
                         } catch { /* ignore */ }
-                        await ipcCall('archive.addFiles', { taskId: 'add', paths: res.paths })
+                        await ipcCall('archive.addFiles', { taskId: nextTaskId('add'), paths: res.paths })
                       }}
                       className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs text-neutral-500 transition hover:bg-black/[0.04] hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/[0.07]"
                     >
@@ -1263,7 +1472,7 @@ export default function App() {
                     {isWritableArc && (
                       <button
                         onClick={async () => {
-                          await ipcCall('archive.deleteItems', { taskId: 'del', paths: Array.from(selectedItems) })
+                          await ipcCall('archive.deleteItems', { taskId: nextTaskId('del'), paths: Array.from(selectedItems) })
                         }}
                         className="inline-flex items-center gap-1 rounded-md bg-red-500/15 px-2.5 py-1 text-[11px] font-medium text-red-600 hover:bg-red-500/25 dark:text-red-400"
                       >
@@ -1329,7 +1538,7 @@ export default function App() {
                     小技巧：单击图片/文本可右侧即时预览 · 悬停右侧手柄可直接拖出解压 · 点「高级」可一键 Defender 安全扫描
                   </span>
                   <button
-                    onClick={() => { localStorage.setItem('unlockzip_tip_archive_v1', '1'); setShowArcTip(false) }}
+                    onClick={() => { writeFlag('unlockzip_tip_archive_v1', true); setShowArcTip(false) }}
                     className="shrink-0 rounded-md px-2 py-0.5 font-medium hover:bg-blue-500/15"
                   >
                     知道了
@@ -1365,6 +1574,16 @@ export default function App() {
                   canGoUp={!search && arcDir !== ''}
                   selected={selectedItems}
                   activePreviewPath={previewItem?.fullPath}
+                  keyboardSuspended={
+                    showSettings ||
+                    showCmdPalette ||
+                    !!extractPwPrompt ||
+                    !!propsModal ||
+                    !!conflictModal ||
+                    !!ctxMenu ||
+                    !!progress ||
+                    (settingsLoaded && onboardingDone === false)
+                  }
                   onSelectChange={setSelectedItems}
                   onGoUp={() => {
                     const parts = arcDir.split('/').filter(Boolean)
@@ -1375,7 +1594,11 @@ export default function App() {
                   }}
                   onOpenDir={(p) => { setSearch(''); setArcDir(p); setSelectedItems(new Set()); setPreviewItem(null) }}
                   onPreviewFile={(fullPath) => {
-                    ipcCall('archive.preview', { fullPath }).catch(() => {})
+                    // Opens the entry in the OS default handler; a failure here is
+                    // the only signal the user gets that nothing will appear.
+                    ipcCall('archive.preview', { fullPath }).catch((e: unknown) => {
+                      setArcErr(e instanceof Error ? `打开文件失败：${e.message}` : '打开文件失败')
+                    })
                   }}
                   onQuickPreview={openQuickPreview}
                   onDragOut={(dragPaths) => {
@@ -1386,7 +1609,7 @@ export default function App() {
                   onRowContextMenu={(item, x, y) => setCtxMenu({ item, x, y })}
                   onDeleteSelected={() => {
                     if (isWritableArc && selectedItems.size > 0) {
-                      ipcCall('archive.deleteItems', { taskId: 'del', paths: Array.from(selectedItems) })
+                      ipcCall('archive.deleteItems', { taskId: nextTaskId('del'), paths: Array.from(selectedItems) })
                     }
                   }}
                   onFocusSearch={() => searchInputRef.current?.focus()}
@@ -1399,17 +1622,7 @@ export default function App() {
                     <div
                       onMouseDown={(e) => {
                         e.preventDefault()
-                        const startX = e.clientX
-                        const startW = previewWidth
-                        const onMove = (mv: MouseEvent) => {
-                          setPreviewWidth(Math.max(240, Math.min(640, startW + (startX - mv.clientX))))
-                        }
-                        const onUp = () => {
-                          window.removeEventListener('mousemove', onMove)
-                          window.removeEventListener('mouseup', onUp)
-                        }
-                        window.addEventListener('mousemove', onMove)
-                        window.addEventListener('mouseup', onUp)
+                        setResizing(true)
                       }}
                       title="左右拖动调节预览宽度"
                       className="w-1 shrink-0 cursor-col-resize bg-black/[0.05] transition-colors hover:bg-blue-500/60 dark:bg-white/[0.06]"
@@ -1492,9 +1705,15 @@ export default function App() {
                       </div>
                       <div
                         onWheel={(e) => {
-                          if (previewData?.kind === 'image' && (e.ctrlKey || Math.abs(e.deltaY) > 0)) {
-                            setImgZoom((z) => Math.max(0.25, Math.min(4, +(z + (e.deltaY < 0 ? 0.15 : -0.15)).toFixed(2))))
-                          }
+                          // Zoom only with Ctrl held, and only then swallow the event.
+                          // Previously any wheel movement zoomed (so plain scrolling a
+                          // zoomed image was impossible) and nothing was cancelled, so
+                          // the drawer scrolled at the same time as it zoomed.
+                          if (previewData?.kind !== 'image' || !e.ctrlKey) return
+                          e.preventDefault()
+                          setImgZoom((z) =>
+                            Math.max(0.25, Math.min(4, +(z + (e.deltaY < 0 ? 0.15 : -0.15)).toFixed(2)))
+                          )
                         }}
                         className="flex-1 overflow-auto p-3"
                       >
@@ -1507,14 +1726,30 @@ export default function App() {
                         ) : previewErr ? (
                           <div className="py-8 text-center text-xs text-red-500">{previewErr}</div>
                         ) : previewData?.kind === 'image' && previewData.base64 ? (
-                          <div className="flex min-h-full items-center justify-center overflow-auto">
-                            <img
-                              src={`data:${previewData.mime || 'image/png'};base64,${previewData.base64}`}
-                              alt={previewItem.name}
-                              style={{ transform: `scale(${imgZoom}) rotate(${imgRotate}deg)`, transition: 'transform 120ms ease' }}
-                              className="max-h-[65vh] max-w-full rounded-lg object-contain shadow-xs"
-                            />
-                          </div>
+                          (() => {
+                            // Second line of defence: openQuickPreview already
+                            // rejects non-allowlisted MIME types, but the guard lives
+                            // here too so no future caller can bypass it and hand an
+                            // SVG document to the <img> sink.
+                            const mime = (previewData.mime || '').toLowerCase()
+                            if (!SAFE_IMAGE_MIMES.has(mime)) {
+                              return (
+                                <div className="py-8 text-center text-xs text-neutral-400">
+                                  出于安全考虑，不预览该类型（{mime || '未知类型'}）。
+                                </div>
+                              )
+                            }
+                            return (
+                              <div className="flex min-h-full items-center justify-center overflow-auto">
+                                <img
+                                  src={`data:${mime};base64,${previewData.base64}`}
+                                  alt={previewItem.name}
+                                  style={{ transform: `scale(${imgZoom}) rotate(${imgRotate}deg)`, transition: 'transform 120ms ease' }}
+                                  className="max-h-[65vh] max-w-full rounded-lg object-contain shadow-xs"
+                                />
+                              </div>
+                            )
+                          })()
                         ) : previewData?.kind === 'text' ? (
                           <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-neutral-700 dark:text-neutral-300">
                             {previewData.text}
@@ -1573,7 +1808,7 @@ export default function App() {
               <button
                 onClick={async () => {
                   await ipcCall('archive.batchExtract', {
-                    taskId: 'bat',
+                    taskId: nextTaskId('bat'),
                     paths: batchArchives,
                     outDir: '',
                     toSubfolder,
@@ -1814,9 +2049,9 @@ export default function App() {
                       {vaultEntries.length === 0 ? (
                         <div className="px-2.5 py-2 text-[11px] text-neutral-400">个人密码本为空</div>
                       ) : (
-                        vaultEntries.map((v) => (
+                        vaultEntries.map((v, vi) => (
                           <button
-                            key={v.password}
+                            key={`${vi}:${v.password}`}
                             type="button"
                             onClick={() => { setCompPw(v.password); setPwDropOpen(null) }}
                             className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-blue-600 hover:text-white"
@@ -2112,7 +2347,9 @@ export default function App() {
                   const it = ctxMenu.item
                   setCtxMenu(null)
                   if (isPreviewableEntry(it)) openQuickPreview(it)
-                  else ipcCall('archive.preview', { fullPath: it.fullPath }).catch(() => {})
+                  else ipcCall('archive.preview', { fullPath: it.fullPath }).catch((e: unknown) => {
+                    setArcErr(e instanceof Error ? `打开文件失败：${e.message}` : '打开文件失败')
+                  })
                 }}
                 className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left hover:bg-blue-600 hover:text-white"
               >
@@ -2149,7 +2386,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setCtxMenu(null)
-                  ipcCall('archive.deleteItems', { taskId: 'del', paths: Array.from(selectedItems) })
+                  ipcCall('archive.deleteItems', { taskId: nextTaskId('del'), paths: Array.from(selectedItems) })
                 }}
                 className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-red-500 hover:bg-red-500 hover:text-white"
               >
@@ -2299,9 +2536,9 @@ export default function App() {
                   {vaultEntries.length === 0 ? (
                     <div className="px-2.5 py-2 text-[11px] text-neutral-400">个人密码本为空</div>
                   ) : (
-                    vaultEntries.map((v) => (
+                    vaultEntries.map((v, vi) => (
                       <button
-                        key={v.password}
+                        key={`${vi}:${v.password}`}
                         type="button"
                         onClick={() => {
                           const pick = extractPwPrompt.pickDir
@@ -2480,29 +2717,50 @@ export default function App() {
             <p className="mt-2 truncate text-xs text-neutral-400">
               {progress.done ? (progress.ok ? progress.outPath || '全部完成' : progress.error) : progress.currentFile}
             </p>
-            {progress.done && (
-              <div className="mt-4 flex justify-end gap-2">
-                {progress.ok && progress.outPath && (
+            <div className="mt-4 flex items-center justify-end gap-2">
+              {!progress.done && (
+                <>
+                  <span className="mr-auto text-[11px] leading-tight text-neutral-400">
+                    解压/压缩在后台继续运行，关闭此窗口不会中断任务。
+                  </span>
                   <button
-                    onClick={() => ipcCall('shell.openPath', { path: progress.outPath }).catch(() => {})}
-                    className="inline-flex items-center gap-1 rounded-lg bg-black/[0.04] px-3 py-1.5 text-xs font-medium hover:bg-black/[0.08] dark:bg-white/[0.08]"
+                    onClick={() => {
+                      // Purely client-side dismissal. There is no cancel-by-taskId RPC
+                      // (only archive.cancelOpen, which aborts a pending unlock), so
+                      // the honest affordance is to hide the panel and let the task run.
+                      setProgress(null)
+                      setProgressDismissed(true)
+                    }}
+                    className="rounded-lg bg-black/[0.04] px-3 py-1.5 text-xs font-medium hover:bg-black/[0.08] dark:bg-white/[0.08] dark:hover:bg-white/[0.12]"
                   >
-                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-                    打开位置
+                    隐藏进度
                   </button>
-                )}
-                <button
-                  onClick={() => {
-                    const wasEditOk = progress.phase === 'edit' && progress.ok
-                    setProgress(null)
-                    if (wasEditOk && arcInfo) openArchive(arcInfo.path, pwInput, arcCodepage, false)
-                  }}
-                  className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
-                >
-                  关闭
-                </button>
-              </div>
-            )}
+                </>
+              )}
+              {progress.done && (
+                <>
+                  {progress.ok && progress.outPath && (
+                    <button
+                      onClick={() => ipcCall('shell.openPath', { path: progress.outPath }).catch(() => {})}
+                      className="inline-flex items-center gap-1 rounded-lg bg-black/[0.04] px-3 py-1.5 text-xs font-medium hover:bg-black/[0.08] dark:bg-white/[0.08]"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                      打开位置
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      const wasEditOk = progress.phase === 'edit' && progress.ok
+                      setProgress(null)
+                      if (wasEditOk && arcInfo) openArchive(arcInfo.path, pwInput, arcCodepage, false)
+                    }}
+                    className="rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+                  >
+                    关闭
+                  </button>
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -2518,6 +2776,13 @@ export default function App() {
           { label: 'Win11 一级右键菜单设置', kw: 'win11 context menu', run: () => { setSettingsTab('context'); setShowSettings(true) } },
           { label: '计算文件校验和 / 密码恢复 / 损坏 ZIP 修复', kw: 'hash checksum recover repair benchmark', run: () => { setSettingsTab('tools'); setShowSettings(true) } },
           { label: '打开设置中心', kw: 'settings', run: () => { setSettingsTab('general'); setShowSettings(true) } },
+          {
+            // The onboarding modal tells the user this page is reachable again
+            // later; without this entry that promise was a dead end.
+            label: '重新选择云解密 / 本地模式',
+            kw: 'onboarding cloud local privacy first run',
+            run: () => setOnboardingDone(false),
+          },
           ...recentPaths.map((p) => ({
             label: `最近：${p.split(/[\\/]/).pop()}`,
             kw: p.toLowerCase(),
@@ -2526,6 +2791,14 @@ export default function App() {
         ]
         const q = cmdQuery.trim().toLowerCase()
         const filtered = q ? actions.filter((a) => a.label.toLowerCase().includes(q) || a.kw.includes(q)) : actions
+        // Clamp on read: the query can shrink the list under a held-over index.
+        const active = filtered.length ? Math.min(cmdIndex, filtered.length - 1) : -1
+        const runAt = (i: number) => {
+          const action = filtered[i]
+          if (!action) return
+          setShowCmdPalette(false)
+          action.run()
+        }
         return (
           <div
             onClick={(e) => { if (e.target === e.currentTarget) setShowCmdPalette(false) }}
@@ -2537,14 +2810,25 @@ export default function App() {
                 <input
                   autoFocus
                   value={cmdQuery}
-                  onChange={(e) => setCmdQuery(e.target.value)}
+                  onChange={(e) => {
+                    setCmdQuery(e.target.value)
+                    setCmdIndex(0)
+                  }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && filtered[0]) {
-                      setShowCmdPalette(false)
-                      filtered[0].run()
+                    // Arrow keys move the highlight, Enter runs the highlighted row,
+                    // so pressing Down twice no longer silently runs the first item.
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault()
+                      if (filtered.length) setCmdIndex((i) => (i + 1) % filtered.length)
+                    } else if (e.key === 'ArrowUp') {
+                      e.preventDefault()
+                      if (filtered.length) setCmdIndex((i) => (i - 1 + filtered.length) % filtered.length)
+                    } else if (e.key === 'Enter') {
+                      e.preventDefault()
+                      runAt(active)
                     }
                   }}
-                  placeholder="输入命令或搜索最近压缩包... (Esc 关闭)"
+                  placeholder="输入命令或搜索最近压缩包... (↑↓ 选择 · Enter 执行 · Esc 关闭)"
                   className="w-full bg-transparent text-sm outline-none"
                 />
               </div>
@@ -2554,9 +2838,14 @@ export default function App() {
                 ) : (
                   filtered.map((a, idx) => (
                     <button
-                      key={idx}
-                      onClick={() => { setShowCmdPalette(false); a.run() }}
-                      className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs text-neutral-700 transition hover:bg-blue-600 hover:text-white dark:text-neutral-200"
+                      key={`${idx}:${a.label}`}
+                      onClick={() => runAt(idx)}
+                      onMouseEnter={() => setCmdIndex(idx)}
+                      className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition ${
+                        idx === active
+                          ? 'bg-blue-600 text-white'
+                          : 'text-neutral-700 hover:bg-blue-600/10 dark:text-neutral-200 dark:hover:bg-white/10'
+                      }`}
                     >
                       <span className="truncate">{a.label}</span>
                     </button>
@@ -2568,75 +2857,9 @@ export default function App() {
         )
       })()}
 
-      {/* FIRST-RUN ONBOARDING (FTUE - 2 quick steps, skippable) */}
-      {showFtue && view === 'home' && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-2xl ring-1 ring-black/10 dark:bg-neutral-900 dark:ring-white/10">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <BrandIcon size={24} />
-                <span className="text-sm font-semibold">欢迎使用 UnlockZip</span>
-              </div>
-              <button
-                onClick={() => { localStorage.setItem('unlockzip_ftue_done', '1'); setShowFtue(false) }}
-                className="text-xs text-neutral-400 hover:text-neutral-600"
-              >
-                跳过
-              </button>
-            </div>
-
-            {ftueStep === 0 && (
-              <div className="mt-4 space-y-3">
-                <div className="text-xs font-medium">步骤 1 / 2 · 设为默认解压与彩色分格式图标</div>
-                <p className="text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
-                  一键关联 ZIP / 7Z / RAR / ZST 等 12 种常用格式，并自动换上 34 套现代彩色专属图标。
-                </p>
-                <button
-                  onClick={async () => {
-                    await ipcCall('assoc.set', { extensions: ['zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'xz', 'bz2', 'zst', 'lz4', 'iso', '001'] }).catch(() => {})
-                    setFtueMsg('已关联常用格式并刷新图标')
-                    setFtueStep(1)
-                  }}
-                  className="w-full rounded-xl bg-blue-600 py-2 text-xs font-medium text-white hover:bg-blue-700"
-                >
-                  一键设为默认解压（推荐）
-                </button>
-                <button onClick={() => setFtueStep(1)} className="w-full py-1 text-xs text-neutral-400 hover:text-neutral-600">
-                  稍后再说 →
-                </button>
-              </div>
-            )}
-
-            {ftueStep === 1 && (
-              <div className="mt-4 space-y-3">
-                <div className="text-xs font-medium">步骤 2 / 2 · 启用 Win11 现代一级右键菜单</div>
-                {ftueMsg && <div className="text-[11px] text-emerald-600 dark:text-emerald-400">✓ {ftueMsg}</div>}
-                <p className="text-xs leading-relaxed text-neutral-500 dark:text-neutral-400">
-                  注册后无需点击“显示更多选项”，直接在 Win11 右键一级菜单中使用 UnlockZip（随时可在设置中卸载）。
-                </p>
-                <p className="text-[11px] leading-relaxed text-neutral-400">
-                  提示：已默认开启匿名指纹密码共享（绝不上传文件内容，可随时在「智能解密 → 高级设置」关闭）。
-                </p>
-                <button
-                  onClick={async () => {
-                    await ipcCall('win11menu.register').catch(() => {})
-                    localStorage.setItem('unlockzip_ftue_done', '1')
-                    setShowFtue(false)
-                  }}
-                  className="w-full rounded-xl bg-blue-600 py-2 text-xs font-medium text-white hover:bg-blue-700"
-                >
-                  启用 Win11 一级右键菜单
-                </button>
-                <button
-                  onClick={() => { localStorage.setItem('unlockzip_ftue_done', '1'); setShowFtue(false) }}
-                  className="w-full py-1 text-xs text-neutral-400 hover:text-neutral-600"
-                >
-                  完成并开始使用（按 Ctrl+K 随时呼出命令面板）
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
+      {/* First-run consent: the cloud-decrypt decision is asked once, honestly. */}
+      {settingsLoaded && onboardingDone === false && (
+        <OnboardingModal onChoose={finishOnboarding} />
       )}
 
       {showSettings && (

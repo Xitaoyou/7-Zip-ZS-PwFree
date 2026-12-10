@@ -10,6 +10,8 @@
 #include <Shlwapi.h>
 #include <CommDlg.h>
 #include <Gdiplus.h>
+#include <atomic>
+#include <mutex>
 
 #include "../../../../ThirdParty/WebView2/include/WebView2.h"
 
@@ -21,6 +23,7 @@
 #include "ModernHost.h"
 #include "ModernJson.h"
 #include "ModernService.h"
+#include "ModernTempPath.h"
 #include "ModernUiRes.h"
 #include "../FileManager/resourceGui.h"
 
@@ -116,6 +119,18 @@ namespace {
 const wchar_t * const kWndClass = L"UnlockZip_Modern_Host_Wnd";
 const wchar_t * const kAppOrigin = L"https://app.unlockzip.local/";
 const wchar_t * const kIconOrigin = L"https://icon.unlockzip.local/";
+
+bool IsAppUri(const wchar_t *uri)
+{
+  return uri && wcsncmp(uri, kAppOrigin, wcslen(kAppOrigin)) == 0;
+}
+
+void OpenExternalWebUri(const wchar_t *uri)
+{
+  if (uri && !IsAppUri(uri) &&
+      (wcsncmp(uri, L"https://", 8) == 0 || wcsncmp(uri, L"http://", 7) == 0))
+    ::ShellExecuteW(NULL, L"open", uri, NULL, NULL, SW_SHOWNORMAL);
+}
 const UINT WM_APP_POST_JSON = WM_APP + 101;
 const UINT WM_APP_DO_DRAG_DROP = WM_APP + 102;
 const UINT WM_APP_DO_VIRTUAL_DRAG = WM_APP + 103;
@@ -257,21 +272,15 @@ class CVirtualDropDataObject Z7_final : public IDataObject
   CLIPFORMAT _cfPrefEffect;
   bool _triedExtract;
   bool _extractOk;
+  NWindows::NFile::NDir::CTempDir _temp;
   UString _tempDir;
 
   bool EnsureExtracted()
   {
     if (_triedExtract) return _extractOk;
     _triedExtract = true;
-    wchar_t tmpBuf[MAX_PATH];
-    if (::GetTempPathW(MAX_PATH, tmpBuf) == 0) return false;
-    _tempDir = tmpBuf;
-    _tempDir += L"UnlockZipDrag\\";
-    wchar_t tbuf[32];
-    wsprintfW(tbuf, L"%lu\\", ::GetTickCount());
-    _tempDir += tbuf;
-    ::CreateDirectoryW(UString(tmpBuf) + L"UnlockZipDrag", NULL);
-    ::CreateDirectoryW(_tempDir, NULL);
+    if (!CreateTemporaryDirectory(_temp, FTEXT("UnlockZipDrag"), _tempDir))
+      return false;
     if (_provider && _provider->ExtractToTemp(_tempDir, _ownerHwnd) == S_OK)
       _extractOk = true;
     return _extractOk;
@@ -350,14 +359,18 @@ public:
         return DV_E_LINDEX;
       if (!EnsureExtracted())
         return E_FAIL;
-      const UString fullPath = _tempDir + _items[(unsigned)fmt->lindex].RelPath;
+      CValidatedTemporaryFile file;
+      if (!file.Open(_tempDir, _items[(unsigned)fmt->lindex].RelPath))
+        return E_ACCESSDENIED;
       IStream *stm = NULL;
-      const HRESULT hr = ::SHCreateStreamOnFileEx(fullPath, STGM_READ | STGM_SHARE_DENY_WRITE,
+      const HRESULT hr = ::SHCreateStreamOnFileEx(file.Path, STGM_READ | STGM_SHARE_DENY_WRITE,
           FILE_ATTRIBUTE_NORMAL, FALSE, NULL, &stm);
       if (FAILED(hr) || !stm) return E_FAIL;
       med->tymed = TYMED_ISTREAM;
       med->pstm = stm;
-      med->pUnkForRelease = NULL;
+      // Keep the staging directory alive until the receiver releases the stream.
+      AddRef();
+      med->pUnkForRelease = static_cast<IDataObject *>(this);
       return S_OK;
     }
 
@@ -608,7 +621,8 @@ TInterface *MakeCallback2(TFunc fn)
 class CModernHostWindow Z7_final : public IModernEventSink
 {
 public:
-  HWND Hwnd;
+  std::atomic<HWND> Hwnd;
+  std::mutex PostedMessagesMutex;
   HINSTANCE HInst;
   UString InitialMode;
   UStringVector InitialPaths;
@@ -657,20 +671,24 @@ public:
 
   void StartDragOutFiles(const UStringVector &filePaths) Z7_override
   {
-    if (!Hwnd || filePaths.IsEmpty()) return;
+    std::lock_guard<std::mutex> lock(PostedMessagesMutex);
+    const HWND hwnd = Hwnd.load();
+    if (!hwnd || filePaths.IsEmpty()) return;
     UStringVector *copy = new UStringVector(filePaths);
-    if (!::PostMessageW(Hwnd, WM_APP_DO_DRAG_DROP, 0, (LPARAM)copy))
+    if (!::PostMessageW(hwnd, WM_APP_DO_DRAG_DROP, 0, (LPARAM)copy))
       delete copy;
   }
 
   void StartVirtualDrag(const CObjectVector<NModernApp::CVirtualDragItem> &items,
       NModernApp::IVirtualDragProvider *provider) Z7_override
   {
-    if (!Hwnd || items.IsEmpty() || !provider) { delete provider; return; }
+    std::lock_guard<std::mutex> lock(PostedMessagesMutex);
+    const HWND hwnd = Hwnd.load();
+    if (!hwnd || items.IsEmpty() || !provider) { delete provider; return; }
     CVirtualDragPayload *p = new CVirtualDragPayload();
     p->Items = items;
     p->Provider = provider;
-    if (!::PostMessageW(Hwnd, WM_APP_DO_VIRTUAL_DRAG, 0, (LPARAM)p))
+    if (!::PostMessageW(hwnd, WM_APP_DO_VIRTUAL_DRAG, 0, (LPARAM)p))
     {
       delete p->Provider;
       delete p;
@@ -679,9 +697,11 @@ public:
 
   void PostJsonToJs(const UString &json)
   {
-    if (!Hwnd) return;
+    std::lock_guard<std::mutex> lock(PostedMessagesMutex);
+    const HWND hwnd = Hwnd.load();
+    if (!hwnd) return;
     UString *copy = new UString(json);
-    if (!::PostMessageW(Hwnd, WM_APP_POST_JSON, 0, (LPARAM)copy))
+    if (!::PostMessageW(hwnd, WM_APP_POST_JSON, 0, (LPARAM)copy))
       delete copy;
   }
 
@@ -1114,7 +1134,9 @@ public:
       settings->Release();
     }
 
-    WebView->AddWebResourceRequestedFilter(L"https://app.unlockzip.local/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    if (FAILED(WebView->AddWebResourceRequestedFilter(
+        L"https://app.unlockzip.local/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)))
+      return;
     WebView->AddWebResourceRequestedFilter(L"https://icon.unlockzip.local/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
 
     EventRegistrationToken tok;
@@ -1123,12 +1145,72 @@ public:
       [this](ICoreWebView2 *s, ICoreWebView2WebResourceRequestedEventArgs *a) -> HRESULT {
         return OnWebResourceRequested(s, a);
       });
-    WebView->add_WebResourceRequested(resCb, &tok);
+    const HRESULT resourceRegistration = WebView->add_WebResourceRequested(resCb, &tok);
     resCb->Release();
+    if (FAILED(resourceRegistration))
+      return;
+
+    auto *navigation = MakeCallback2<ICoreWebView2NavigationStartingEventHandler,
+        ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *>(
+      [](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *a) -> HRESULT {
+        LPWSTR uri = NULL;
+        const bool allowed = SUCCEEDED(a->get_Uri(&uri)) && IsAppUri(uri);
+        if (!allowed)
+        {
+          a->put_Cancel(TRUE);
+          BOOL userInitiated = FALSE, redirected = TRUE;
+          if (SUCCEEDED(a->get_IsUserInitiated(&userInitiated)) && userInitiated &&
+              SUCCEEDED(a->get_IsRedirected(&redirected)) && !redirected)
+            OpenExternalWebUri(uri);
+        }
+        ::CoTaskMemFree(uri);
+        return S_OK;
+      });
+    const HRESULT navRegistration = WebView->add_NavigationStarting(navigation, &tok);
+    navigation->Release();
+    if (FAILED(navRegistration))
+      return;
+
+    auto *frameNavigation = MakeCallback2<ICoreWebView2NavigationStartingEventHandler,
+        ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *>(
+      [](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *a) -> HRESULT {
+        LPWSTR uri = NULL;
+        if (FAILED(a->get_Uri(&uri)) || !IsAppUri(uri))
+          a->put_Cancel(TRUE);
+        ::CoTaskMemFree(uri);
+        return S_OK;
+      });
+    const HRESULT frameRegistration = WebView->add_FrameNavigationStarting(frameNavigation, &tok);
+    frameNavigation->Release();
+    if (FAILED(frameRegistration))
+      return;
+
+    auto *newWindow = MakeCallback2<ICoreWebView2NewWindowRequestedEventHandler,
+        ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *>(
+      [](ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *a) -> HRESULT {
+        a->put_Handled(TRUE);
+        BOOL userInitiated = FALSE;
+        LPWSTR uri = NULL;
+        if (SUCCEEDED(a->get_IsUserInitiated(&userInitiated)) && userInitiated &&
+            SUCCEEDED(a->get_Uri(&uri)))
+          OpenExternalWebUri(uri);
+        ::CoTaskMemFree(uri);
+        return S_OK;
+      });
+    const HRESULT newWindowRegistration = WebView->add_NewWindowRequested(newWindow, &tok);
+    newWindow->Release();
+    if (FAILED(newWindowRegistration))
+      return;
 
     auto *msgCb = MakeCallback2<ICoreWebView2WebMessageReceivedEventHandler,
         ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *>(
       [this](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *a) -> HRESULT {
+        LPWSTR source = NULL;
+        const bool trusted = SUCCEEDED(a->get_Source(&source)) && IsAppUri(source);
+        ::CoTaskMemFree(source);
+        if (!trusted)
+          return S_OK;
+
         ICoreWebView2WebMessageReceivedEventArgs2 *args2 = NULL;
         if (SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&args2))) && args2)
         {
@@ -1361,13 +1443,24 @@ public:
       case WM_COPYDATA:
       {
         const COPYDATASTRUCT *cds = (const COPYDATASTRUCT *)lParam;
-        if (cds && cds->dwData == kCopyDataOpenPath && cds->lpData && cds->cbData >= sizeof(wchar_t))
+        if (cds && cds->dwData == kCopyDataOpenPath && cds->lpData &&
+            cds->cbData >= sizeof(wchar_t) && cds->cbData <= (1u << 20) &&
+            cds->cbData % sizeof(wchar_t) == 0)
         {
-          const wchar_t *p = (const wchar_t *)cds->lpData;
+          const wchar_t *data = (const wchar_t *)cds->lpData;
+          unsigned len = cds->cbData / sizeof(wchar_t);
+          if (data[len - 1] == 0) --len;
+          if (len == 0 || wmemchr(data, 0, len)) return FALSE;
+          UString p;
+          p.SetFrom(data, len);
           if (p[0] == L'{')
           {
+            NModernJson::CParser parser;
+            NModernJson::CVal request;
+            if (!parser.Parse(p, p.Len(), request) || request.Type != NModernJson::kObject)
+              return FALSE;
             if (NavReady)
-              PostEvent(L"app.launchRequest", UString(p));
+              PostEvent(L"app.launchRequest", p);
           }
           else
           {
@@ -1432,7 +1525,33 @@ public:
       }
       case WM_DESTROY:
       {
-        Hwnd = NULL;
+        HWND hwnd;
+        {
+          std::lock_guard<std::mutex> lock(PostedMessagesMutex);
+          hwnd = Hwnd.exchange(NULL);
+        }
+        MSG queued;
+        while (::PeekMessageW(&queued, hwnd, WM_APP_POST_JSON, WM_APP_DO_VIRTUAL_DRAG, PM_REMOVE))
+        {
+          if (queued.message == WM_QUIT)
+          {
+            ::PostQuitMessage((int)queued.wParam);
+            return 0;
+          }
+          if (queued.message == WM_APP_POST_JSON)
+            delete reinterpret_cast<UString *>(queued.lParam);
+          else if (queued.message == WM_APP_DO_DRAG_DROP)
+            delete reinterpret_cast<UStringVector *>(queued.lParam);
+          else if (queued.message == WM_APP_DO_VIRTUAL_DRAG)
+          {
+            CVirtualDragPayload *payload = reinterpret_cast<CVirtualDragPayload *>(queued.lParam);
+            if (payload)
+            {
+              delete payload->Provider;
+              delete payload;
+            }
+          }
+        }
         ::PostQuitMessage(0);
         return 0;
       }
