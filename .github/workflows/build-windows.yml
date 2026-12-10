@@ -358,11 +358,18 @@ jobs:
           if (Test-Path $regScript) { Copy-Item $regScript $port; Copy-Item $regScript $inst }
         }
 
-        $sevenZip = Join-Path $out '7z.exe'
-        if (-not (Test-Path $sevenZip)) { Write-Host '::error::7z.exe missing from arm64 output'; exit 1 }
+        if (-not (Test-Path (Join-Path $out '7z.exe'))) { Write-Host '::error::7z.exe missing from arm64 output'; exit 1 }
+
+        # This job cross-compiles arm64 on an x64 runner, so out\7z.exe cannot
+        # run here; use the runner's host x64 7z.exe to create the archives.
+        $hostSevenZip = (Get-Command '7z.exe' -ErrorAction SilentlyContinue).Source
+        if (-not $hostSevenZip -and (Test-Path 'C:\Program Files\7-Zip\7z.exe')) {
+          $hostSevenZip = 'C:\Program Files\7-Zip\7z.exe'
+        }
+        if (-not $hostSevenZip) { Write-Host '::error::Host 7z.exe not found on runner for arm64 packaging'; exit 1 }
 
         $portZip = Join-Path $dist 'UnlockZip-arm64-portable.zip'
-        & $sevenZip a -tzip -mx9 $portZip "$port\*"
+        & $hostSevenZip a -tzip -mx9 $portZip "$port\*"
         if ($LASTEXITCODE -ne 0) { Write-Host "::error::portable zip failed ($LASTEXITCODE)"; exit 1 }
 
         $installStub = Join-Path $out 'Install.exe'
@@ -370,7 +377,7 @@ jobs:
           Write-Host '::warning::Install.exe was not produced for arm64; skipping the SFX installer'
         } else {
           $payload = Join-Path $root 'installer-payload.7z'
-          & $sevenZip a -t7z -m0=LZMA -mf=BCJ2 -mx9 $payload "$inst\*"
+          & $hostSevenZip a -t7z -m0=LZMA -mx9 $payload "$inst\*"
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::installer payload failed ($LASTEXITCODE)"; exit 1 }
           $setupExe = Join-Path $dist 'UnlockZip-arm64-setup.exe'
           cmd /c "copy /b `"$installStub`" + `"$payload`" `"$setupExe`""
