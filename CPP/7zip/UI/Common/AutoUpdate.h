@@ -12,6 +12,7 @@ static const UINT kMsgUpdateCheckResult = WM_APP + 42;
 
 bool IsAutoUpdateEnabled();
 void SetAutoUpdateEnabled(bool enabled);
+const wchar_t *GetCurrentVersionStr();
 
 // Starts an asynchronous background check against GitHub Releases.
 // Automatic checks are throttled to once per 24 hours and only notify when a newer version exists.

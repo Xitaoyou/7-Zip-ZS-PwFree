@@ -14,8 +14,8 @@ namespace {
 
 const wchar_t * const kRegKeyPath = L"Software\\7-Zip-Zstandard\\UnlockZip";
 const unsigned kCurMajor = 3;
-const unsigned kCurMinor = 5;
-const unsigned kCurPatch = 0;
+const unsigned kCurMinor = 8;
+const unsigned kCurPatch = 8;
 const wchar_t * const kCurVersionStr = L"v3.8.8";
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
@@ -686,6 +686,11 @@ void CheckUpdateSync(CUpdateCheckInfo &info)
 bool DownloadAndRunUpdate(const UString &downloadUrl)
 {
   return DownloadAndRunCore(downloadUrl);
+}
+
+const wchar_t *GetCurrentVersionStr()
+{
+  return kCurVersionStr;
 }
 
 } // namespace NAutoUpdate

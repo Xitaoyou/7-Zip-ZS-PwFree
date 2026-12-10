@@ -17,6 +17,7 @@
 #include "../../../Common/StringConvert.h"
 #include "../../../Common/UTFConvert.h"
 
+#include "../Common/AutoUpdate.h"
 #include "ModernHost.h"
 #include "ModernJson.h"
 #include "ModernService.h"
@@ -884,7 +885,7 @@ public:
     }
     if (method == L"app.ping")
     {
-      PostRpcReply(id, true, L"{\"version\":\"v3.8.8\"}");
+      PostRpcReply(id, true, L"{\"version\":\"" + UString(NAutoUpdate::GetCurrentVersionStr()) + L"\"}");
       return;
     }
     if (method == L"app.takeInitialLaunch")

@@ -3573,7 +3573,9 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     res += ReadRegBool(L"FastRightClickCompress", true) ? L"true" : L"false";
     res += L",\"showRecoveryHint\":";
     res += ReadRegBool(L"ShowRecoveryHint", true) ? L"true" : L"false";
-    res += L",\"version\":\"v3.7.0\"}";
+    res += L",\"version\":";
+    NModernJson::AppendEscapedW(res, NAutoUpdate::GetCurrentVersionStr());
+    res += L"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
   }
