@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
-  CheckCircle2, ChevronDown, ChevronRight, Copy, Cpu, ExternalLink, Eye, EyeOff,
-  FileType2, FolderArchive, Hash, KeyRound, MousePointerClick, Plus, RefreshCw,
+  CheckCircle2, ChevronDown, ChevronRight, Cloud, Copy, Cpu, ExternalLink, Eye, EyeOff,
+  FileType2, FolderArchive, HardDrive, Hash, KeyRound, MousePointerClick, Plus, RefreshCw,
   Shield, SlidersHorizontal, Trash2, Upload, Wrench, X
 } from 'lucide-react'
-import { ipcCall, type AppSettings, type AssocFormat, type VaultEntry } from './ipc'
+import { ipcCall, type AppSettings, type AssocFormat, type VaultEntry, type Win11MenuStatus } from './ipc'
 
 export type SettingsTabKey = 'general' | 'assoc' | 'vault' | 'context' | 'pwfree' | 'tools' | 'about'
 
@@ -55,8 +55,8 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
   const [syncingComm, setSyncingComm] = useState(false)
   const [commMsg, setCommMsg] = useState('')
 
-  // Win11 modern context menu state
-  const [win11Status, setWin11Status] = useState<{ registered: boolean; available: boolean } | null>(null)
+  // Win11 modern + classic context menu dual-channel state
+  const [win11Status, setWin11Status] = useState<Win11MenuStatus | null>(null)
   const [win11Msg, setWin11Msg] = useState('')
 
   // Tools state (Hash + Benchmark + Recovery + Repair)
@@ -88,7 +88,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
   }
 
   const reloadWin11Status = () => {
-    ipcCall<{ registered: boolean; available: boolean }>('win11menu.status')
+    ipcCall<Win11MenuStatus>('win11menu.status')
       .then(setWin11Status)
       .catch(() => setWin11Msg('读取右键菜单状态失败'))
   }
@@ -180,9 +180,9 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
   const setCloudDecrypt = (enabled: boolean) => {
     if (!cfg) return
     if (enabled) {
-      void save({ ...cfg, pwFreeCloud: true, communityUpload: true })
+      void save({ ...cfg, onboardingCompleted: true, pwFreeEnabled: true, pwFreeCloud: true, communityUpload: true })
     } else {
-      void save({ ...cfg, pwFreeCloud: false, communityUpload: false })
+      void save({ ...cfg, onboardingCompleted: true, pwFreeCloud: false, communityUpload: false })
     }
   }
 
@@ -732,11 +732,15 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                         </div>
                         {win11Status && (
                           <span className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                            win11Status.registered
+                            win11Status.registered || win11Status.classicRegistered
                               ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
                               : 'bg-black/[0.06] text-neutral-500 dark:bg-white/[0.08] dark:text-neutral-400'
                           }`}>
-                            {win11Status.registered ? '已启用' : '未启用'}
+                            {win11Status.activeChannel === 'sparse' || win11Status.registered
+                              ? '当前：Win11 一级菜单'
+                              : win11Status.activeChannel === 'classic' || win11Status.classicRegistered
+                                ? '当前：经典右键菜单'
+                                : '未启用'}
                           </span>
                         )}
                       </div>
@@ -749,7 +753,7 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                               setTimeout(reloadWin11Status, 2500)
                               setWin11Msg('已提交注册请求，完成后右键菜单将直接显示 UnlockZip')
                             } catch (e) {
-                              setWin11Msg(e instanceof Error ? e.message : '注册失败（请使用安装包版本）')
+                              setWin11Msg(e instanceof Error ? e.message : '注册失败（请使用安装包版本或改用下方经典右键回退）')
                             }
                           }}
                           className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
@@ -768,8 +772,43 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
                           }}
                           className="rounded-lg border border-black/10 px-3 py-1.5 text-xs text-neutral-600 hover:bg-black/5 dark:border-white/10 dark:text-neutral-300 dark:hover:bg-white/5"
                         >
-                          卸载
+                          卸载一级菜单
                         </button>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-black/[0.06] pt-2.5 dark:border-white/[0.07]">
+                        <div className="text-[11px] text-neutral-400">
+                          便携版或企业受限环境无法启用稀疏包时，可一键启用经典资源管理器右键菜单回退：
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            onClick={async () => {
+                              try {
+                                const st = await ipcCall<Win11MenuStatus>('shell.registerClassicMenu')
+                                if (st) setWin11Status(st)
+                                setWin11Msg('已注册经典资源管理器右键菜单')
+                              } catch (e) {
+                                setWin11Msg(e instanceof Error ? e.message : '注册经典右键菜单失败')
+                              }
+                            }}
+                            className="rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-600 hover:bg-blue-500/15 dark:text-blue-400"
+                          >
+                            注册经典右键
+                          </button>
+                          <button
+                            onClick={async () => {
+                              try {
+                                const st = await ipcCall<Win11MenuStatus>('shell.unregisterClassicMenu')
+                                if (st) setWin11Status(st)
+                                setWin11Msg('已卸载经典资源管理器右键菜单')
+                              } catch (e) {
+                                setWin11Msg(e instanceof Error ? e.message : '卸载经典右键菜单失败')
+                              }
+                            }}
+                            className="rounded-lg border border-black/10 px-2.5 py-1 text-[11px] text-neutral-500 hover:bg-black/5 dark:border-white/10 dark:text-neutral-300"
+                          >
+                            卸载经典右键
+                          </button>
+                        </div>
                       </div>
                       {win11Msg && <div className="text-[11px] text-blue-600 dark:text-blue-400">{win11Msg}</div>}
                     </div>
@@ -778,6 +817,64 @@ export function SettingsModal({ initialTab = 'general', initialToolPath = '', on
 
                 {tab === 'pwfree' && (
                   <div className="space-y-3.5">
+                    {/* Explicit Running Mode Switch: Cloud Decryption vs Local-Only Mode */}
+                    <div className="space-y-2.5 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
+                      <div className="flex items-center justify-between">
+                        <div className="text-xs font-semibold text-neutral-800 dark:text-neutral-100">
+                          智能解密运行模式
+                        </div>
+                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          cfg.pwFreeEnabled && cfg.pwFreeCloud
+                            ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
+                            : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                        }`}>
+                          {cfg.pwFreeEnabled && cfg.pwFreeCloud ? '当前：云解密模式' : '当前：仅本地模式'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => setCloudDecrypt(true)}
+                          className={`flex items-start gap-2.5 rounded-xl border p-3 text-left transition ${
+                            cfg.pwFreeEnabled && cfg.pwFreeCloud
+                              ? 'border-blue-500 bg-blue-500/[0.08] ring-1 ring-blue-500/30'
+                              : 'border-black/[0.08] hover:border-blue-500/40 hover:bg-black/[0.02] dark:border-white/[0.08] dark:hover:bg-white/[0.04]'
+                          }`}
+                        >
+                          <Cloud className={`mt-0.5 h-4 w-4 shrink-0 ${
+                            cfg.pwFreeEnabled && cfg.pwFreeCloud ? 'text-blue-600 dark:text-blue-400' : 'text-neutral-400'
+                          }`} />
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold">云解密模式</div>
+                            <div className="mt-0.5 text-[11px] leading-snug text-neutral-500 dark:text-neutral-400">
+                              启用社区匿名密码库加速解锁，并默认同步开启匿名密码上传
+                            </div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => setCloudDecrypt(false)}
+                          className={`flex items-start gap-2.5 rounded-xl border p-3 text-left transition ${
+                            !(cfg.pwFreeEnabled && cfg.pwFreeCloud)
+                              ? 'border-emerald-500 bg-emerald-500/[0.08] ring-1 ring-emerald-500/30'
+                              : 'border-black/[0.08] hover:border-emerald-500/40 hover:bg-black/[0.02] dark:border-white/[0.08] dark:hover:bg-white/[0.04]'
+                          }`}
+                        >
+                          <HardDrive className={`mt-0.5 h-4 w-4 shrink-0 ${
+                            !(cfg.pwFreeEnabled && cfg.pwFreeCloud) ? 'text-emerald-600 dark:text-emerald-400' : 'text-neutral-400'
+                          }`} />
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold">仅本地模式</div>
+                            <div className="mt-0.5 text-[11px] leading-snug text-neutral-500 dark:text-neutral-400">
+                              完全不联网、不上传；仅用剪贴板、密码本、压缩包注释与本地字典
+                            </div>
+                          </div>
+                        </button>
+                      </div>
+                    </div>
+
                     {/* Card 1: Instant Layer (<30ms) */}
                     <div className="space-y-2.5 rounded-xl border border-black/[0.06] bg-neutral-50/80 p-3.5 dark:border-white/[0.08] dark:bg-neutral-800/40">
                       <div className="flex items-center justify-between">

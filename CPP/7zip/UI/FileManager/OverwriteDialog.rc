@@ -34,12 +34,20 @@ BEGIN
   ICON   "", IDI_OVERWRITE_NEW_FILE_2,           m, 114 + iconSize, iconSize, iconSize
   LTEXT  "", IDT_OVERWRITE_NEW_FILE_SIZE_TIME,   x, 114, fx, fy, SS_NOPREFIX
   
+#if !defined(Z7_SFX) && !defined(UNDER_CE)
+  CONTROL "Apply to the remaining conflicts in this task", IDX_OVERWRITE_REMAINING, MY_CHECKBOX, m, by2, xc, 10
+  PUSHBUTTON "Replace", IDYES, m, by1, 72, bys
+  DEFPUSHBUTTON "Skip", IDNO, m + 82, by1, 72, bys
+  PUSHBUTTON "Keep both", IDB_AUTO_RENAME, m + 164, by1, 72, bys
+  PUSHBUTTON "Cancel", IDCANCEL, m + 246, by1, 72, bys
+#else
   PUSHBUTTON  "&Yes",         IDYES,             bx3, by2, bxs, bys
   PUSHBUTTON  "Yes to &All",  IDB_YES_TO_ALL,    bx2, by2, bxs, bys
   PUSHBUTTON  "A&uto Rename", IDB_AUTO_RENAME,   bx1, by2, bSizeBig, bys
   PUSHBUTTON  "&No",          IDNO,              bx3, by1, bxs, bys
   PUSHBUTTON  "No to A&ll",   IDB_NO_TO_ALL,     bx2, by1, bxs, bys
   PUSHBUTTON  "&Cancel",      IDCANCEL, xs - m - bxs, by1, bxs, bys
+#endif
 END
 
 

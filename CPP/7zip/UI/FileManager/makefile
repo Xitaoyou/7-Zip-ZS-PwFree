@@ -46,6 +46,7 @@ WIN_OBJS = $(WIN_OBJS) \
 
 
 WIN_CTRL_OBJS = \
+  $O\Dialog.obj \
 
 7ZIP_COMMON_OBJS = \
   $O\CreateCoder.obj \

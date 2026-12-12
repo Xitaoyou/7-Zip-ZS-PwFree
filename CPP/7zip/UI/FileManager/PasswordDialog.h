@@ -19,24 +19,10 @@ class CPasswordDialog: public NWindows::NControl::CModalDialog
 {
   NWindows::NControl::CEdit _passwordEdit;
   #ifndef Z7_SFX
-  bool _modernDark;
-  HBRUSH _editBrush;
-  HFONT _editFont;
-  int _unlockBusy;
+  bool _background;
   UInt64 _unlockGeneration;
   std::shared_ptr<std::atomic<bool> > _unlockCancel;
   std::shared_ptr<CPasswordUnlockRequest> _unlockRequest;
-  UString _inlineStatus;
-  bool _inlineOk;
-  bool _advOpen;
-  bool _communityEnabled;
-  int _hoverBtn;   // 0=none, 1=close, 2=eye, 3=vault, 5=cloud, 6=local, 7=recover, 8=cancel, 9=ok, 10=adv, 11=saveVault, 12=skipContrib
-  int _pressedBtn;
-  RECT _rcClose, _rcInputBox, _rcEye, _rcVault;
-  RECT _rcCloud, _rcLocal, _rcRecover, _rcStatus, _rcAdvToggle, _rcSaveVault, _rcSkipContrib, _rcCancel, _rcOk;
-  void ComputeLayout(int w, int h, int dpi);
-  void ToggleAdvanced();
-  int HitTestBtn(int x, int y) const;
   void ShowVaultMenu();
   void StartAsyncUnlock(int mode);
   void CancelAsyncUnlock();
@@ -51,6 +37,10 @@ class CPasswordDialog: public NWindows::NControl::CModalDialog
   void SetTextSpec();
   void ReadControls();
 public:
+#ifndef Z7_SFX
+  HWND PlacementOwner = NULL;
+  const std::atomic<bool> *CancelFlag = NULL;
+#endif
   UString ArchivePath;
   UString Password;
   bool ShowPassword;
@@ -65,9 +55,7 @@ public:
   
   CPasswordDialog():
     #ifndef Z7_SFX
-    _modernDark(false), _editBrush(NULL), _editFont(NULL),
-    _unlockBusy(0), _unlockGeneration(0), _inlineOk(false), _advOpen(false), _communityEnabled(false),
-    _hoverBtn(0), _pressedBtn(0),
+    _background(false), _unlockGeneration(0),
     #endif
     ShowPassword(false), SaveToVault(false), SkipContribute(false), UnlockedFromCloud(false) {}
   INT_PTR Create(HWND parentWindow = NULL) { return CModalDialog::Create(IDD_PASSWORD, parentWindow); }

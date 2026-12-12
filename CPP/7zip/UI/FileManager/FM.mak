@@ -4,7 +4,7 @@ CFLAGS = $(CFLAGS) \
   -DZ7_WIN32_WINNT_MIN=0x0600 \
   -DZ7_EXPANDER_HEADLESS \
 
-LIBS = $(LIBS) comctl32.lib htmlhelp.lib comdlg32.lib Mpr.lib Gdi32.lib dwmapi.lib gdiplus.lib shlwapi.lib version.lib ../../../../ThirdParty/WebView2/$O/WebView2LoaderStatic.lib delayimp.lib
+LIBS = $(LIBS) comctl32.lib htmlhelp.lib comdlg32.lib Mpr.lib Gdi32.lib dwmapi.lib gdiplus.lib shlwapi.lib version.lib powrprof.lib ../../../../ThirdParty/WebView2/$O/WebView2LoaderStatic.lib delayimp.lib
 LFLAGS = $(LFLAGS) /DELAYLOAD:mpr.dll
 
 FM_OBJS = \
@@ -12,6 +12,8 @@ FM_OBJS = \
   $O\FM.obj \
   $O\FormatUtils.obj \
   $O\LangUtils.obj \
+  $O\OverwriteDialog.obj \
+  $O\PasswordDialog.obj \
   $O\ProgramLocation.obj \
   $O\PropertyName.obj \
   $O\RegistryUtils.obj \

@@ -76,11 +76,22 @@ static HRESULT DecompressArchive(
       outDir.Replace(FString("*"), correctedName);
   }
 
+  // The '*' output template plus -spe is the Smart Extract contract.
+  // Leave the archive's single root folder in place when extracting beside it.
+  const int star = options.OutputDir.Find(FTEXT('*'));
+  const unsigned length = options.OutputDir.Len();
+  const bool terminalStar = star >= 0 && ((unsigned)star + 1 == length ||
+      ((unsigned)star + 2 == length && IS_PATH_SEPAR(options.OutputDir.Back())));
+  const bool smart = options.ElimDup.Val && terminalStar &&
+      options.PathMode == NExtract::NPathMode::kFullPaths &&
+      options.OutDirMode == NExtractOutDirMode::k_ReplaceAsterisk;
+  bool singleRoot = smart;
+  UString smartRoot;
   bool elimIsPossible = false;
   UString elimPrefix; // only pure name without dir delimiter
   FString outDirReduced = outDir;
   
-  if (options.ElimDup.Val && options.PathMode != NExtract::NPathMode::kAbsPaths)
+  if (!smart && options.ElimDup.Val && options.PathMode != NExtract::NPathMode::kAbsPaths)
   {
     UString dirPrefix;
     SplitPathToParts_Smart(fs2us(outDir), dirPrefix, elimPrefix);
@@ -107,7 +118,7 @@ static HRESULT DecompressArchive(
 
     for (UInt32 i = 0; i < numItems; i++)
     {
-      if (elimIsPossible
+      if (singleRoot || elimIsPossible
           || !allFilesAreAllowed
           || options.ExcludeDirItems
           || options.ExcludeFileItems)
@@ -171,6 +182,20 @@ static HRESULT DecompressArchive(
       }
 #endif
 
+      if (singleRoot)
+      {
+        int slash = item.Path.Find(L'\\');
+        const int forwardSlash = item.Path.Find(L'/');
+        if (slash < 0 || (forwardSlash >= 0 && forwardSlash < slash))
+          slash = forwardSlash;
+        const UString root = slash >= 0 ? item.Path.Left((unsigned)slash) : item.Path;
+        if (root.IsEmpty() || (slash < 0 && !item.MainIsDir) ||
+            (!smartRoot.IsEmpty() && CompareFileNames(smartRoot, root) != 0))
+          singleRoot = false;
+        else
+          smartRoot = root;
+      }
+
       realIndices.Add(i);
     }
     
@@ -179,6 +204,12 @@ static HRESULT DecompressArchive(
       callback->ThereAreNoFiles();
       return callback->ExtractResult(S_OK);
     }
+  }
+
+  if (singleRoot && !smartRoot.IsEmpty())
+  {
+    outDir = options.OutputDir;
+    outDir.DeleteFrom((unsigned)star);
   }
 
   if (elimIsPossible)
@@ -206,6 +237,9 @@ static HRESULT DecompressArchive(
     SetErrorMessage("Cannot create output directory", outDir, res, errorMessage);
     return res;
   }
+
+  if (options.ActualOutputDir)
+    *options.ActualOutputDir = outDir;
 
   ecs->Init(
       options.NtOptions,
@@ -340,6 +374,7 @@ HRESULT Extract(
 
   CArchiveExtractCallback *ecs = new CArchiveExtractCallback;
   CMyComPtr<IArchiveExtractCallback> ec(ecs);
+  ecs->WrittenFiles = options.TestMode ? NULL : options.WrittenFiles;
   
   const bool multi = (numArcs > 1);
   

@@ -50,6 +50,8 @@ bool FileMd5_Hex(const FString &path, AString &hex, const std::atomic<bool> *can
   not encrypted). Used for the vendor password dictionaries, which ship as a
   ZIP with a single member.
 */
+bool ReadArchiveComment(const FString &path, AString &comment);
+
 bool Read_FirstEntry(const FString &path, CByteBuffer &data);
 
 // Same, from a memory buffer (the vendor dictionaries are fetched, not saved).

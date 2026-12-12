@@ -241,7 +241,6 @@ public:
 #ifndef Z7_NO_CRYPTO
   bool PasswordIsDefined;
   bool PasswordWasAsked;
-  bool PasswordEnteredManually;
 #endif
 
 private:
@@ -308,7 +307,6 @@ public:
 #ifndef Z7_NO_CRYPTO
     , PasswordIsDefined(false)
     , PasswordWasAsked(false)
-    , PasswordEnteredManually(false)
 #endif
 #ifndef Z7_SFX
     , _remember(false)

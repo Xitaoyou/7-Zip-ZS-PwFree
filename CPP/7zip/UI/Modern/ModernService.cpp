@@ -4,10 +4,13 @@
 
 #include <ShlObj.h>
 #include <ShellAPI.h>
+#include <powrprof.h>
 
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <map>
+#include <string>
 #include <vector>
 
 #include "../../../../C/7zCrc.h"
@@ -39,6 +42,9 @@
 #include "../Common/Update.h"
 #include "../Common/ZipRegistry.h"
 #include "../FileManager/RegistryUtils.h"
+#include "../FileManager/PasswordDialog.h"
+#include "../FileManager/OverwriteDialog.h"
+#include "../FileManager/TaskCancelEvent.h"
 
 #include "../Explorer/ContextMenuFlags.h"
 
@@ -52,6 +58,7 @@
 
 #include "ModernService.h"
 #include "ModernTempPath.h"
+#include "ModernZipEncoding.h"
 
 CCodecs *g_CodecsObj = NULL;
 #ifdef Z7_EXTERNAL_CODECS
@@ -109,6 +116,23 @@ using namespace NWindows;
 using namespace NFile;
 
 namespace NModernApp {
+
+void SendDragOutResult(IModernEventSink &sink, const UStringVector &entryPaths, const wchar_t *error)
+{
+  UString event = error ? L"{\"ok\":false" : L"{\"ok\":true";
+  event += L",\"error\":";
+  NModernJson::AppendEscapedW(event, error);
+  event += L",\"entryPaths\":[";
+  for (unsigned i = 0; i < entryPaths.Size(); ++i)
+  {
+    if (i) event += L',';
+    NModernJson::AppendEscapedW(event, entryPaths[i]);
+  }
+  event += L"]}";
+  sink.SendEvent(L"dragOut.result", event);
+}
+
+
 
 namespace {
 
@@ -234,6 +258,41 @@ static bool ReadHkcuStr(const wchar_t *subKey, const wchar_t *valName, UString &
     return true;
   }
   return false;
+}
+
+static UString GetEncodingPreference(const UString &path, const UString *save)
+{
+  FString full;
+  NWindows::NFile::NFind::CFileInfo info;
+  if (!NWindows::NFile::NName::GetFullPath(us2fs(path), full) || !info.Find(full))
+    return UString();
+  UString fingerprint = fs2us(full);
+  fingerprint.MakeLower_Ascii();
+  fingerprint += L'|';
+  fingerprint += NModernJson::UInt64ToW(info.Size);
+  fingerprint += L'|';
+  fingerprint += NModernJson::UInt64ToW(((UInt64)info.MTime.dwHighDateTime << 32) | info.MTime.dwLowDateTime);
+  UInt64 hash = 14695981039346656037ULL;
+  for (unsigned i = 0; i < fingerprint.Len(); ++i)
+    hash = (hash ^ (UInt64)fingerprint[i]) * 1099511628211ULL;
+  const UString key = L"Software\\UnlockZip\\EncodingCache\\" + NModernJson::UInt64ToW(hash);
+  if (save)
+  {
+    WriteHkcuStr(key, NULL, *save + L"|" + fingerprint);
+    return UString();
+  }
+  DWORD size = 0;
+  if (::RegGetValueW(HKEY_CURRENT_USER, key, NULL, RRF_RT_REG_SZ, NULL, NULL, &size) != ERROR_SUCCESS ||
+      size == 0 || size > 65536)
+    return UString();
+  std::vector<wchar_t> value((size + sizeof(wchar_t) - 1) / sizeof(wchar_t), 0);
+  if (::RegGetValueW(HKEY_CURRENT_USER, key, NULL, RRF_RT_REG_SZ, NULL, value.data(), &size) != ERROR_SUCCESS)
+    return UString();
+  const UString cached(value.data());
+  const int separator = cached.Find(L'|');
+  if (separator <= 0 || fingerprint != cached.Ptr((unsigned)separator + 1))
+    return UString();
+  return cached.Left((unsigned)separator);
 }
 
 static UString GetModuleDirWithSlash()
@@ -428,6 +487,91 @@ static void Base64Encode(const Byte *src, size_t len, UString &dst)
     dst += kTbl[(v >> 6) & 63u];
     dst += L'=';
   }
+}
+
+static const wchar_t kClassicClsid[] = L"{23170F69-20BB-278A-1000-000100020000}";
+static const wchar_t kClassicDllKey[] = L"CLSID\\{23170F69-20BB-278A-1000-000100020000}\\InprocServer32";
+static const wchar_t * const kClassicHandlerKeys[] = {
+  L"*\\shellex\\ContextMenuHandlers\\7-Zip-Zstandard",
+  L"Folder\\shellex\\ContextMenuHandlers\\7-Zip-Zstandard",
+  L"Directory\\shellex\\ContextMenuHandlers\\7-Zip-Zstandard",
+  L"Directory\\shellex\\DragDropHandlers\\7-Zip-Zstandard",
+  L"Drive\\shellex\\DragDropHandlers\\7-Zip-Zstandard"
+};
+
+static bool ReadClassicDefault(HKEY root, const wchar_t *path, UString &value)
+{
+  wchar_t data[32768];
+  DWORD size = sizeof(data), kind = 0;
+  if (::RegGetValueW(root, path, NULL, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+      &kind, data, &size) != ERROR_SUCCESS)
+    return false;
+  value = data;
+  return true;
+}
+
+static bool IsClassicMenuRegistered()
+{
+  UString registered, dll;
+  return ReadClassicDefault(HKEY_CLASSES_ROOT, kClassicHandlerKeys[0], registered) &&
+      registered.IsEqualTo_NoCase(kClassicClsid) &&
+      ReadClassicDefault(HKEY_CLASSES_ROOT, kClassicDllKey, dll) &&
+      ::GetFileAttributesW(dll) != INVALID_FILE_ATTRIBUTES;
+}
+
+static LONG SetClassicMenuForUser(bool enable)
+{
+  const UString classes = L"Software\\Classes\\";
+  const UString dllPath = GetModuleDirWithSlash() + L"7-zip.dll";
+  const UString dllKey = classes + kClassicDllKey;
+  if (enable && ::GetFileAttributesW(dllPath) == INVALID_FILE_ATTRIBUTES)
+    return ERROR_FILE_NOT_FOUND;
+
+  UString registered;
+  const bool perUserDll = ReadClassicDefault(HKEY_CURRENT_USER, dllKey, registered);
+  if (perUserDll && !registered.IsEqualTo_NoCase(dllPath))
+    return ERROR_ALREADY_EXISTS;
+  if (!enable && !perUserDll)
+    return ERROR_SUCCESS;
+
+  LONG result = ERROR_SUCCESS;
+  if (enable)
+  {
+    HKEY key = NULL;
+    result = ::RegCreateKeyExW(HKEY_CURRENT_USER, dllKey, 0, NULL,
+        REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &key, NULL);
+    if (result != ERROR_SUCCESS) return result;
+    result = ::RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)(const wchar_t *)dllPath,
+        (dllPath.Len() + 1) * sizeof(wchar_t));
+    if (result == ERROR_SUCCESS)
+    {
+      static const wchar_t model[] = L"Apartment";
+      result = ::RegSetValueExW(key, L"ThreadingModel", 0, REG_SZ, (const BYTE *)model, sizeof(model));
+    }
+    ::RegCloseKey(key);
+    if (result != ERROR_SUCCESS) return result;
+  }
+
+  for (unsigned i = 0; i < Z7_ARRAY_SIZE(kClassicHandlerKeys); ++i)
+  {
+    const UString key = classes + kClassicHandlerKeys[i];
+    if (enable)
+    {
+      HKEY handler = NULL;
+      const LONG opened = ::RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, NULL,
+          REG_OPTION_NON_VOLATILE, KEY_WRITE, NULL, &handler, NULL);
+      if (opened != ERROR_SUCCESS) { result = opened; break; }
+      result = ::RegSetValueExW(handler, NULL, 0, REG_SZ, (const BYTE *)kClassicClsid, sizeof(kClassicClsid));
+      ::RegCloseKey(handler);
+    }
+    else if (ReadClassicDefault(HKEY_CURRENT_USER, key, registered) && registered.IsEqualTo_NoCase(kClassicClsid))
+      result = ::RegDeleteKeyW(HKEY_CURRENT_USER, key);
+    if (result != ERROR_SUCCESS) break;
+  }
+  if (!enable && result == ERROR_SUCCESS)
+    result = ::RegDeleteKeyW(HKEY_CURRENT_USER, dllKey);
+  ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
+  return result;
 }
 
 static bool IsWin11SparseRegistered()
@@ -682,6 +826,184 @@ static UString FileTimeToDisplay(const FILETIME &ft)
   return UString(buf);
 }
 
+static UString TaskArchiveName(const UString &path)
+{
+  const int slash = path.ReverseFind_PathSepar();
+  return slash < 0 ? path : UString(path.Ptr((unsigned)slash + 1));
+}
+
+static UString VolumePath(const UString &path, unsigned index)
+{
+  wchar_t extension[16];
+  swprintf_s(extension, Z7_ARRAY_SIZE(extension), L".%03u", index);
+  return path + extension;
+}
+
+class CCompressionBackup
+{
+  UStringVector _original;
+  UStringVector _backup;
+  unsigned _moved = 0;
+
+public:
+  ~CCompressionBackup() { Finish(false); }
+
+  DWORD Prepare(const UString &path, bool split)
+  {
+    if (NFind::DoesFileExist_Raw(us2fs(path)))
+      _original.Add(path);
+    if (split)
+      for (unsigned index = 1; index <= 999; ++index)
+      {
+        const UString volume = VolumePath(path, index);
+        if (!NFind::DoesFileExist_Raw(us2fs(volume))) break;
+        _original.Add(volume);
+      }
+    if (_original.IsEmpty())
+      return ERROR_SUCCESS;
+    GUID id;
+    wchar_t guid[40];
+    if (::CoCreateGuid(&id) != S_OK || !::StringFromGUID2(id, guid, Z7_ARRAY_SIZE(guid)))
+      return ERROR_GEN_FAILURE;
+    for (unsigned i = 0; i < _original.Size(); ++i)
+      _backup.Add(_original[i] + L".unlockzip-backup-" + guid);
+    for (; _moved < _original.Size(); ++_moved)
+      if (!::MoveFileExW(_original[_moved], _backup[_moved], MOVEFILE_WRITE_THROUGH))
+        return ::GetLastError();
+    return ERROR_SUCCESS;
+  }
+
+  UString Finish(bool keepNew)
+  {
+    UString failed;
+    while (_moved != 0)
+    {
+      --_moved;
+      const UString &source = _backup[_moved];
+      const bool ok = keepNew
+          ? NDir::DeleteFileAlways(us2fs(source))
+          : ::MoveFileExW(source, _original[_moved], MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+      if (!ok) failed = source;
+    }
+    return failed;
+  }
+};
+
+struct CExtractSource
+{
+  UString Path;
+  UString Password;
+  UString Codepage;
+};
+
+enum class EPostAction { None, OpenFolder, CloseWindow, Sleep, Shutdown };
+
+static bool ReadPostAction(const NModernJson::CVal &params, EPostAction &action)
+{
+  const NModernJson::CVal *value = params.Get(L"postAction");
+  if (!value)
+  {
+    action = params.GetBool(L"openFolder", true) ? EPostAction::OpenFolder : EPostAction::None;
+    return true;
+  }
+  if (value->Type != NModernJson::kString)
+    return false;
+  const UString &name = value->StrVal;
+  if (name == L"none") action = EPostAction::None;
+  else if (name == L"openFolder") action = EPostAction::OpenFolder;
+  else if (name == L"closeWindow") action = EPostAction::CloseWindow;
+  else if (name == L"sleep") action = EPostAction::Sleep;
+  else if (name == L"shutdown") action = EPostAction::Shutdown;
+  else return false;
+  return true;
+}
+
+static UString DescribeWin32Error(const wchar_t *operation, DWORD code)
+{
+  UString error(operation);
+  error += L" (Windows error ";
+  error += NModernJson::UInt64ToW(code);
+  error += L")";
+  return error;
+}
+
+static UString RunPostAction(EPostAction action, const UString &outPath)
+{
+  if (action == EPostAction::OpenFolder)
+  {
+    const INT_PTR result = (INT_PTR)::ShellExecuteW(NULL, L"open", outPath, NULL, NULL, SW_SHOWNORMAL);
+    return result > 32 ? UString() : DescribeWin32Error(L"Cannot open the extraction folder", (DWORD)result);
+  }
+  if (action != EPostAction::Sleep && action != EPostAction::Shutdown)
+    return UString();
+
+  static std::mutex powerMutex;
+  std::lock_guard<std::mutex> lock(powerMutex);
+  HANDLE token = NULL;
+  const wchar_t *operation = action == EPostAction::Sleep ? L"Cannot suspend this computer" : L"Cannot shut down this computer";
+  if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+    return DescribeWin32Error(operation, ::GetLastError());
+  TOKEN_PRIVILEGES request = {}, previous = {};
+  DWORD previousSize = sizeof(previous);
+  DWORD error = ERROR_SUCCESS;
+  request.PrivilegeCount = 1;
+  request.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  if (!::LookupPrivilegeValueW(NULL, SE_SHUTDOWN_NAME, &request.Privileges[0].Luid) ||
+      !::AdjustTokenPrivileges(token, FALSE, &request, sizeof(previous), &previous, &previousSize))
+    error = ::GetLastError();
+  else
+  {
+    error = ::GetLastError();
+    if (error == ERROR_SUCCESS)
+    {
+      if (action == EPostAction::Sleep)
+      {
+        ::SetLastError(ERROR_SUCCESS);
+        if (!::SetSuspendState(FALSE, FALSE, FALSE))
+        {
+          error = ::GetLastError();
+          if (!error) error = ERROR_NOT_SUPPORTED;
+        }
+      }
+      else if (!::InitiateSystemShutdownExW(NULL, NULL, 0, FALSE, FALSE,
+          SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_FLAG_PLANNED))
+        error = ::GetLastError();
+      ::AdjustTokenPrivileges(token, FALSE, &previous, 0, NULL, NULL);
+    }
+  }
+  ::CloseHandle(token);
+  return error == ERROR_SUCCESS ? UString() : DescribeWin32Error(operation, error);
+}
+
+static void SendTaskFinished(IModernEventSink &sink, const UString &taskId, const wchar_t *phase,
+    const UString &outPath, const UStringVector &writtenFiles, const UString &error, EPostAction action)
+{
+  UString json = L"{\"taskId\":";
+  NModernJson::AppendEscapedW(json, taskId);
+  json += L",\"phase\":";
+  NModernJson::AppendEscapedW(json, phase);
+  json += L",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":";
+  json += error.IsEmpty() ? L"true" : L"false";
+  json += L",\"outPath\":";
+  NModernJson::AppendEscapedW(json, outPath);
+  json += L",\"writtenFiles\":[";
+  for (unsigned i = 0; i < writtenFiles.Size(); ++i)
+  {
+    if (i) json += L',';
+    NModernJson::AppendEscapedW(json, writtenFiles[i]);
+  }
+  json += L"]";
+  if (!error.IsEmpty())
+  {
+    json += L",\"error\":";
+    NModernJson::AppendEscapedW(json, error);
+  }
+  if (action == EPostAction::CloseWindow && error.IsEmpty())
+    json += L",\"postAction\":\"closeWindow\"";
+  json += L"}";
+  sink.SendEvent(L"task.progress", json);
+}
+
 class CModernOpenCb Z7_final : public IOpenCallbackUI
 {
 public:
@@ -689,6 +1011,7 @@ public:
   bool PasswordIsDefined;
   bool PasswordAsked;
   const std::atomic<bool> *Cancel;
+  ICryptoGetTextPassword *Prompt = NULL;
 
   explicit CModernOpenCb(const std::atomic<bool> *cancel = NULL):
       PasswordIsDefined(false), PasswordAsked(false), Cancel(cancel) {}
@@ -701,7 +1024,7 @@ public:
   {
     PasswordAsked = true;
     if (!PasswordIsDefined)
-      return E_ABORT;
+      return Prompt ? Prompt->CryptoGetTextPassword(password) : E_ABORT;
     return StringToBstr(Password, password);
   }
 };
@@ -720,15 +1043,35 @@ class CModernExtractCb Z7_final :
   UInt64 _completed;
   DWORD _lastEmitTick;
   UString _curFile;
+  const wchar_t *_phase = L"extract";
 public:
   UString Password;
   bool PasswordIsDefined;
   const std::atomic<bool> *Cancel;
   UString LastError;
+  UString ArchivePath;
+  bool Interactive = false;
+  NExtract::NOverwriteMode::EEnum OverwriteRemaining = NExtract::NOverwriteMode::kAsk;
+  bool SaveToVault = false;
+  bool SkipContribute = true;
+
+  void WaitingForInput(const wchar_t *reason)
+  {
+    UString event = L"{\"taskId\":";
+    NModernJson::AppendEscapedW(event, _taskId);
+    event += L",\"archiveName\":";
+    NModernJson::AppendEscapedW(event, TaskArchiveName(ArchivePath));
+    event += L",\"reason\":";
+    NModernJson::AppendEscapedW(event, reason);
+    event += L"}";
+    _sink->SendEvent(L"task.waitingInput", event);
+  }
 
   CModernExtractCb(IModernEventSink *sink, const UString &taskId, const std::atomic<bool> *cancel = NULL)
     : _sink(sink), _taskId(taskId), _total(0), _completed(0), _lastEmitTick(0),
       PasswordIsDefined(false), Cancel(cancel) {}
+
+  void SetPhase(const wchar_t *phase) { _phase = phase; }
 
   void EmitProgress(bool force)
   {
@@ -745,7 +1088,9 @@ public:
 
     UString ev = L"{\"taskId\":";
     NModernJson::AppendEscapedW(ev, _taskId);
-    ev += L",\"phase\":\"extract\",\"percent\":";
+    ev += L",\"phase\":";
+    NModernJson::AppendEscapedW(ev, _phase);
+    ev += L",\"percent\":";
     ev += NModernJson::Int64ToW(pct);
     ev += L",\"currentFile\":";
     NModernJson::AppendEscapedW(ev, _curFile);
@@ -754,7 +1099,11 @@ public:
   }
 
   // IProgress
-  STDMETHOD(SetTotal)(UInt64 total) Z7_override { _total = total; return S_OK; }
+  STDMETHOD(SetTotal)(UInt64 total) Z7_override
+  {
+    _total = total;
+    return Cancel && Cancel->load() ? E_ABORT : S_OK;
+  }
   STDMETHOD(SetCompleted)(const UInt64 *completeValue) Z7_override
   {
     if (Cancel && Cancel->load())
@@ -767,11 +1116,48 @@ public:
 
   // IFolderArchiveExtractCallback
   STDMETHOD(AskOverwrite)(
-      const wchar_t *, const FILETIME *, const UInt64 *,
-      const wchar_t *, const FILETIME *, const UInt64 *,
+      const wchar_t *existing, const FILETIME *existingTime, const UInt64 *existingSize,
+      const wchar_t *incoming, const FILETIME *incomingTime, const UInt64 *incomingSize,
       Int32 *answer) Z7_override
   {
-    if (answer) *answer = NOverwriteAnswer::kYesToAll;
+    if (Cancel && Cancel->load()) return E_ABORT;
+    if (!Interactive)
+    {
+      *answer = NOverwriteAnswer::kYesToAll;
+      return S_OK;
+    }
+    WaitingForInput(L"conflict");
+    COverwriteDialog dialog;
+    dialog.PlacementOwner = _sink->GetOwnerHwnd();
+    dialog.CancelFlag = Cancel;
+    dialog.DefaultButton_is_NO = true;
+    dialog.OldFileInfo.Path = existing;
+    dialog.OldFileInfo.Is_FileSystemFile = true;
+    dialog.OldFileInfo.SetTime2(existingTime);
+    dialog.OldFileInfo.SetSize2(existingSize);
+    dialog.NewFileInfo.Path = incoming;
+    dialog.NewFileInfo.SetTime2(incomingTime);
+    dialog.NewFileInfo.SetSize2(incomingSize);
+    switch (dialog.Create())
+    {
+      case IDYES: *answer = NOverwriteAnswer::kYes; break;
+      case IDNO: *answer = NOverwriteAnswer::kNo; break;
+      case IDB_YES_TO_ALL:
+        OverwriteRemaining = NExtract::NOverwriteMode::kOverwrite;
+        *answer = NOverwriteAnswer::kYesToAll;
+        break;
+      case IDB_NO_TO_ALL:
+        OverwriteRemaining = NExtract::NOverwriteMode::kSkip;
+        *answer = NOverwriteAnswer::kNoToAll;
+        break;
+      case IDB_AUTO_RENAME:
+        OverwriteRemaining = NExtract::NOverwriteMode::kRename;
+        *answer = NOverwriteAnswer::kAutoRename;
+        break;
+      case IDB_AUTO_RENAME_ONCE: *answer = NOverwriteAnswer::kAutoRenameOnce; break;
+      default: return E_ABORT;
+    }
+    EmitProgress(true);
     return S_OK;
   }
   STDMETHOD(PrepareOperation)(const wchar_t *name, Int32, Int32, const UInt64 *) Z7_override
@@ -807,15 +1193,42 @@ public:
   // ICryptoGetTextPassword
   STDMETHOD(CryptoGetTextPassword)(BSTR *password) Z7_override
   {
+    if (Cancel && Cancel->load()) return E_ABORT;
     if (!PasswordIsDefined)
-      return E_ABORT;
+    {
+      if (!Interactive) return E_ABORT;
+#ifdef Z7_PWFREE
+      PasswordIsDefined = NPwFree::TryArchiveCommentPassword(us2fs(ArchivePath),
+          (UInt32)(Int32)-1, Password, Cancel);
+      if (!PasswordIsDefined && ReadRegBool(L"ClipboardAutoTry", true))
+        PasswordIsDefined = CPasswordDialog::TryClipboardUnlock(us2fs(ArchivePath), Password);
+#endif
+      if (!PasswordIsDefined)
+      {
+        WaitingForInput(L"password");
+        CPasswordDialog dialog;
+        dialog.ArchivePath = ArchivePath;
+        dialog.PlacementOwner = _sink->GetOwnerHwnd();
+        dialog.CancelFlag = Cancel;
+        if (dialog.Create() != IDOK) return E_ABORT;
+        Password = dialog.Password;
+        PasswordIsDefined = true;
+        SaveToVault = dialog.SaveToVault;
+        SkipContribute = dialog.SkipContribute || dialog.UnlockedFromCloud;
+        EmitProgress(true);
+      }
+    }
     return StringToBstr(Password, password);
   }
 
   // IExtractCallbackUI
   HRESULT BeforeOpen(const wchar_t *, bool) Z7_override { return S_OK; }
   HRESULT OpenResult(const CCodecs *, const CArchiveLink &, const wchar_t *, HRESULT) Z7_override { return S_OK; }
-  HRESULT ThereAreNoFiles() Z7_override { return S_OK; }
+  HRESULT ThereAreNoFiles() Z7_override
+  {
+    if (Interactive) LastError = L"No matching archive entries";
+    return S_OK;
+  }
   HRESULT ExtractResult(HRESULT) Z7_override { return S_OK; }
   #ifndef Z7_NO_CRYPTO
   HRESULT SetPassword(const UString &password) Z7_override
@@ -972,6 +1385,33 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
   volatile LONG BgUnlockCancelFlag;
   UString CheckedUpdateUrl;
 
+  typedef std::shared_ptr<std::atomic<bool> > CTaskCancel;
+  std::map<std::wstring, CTaskCancel> Tasks;
+
+  CTaskCancel StartTask(const UString &id)
+  {
+    std::lock_guard<std::mutex> lock(WorkerMutex);
+    if (id.IsEmpty() || ShutdownFlag.load())
+      return CTaskCancel();
+    const CTaskCancel cancel = std::make_shared<std::atomic<bool> >(false);
+    return Tasks.emplace((const wchar_t *)id, cancel).second ? cancel : CTaskCancel();
+  }
+
+  bool CancelTask(const UString &id)
+  {
+    std::lock_guard<std::mutex> lock(WorkerMutex);
+    const auto task = Tasks.find((const wchar_t *)id);
+    if (task == Tasks.end()) return false;
+    task->second->store(true);
+    return true;
+  }
+
+  void FinishTask(const UString &id)
+  {
+    std::lock_guard<std::mutex> lock(WorkerMutex);
+    Tasks.erase((const wchar_t *)id);
+  }
+
   struct CWorkerRegistration
   {
     Impl &Svc;
@@ -999,6 +1439,7 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
   {
     std::unique_lock<std::mutex> lock(WorkerMutex);
     ShutdownFlag.store(true);
+    for (const auto &task : Tasks) task.second->store(true);
     OpenCancelFlag.store(true);
     ::InterlockedExchange(&BgUnlockCancelFlag, 1);
     WorkersDone.wait(lock, [this] { return ActiveWorkers == 0; });
@@ -1059,7 +1500,8 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     return false;
   }
 
-  HRESULT OpenArchiveCore(UString path, const UString &userPass, const UString &codepage,
+  HRESULT OpenArchiveCore(UString path, const UString &userPass, UString &codepage,
+      CZipEncoding &encoding,
       UString &outFormat, UString &outPass, UString &outPwSource,
       bool &outEncrypted, UInt64 &outTotalSize, UInt64 &outTotalPacked,
       CObjectVector<CModernArcItem> &outItems, bool &outNeedPassword,
@@ -1084,6 +1526,17 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
       return E_FAIL;
     }
 
+    const bool automatic = codepage.IsEmpty() || codepage == L"auto";
+    bool remembered = false;
+    if (automatic)
+    {
+      UString saved = GetEncodingPreference(path, NULL);
+      if (!saved.IsEmpty() && saved != L"auto" && NormalizeCodepage(saved))
+      {
+        codepage = saved;
+        remembered = true;
+      }
+    }
     RINOK(LoadGlobalCodecs());
     CArchiveLink arcLink;
     CModernOpenCb openCb(&OpenCancelFlag);
@@ -1114,7 +1567,14 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     #endif
     op.filePath = path;
 
-    HRESULT hr = arcLink.Open2(op, &openCb);
+    // Open2 borrows a stream and callback in its options. Start each attempt
+    // from the file path so a previous archive's released stream is never reused.
+    const auto openFromPath = [&]()
+    {
+      COpenOptions attempt = op;
+      return arcLink.Open2(attempt, &openCb);
+    };
+    HRESULT hr = openFromPath();
 
     // Clipboard Intelligence: if header-encrypted and no userPass given, try short clipboard text once
     if (hr != S_OK && openCb.PasswordAsked && userPass.IsEmpty() && ReadRegBool(L"ClipboardAutoTry", true))
@@ -1125,7 +1585,7 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
         openCb.Password = clipPw;
         openCb.PasswordIsDefined = true;
         openCb.PasswordAsked = false;
-        hr = arcLink.Open2(op, &openCb);
+        hr = openFromPath();
         if (hr == S_OK)
         {
           outPass = clipPw;
@@ -1149,7 +1609,7 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
         openCb.Password = trimmed;
         openCb.PasswordIsDefined = true;
         openCb.PasswordAsked = false;
-        hr = arcLink.Open2(op, &openCb);
+        hr = openFromPath();
         if (hr == S_OK)
           outPass = trimmed;
       }
@@ -1169,13 +1629,39 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     const CArc *arcPtr = arcLink.GetArc();
     if (!arcPtr)
       return E_FAIL;
-    const CArc &arc = *arcPtr;
-    if (arc.FormatIndex >= 0 && (unsigned)arc.FormatIndex < g_CodecsObj->Formats.Size())
-      outFormat = g_CodecsObj->Formats[(unsigned)arc.FormatIndex].Name;
+    if (arcPtr->FormatIndex >= 0 && (unsigned)arcPtr->FormatIndex < g_CodecsObj->Formats.Size())
+      outFormat = g_CodecsObj->Formats[(unsigned)arcPtr->FormatIndex].Name;
 
-    IInArchive *inArc = arc.Archive;
     UInt32 numItems = 0;
-    RINOK(inArc->GetNumberOfItems(&numItems));
+    RINOK(arcPtr->Archive->GetNumberOfItems(&numItems));
+    if (outFormat.IsEqualTo_NoCase(L"zip"))
+    {
+      if (automatic && !remembered)
+      {
+        encoding.Detect(arcPtr->Archive, numItems);
+        if (!encoding.ShowBanner && !encoding.Detected.IsEmpty())
+        {
+          codepage = encoding.Detected == L"UTF-8" ? UString(L"65001") : encoding.Detected;
+          CProperty &property = openProps.AddNew();
+          property.Name = L"cp";
+          property.Value = codepage;
+          op.props = &openProps;
+          RINOK(arcLink.Close());
+          RINOK(openFromPath());
+          arcPtr = arcLink.GetArc();
+          if (!arcPtr)
+            return E_FAIL;
+          RINOK(arcPtr->Archive->GetNumberOfItems(&numItems));
+        }
+      }
+      else
+      {
+        encoding.Detected = (codepage == L"65001" || codepage == L"utf8") ? UString(L"UTF-8") : codepage;
+        encoding.Confidence = 100;
+      }
+    }
+    const CArc &arc = *arcPtr;
+    IInArchive *inArc = arc.Archive;
 
     for (UInt32 i = 0; i < numItems; i++)
     {
@@ -1242,6 +1728,15 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
       req.MTime = fmtime;
       req.FormatIndex = (arc.FormatIndex >= 0) ? (UInt32)arc.FormatIndex : (UInt32)(Int32)-1;
       req.HeadersEncrypted = false;
+      UString archiveComment;
+      NCOM::CPropVariant comment;
+      // The ZIP EOCD path decodes its raw comment before applying heuristics.
+      if (!outFormat.IsEqualTo_NoCase(L"zip") &&
+          inArc->GetArchiveProperty(kpidComment, &comment) == S_OK && comment.vt == VT_BSTR && comment.bstrVal)
+      {
+        archiveComment = comment.bstrVal;
+        req.ArchiveComment = &archiveComment;
+      }
 
       NPwFree::CAnswer ans;
       if (NPwFree::Resolve(req, ans, &OpenCancelFlag) == S_OK && !ans.Password.IsEmpty())
@@ -1427,13 +1922,7 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     std::shared_ptr<Impl> Svc;
     HANDLE HProcess;
     std::unique_ptr<NDir::CTempFile> TempListFile;
-    UStringVector DeleteAfterPaths;
-    UString OpenFolderPath;
-    UString ContribArcPath;
-    UString ContribPassword;
-    UString SaveVaultPassword;
-    bool NotifyArchiveEdited;
-    C7zGPostJob(): HProcess(NULL), NotifyArchiveEdited(false) {}
+    C7zGPostJob(): HProcess(NULL) {}
   };
 
   static DWORD WINAPI Wait7zGThreadProc(LPVOID lp)
@@ -1448,20 +1937,7 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     }
     job->TempListFile.reset();
     if (exitCode == 0)
-    {
-      #ifdef Z7_PWFREE
-      if (!job->SaveVaultPassword.IsEmpty())
-        NPwFree::Vault_Add(job->SaveVaultPassword, L"");
-      if (!job->ContribArcPath.IsEmpty() && !job->ContribPassword.IsEmpty())
-        NPwFree::Community_ContributeAsync(us2fs(job->ContribArcPath), job->ContribPassword);
-      #endif
-      for (unsigned i = 0; i < job->DeleteAfterPaths.Size(); i++)
-        MoveToRecycleBin(job->DeleteAfterPaths[i]);
-      if (!job->OpenFolderPath.IsEmpty())
-        ::ShellExecuteW(NULL, L"open", job->OpenFolderPath, NULL, NULL, SW_SHOWNORMAL);
-      if (job->NotifyArchiveEdited)
-        job->Svc->Notify7zGEdited();
-    }
+      job->Svc->Notify7zGEdited();
     return 0;
   }
 
@@ -1523,6 +1999,84 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     return launched;
   }
 
+  UString RunTrackedCompression(const UString &args, const std::atomic<bool> &cancel)
+  {
+    if (cancel.load())
+      return UString(L"Task cancelled");
+    GUID id;
+    wchar_t guid[40];
+    if (::CoCreateGuid(&id) != S_OK || !::StringFromGUID2(id, guid, Z7_ARRAY_SIZE(guid)))
+      return UString(L"Cannot create a compression cancellation identifier");
+    const UString name = UString(L"Local\\UnlockZip-") + guid;
+    HANDLE event = ::CreateEventW(NULL, TRUE, FALSE, name);
+    if (!event)
+      return DescribeWin32Error(L"Cannot create the compression cancellation event", ::GetLastError());
+
+    LPWCH parent = ::GetEnvironmentStringsW();
+    if (!parent)
+    {
+      const DWORD error = ::GetLastError();
+      ::CloseHandle(event);
+      return DescribeWin32Error(L"Cannot read the compression environment", error);
+    }
+    const UString entry = UString(kTaskCancelEnv) + L"=" + name;
+    std::vector<wchar_t> environment;
+    bool added = false;
+    for (const wchar_t *env = parent; *env; env += wcslen(env) + 1)
+    {
+      const size_t length = wcslen(env);
+      const size_t keyLength = Z7_ARRAY_SIZE(kTaskCancelEnv) - 1;
+      if (_wcsnicmp(env, kTaskCancelEnv, keyLength) == 0 && env[keyLength] == L'=')
+        continue;
+      if (!added && _wcsicmp(env, entry) > 0)
+      {
+        environment.insert(environment.end(), (const wchar_t *)entry, (const wchar_t *)entry + entry.Len() + 1);
+        added = true;
+      }
+      environment.insert(environment.end(), env, env + length + 1);
+    }
+    ::FreeEnvironmentStringsW(parent);
+    if (!added)
+      environment.insert(environment.end(), (const wchar_t *)entry, (const wchar_t *)entry + entry.Len() + 1);
+    environment.push_back(0);
+
+    const UString exePath = GetModuleDirWithSlash() + L"7zG.exe";
+    UString command = QuoteArg(exePath) + L" " + args;
+    const wchar_t *const commandText = command;
+    std::vector<wchar_t> commandLine(commandText, commandText + command.Len() + 1);
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process = {};
+    if (!::CreateProcessW(exePath, commandLine.data(), NULL, NULL, FALSE,
+        CREATE_UNICODE_ENVIRONMENT, environment.data(), NULL, &startup, &process))
+    {
+      const DWORD error = ::GetLastError();
+      ::CloseHandle(event);
+      return DescribeWin32Error(L"Cannot launch 7zG.exe", error);
+    }
+    ::CloseHandle(process.hThread);
+    DWORD status = WAIT_TIMEOUT;
+    while ((status = ::WaitForSingleObject(process.hProcess, 50)) == WAIT_TIMEOUT)
+      if (cancel.load())
+      {
+        ::SetEvent(event);
+        status = ::WaitForSingleObject(process.hProcess, INFINITE);
+        break;
+      }
+    DWORD exitCode = 1;
+    const bool exited = status == WAIT_OBJECT_0 && ::GetExitCodeProcess(process.hProcess, &exitCode);
+    const DWORD waitError = exited ? ERROR_SUCCESS : ::GetLastError();
+    ::CloseHandle(process.hProcess);
+    ::CloseHandle(event);
+    if (!exited)
+      return DescribeWin32Error(L"Cannot wait for 7zG.exe", waitError);
+    if (exitCode == 0)
+      return UString();
+    if (cancel.load() || exitCode == 255)
+      return UString(L"Task cancelled");
+    return DescribeWin32Error(L"7zG compression failed", exitCode);
+  }
+
   void HandleOpenArchive(Int64 id, const UString &path, const UString &password,
       const UString &codepage, bool saveToVault, bool skipContribute)
   {
@@ -1533,12 +2087,16 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     UInt64 totSz = 0, totPk = 0;
     CObjectVector<CModernArcItem> items;
 
-    const HRESULT hr = OpenArchiveCore(path, password, codepage, fmt, pass, pwSrc, enc, totSz, totPk, items, needPw, errMsg, resolvedPath);
+    UString effectiveCodepage = codepage;
+    CZipEncoding encoding;
+    const HRESULT hr = OpenArchiveCore(path, password, effectiveCodepage, encoding,
+        fmt, pass, pwSrc, enc, totSz, totPk, items, needPw, errMsg, resolvedPath);
     const UString finalPath = resolvedPath.IsEmpty() ? path : resolvedPath;
     if (needPw)
     {
       UString res = L"{\"needPassword\":true,\"path\":";
       NModernJson::AppendEscapedW(res, finalPath);
+      encoding.AppendJson(res);
       res += L"}";
       Sink->SendRpcReply(id, true, res);
       return;
@@ -1549,12 +2107,15 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
       return;
     }
 
+    if (fmt.IsEqualTo_NoCase(L"zip") && !codepage.IsEmpty() && codepage != L"auto")
+      GetEncodingPreference(finalPath, &effectiveCodepage);
+
     #ifdef Z7_PWFREE
     if (!pass.IsEmpty())
     {
       if (saveToVault && pwSrc == L"User")
         NPwFree::Vault_Add(pass, L"");
-      if (!skipContribute && pwSrc != L"Cloud" && pwSrc != L"cloud")
+      if (!skipContribute && pwSrc != L"Cloud" && pwSrc != L"cloud" && pwSrc != L"comment")
         NPwFree::Community_ContributeAsync(us2fs(finalPath), pass);
     }
     #endif
@@ -1563,7 +2124,7 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     ArcPath = finalPath;
     ArcFormat = fmt;
     ArcPassword = pass;
-    ArcCodepage = codepage.IsEmpty() ? UString(L"auto") : codepage;
+    ArcCodepage = effectiveCodepage.IsEmpty() ? UString(L"auto") : effectiveCodepage;
     PwSource = pwSrc;
     ArcEncrypted = enc;
     TotalSize = totSz;
@@ -1576,7 +2137,8 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     res += L",\"format\":";
     NModernJson::AppendEscapedW(res, fmt);
     res += L",\"codepage\":";
-    NModernJson::AppendEscapedW(res, codepage.IsEmpty() ? UString(L"auto") : codepage);
+    NModernJson::AppendEscapedW(res, effectiveCodepage.IsEmpty() ? UString(L"auto") : effectiveCodepage);
+    encoding.AppendJson(res);
     res += L",\"totalEntries\":";
     res += NModernJson::UInt64ToW(items.Size());
     res += L",\"totalSize\":";
@@ -1720,189 +2282,148 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     Sink->SendRpcReply(id, true, res);
   }
 
-  bool ShouldCreateSubfolderSmart()
+  static NExtract::NOverwriteMode::EEnum ParseOverwriteMode(const UString &mode)
   {
-    UString singleRoot;
-    bool rootIsDir = false;
-    ::EnterCriticalSection(&Cs);
-    for (unsigned i = 0; i < Items.Size(); i++)
-    {
-      const CModernArcItem &it = Items[i];
-      if (it.FullPath.IsEmpty()) continue;
-      const int slash = it.FullPath.Find(L'/');
-      UString top = (slash >= 0) ? it.FullPath.Left((unsigned)slash) : it.FullPath;
-      const bool thisIsDir = (slash >= 0) || it.IsDir;
-      if (singleRoot.IsEmpty())
-      {
-        singleRoot = top;
-        rootIsDir = thisIsDir;
-      }
-      else if (singleRoot != top)
-      {
-        ::LeaveCriticalSection(&Cs);
-        return true; // Multiple top-level entries -> wrap in subfolder
-      }
-      else if (thisIsDir)
-      {
-        rootIsDir = true;
-      }
-    }
-    ::LeaveCriticalSection(&Cs);
-    // Single root folder -> flatten (do NOT create foo/foo); single loose file -> wrap in subfolder
-    return !( !singleRoot.IsEmpty() && rootIsDir );
+    using namespace NExtract::NOverwriteMode;
+    if (mode == L"overwrite") return kOverwrite;
+    if (mode == L"skip") return kSkip;
+    if (mode == L"rename") return kRename;
+    if (mode == L"renameExisting") return kRenameExisting;
+    return kAsk;
   }
 
-  void HandleExtract(const UString &taskId, UString outDir, bool toSubfolder,
-      bool deleteAfter, bool openFolder, const UString &userPass, bool testOnly,
+  UString ExtractOne(const UString &taskId, const UString &arcPath, const UString &arcPass,
+      const UString &codepage, UString outDir, bool toSubfolder, bool smartExtract,
+      bool testOnly, const UStringVector &selectedPaths, NExtract::NOverwriteMode::EEnum &overwriteMode,
+      const UString &pathMode, bool motw, bool saveToVault, bool skipContribute,
+      const std::atomic<bool> &cancel, FString &actualOut, UStringVector &written)
+  {
+    if (cancel.load()) return UString(L"Task cancelled");
+    if (arcPath.IsEmpty()) return UString(L"No archive open");
+    if (!testOnly && outDir.IsEmpty())
+    {
+      const int slash = arcPath.ReverseFind_PathSepar();
+      outDir = slash >= 0 ? arcPath.Left((unsigned)slash + 1) : UString(L".\\");
+    }
+    CExtractOptions options;
+    ConfigureTemporaryExtraction(options, outDir, codepage);
+    options.TestMode = testOnly;
+    options.ActualOutputDir = &actualOut;
+    options.WrittenFiles = &written;
+    options.OverwriteMode = overwriteMode;
+    options.PathMode = pathMode == L"none" ? NExtract::NPathMode::kNoPaths : NExtract::NPathMode::kFullPaths;
+    options.ZoneMode = motw ? NExtract::NZoneIdMode::kAll : NExtract::NZoneIdMode::kNone;
+
+    if (!testOnly && selectedPaths.IsEmpty() && (smartExtract || toSubfolder))
+    {
+      NName::NormalizeDirPathPrefix(options.OutputDir);
+      options.OutputDir += FTEXT("*\\");
+      options.ElimDup.Val = smartExtract;
+    }
+    NWildcard::CCensorNode censor;
+    if (selectedPaths.IsEmpty())
+      censor.Add_Wildcard();
+    else
+      for (unsigned i = 0; i < selectedPaths.Size(); ++i)
+      {
+        UString path = selectedPaths[i];
+        path.Replace(L'/', L'\\');
+        NWildcard::CItem item;
+        SplitPathToParts(path, item.PathParts);
+        item.Recursive = false;
+        item.ForFile = true;
+        item.ForDir = true;
+        item.WildcardMatching = false;
+        censor.AddItem(true, item);
+      }
+
+    CModernExtractCb *callback = new CModernExtractCb(Sink, taskId, &cancel);
+    callback->SetPhase(testOnly ? L"test" : L"extract");
+    CMyComPtr<IFolderArchiveExtractCallback> callbackRef(callback);
+    callback->ArchivePath = arcPath;
+    callback->Interactive = !testOnly;
+    callback->Password = arcPass;
+    callback->PasswordIsDefined = !arcPass.IsEmpty();
+    CModernOpenCb open(&cancel);
+    open.Prompt = callback;
+    open.Password = arcPass;
+    open.PasswordIsDefined = !arcPass.IsEmpty();
+    UStringVector paths, fullPaths;
+    paths.Add(arcPath);
+    fullPaths.Add(arcPath);
+    CDecompressStat stats;
+    UString error;
+    HRESULT result = LoadGlobalCodecs();
+    if (result == S_OK)
+      result = Extract(g_CodecsObj, CObjectVector<COpenType>(), CIntVector(),
+          paths, fullPaths, censor, options, &open, callback, callback, NULL, error, stats);
+    if (callback->OverwriteRemaining != NExtract::NOverwriteMode::kAsk)
+      overwriteMode = callback->OverwriteRemaining;
+    if (result == E_ABORT || cancel.load()) return UString(L"Task cancelled");
+    if (!callback->LastError.IsEmpty()) return callback->LastError;
+    if (result != S_OK)
+      return error.IsEmpty() ? UString(L"Archive extraction failed") : error;
+#ifdef Z7_PWFREE
+    if (!callback->Password.IsEmpty() && !testOnly)
+    {
+      if (saveToVault || callback->SaveToVault)
+        NPwFree::Vault_Add(callback->Password, L"");
+      if (!skipContribute || !callback->SkipContribute)
+        NPwFree::Community_ContributeAsync(us2fs(arcPath), callback->Password);
+    }
+#endif
+    return UString();
+  }
+
+  void CompleteExtraction(const UString &taskId, const wchar_t *phase, const UString &outPath,
+      const UStringVector &written, UString error, EPostAction action)
+  {
+    UString prefix = outPath;
+    NName::NormalizeDirPathPrefix(prefix);
+    UStringVector relative;
+    for (unsigned i = 0; i < written.Size(); ++i)
+      if (written[i].Len() > prefix.Len() &&
+          ::CompareStringOrdinal(written[i], (int)prefix.Len(), prefix,
+              (int)prefix.Len(), TRUE) == CSTR_EQUAL)
+      {
+        UString path = written[i].Ptr(prefix.Len());
+        path.Replace(L'\\', L'/');
+        relative.Add(path);
+      }
+    if (error.IsEmpty())
+      error = RunPostAction(action, outPath);
+    SendTaskFinished(*Sink, taskId, phase, outPath, relative, error, action);
+  }
+
+  CExtractSource GetExtractSource()
+  {
+    CExtractSource source;
+    ::EnterCriticalSection(&Cs);
+    source.Path = ArcPath;
+    source.Password = ArcPassword;
+    source.Codepage = ArcCodepage;
+    ::LeaveCriticalSection(&Cs);
+    return source;
+  }
+
+  void HandleExtract(const UString &taskId, const CExtractSource &source, const UString &outDir,
+      bool toSubfolder,
+      bool deleteAfter, EPostAction action, const UString &userPass, bool testOnly,
       bool smartExtract, bool saveToVault, bool skipContribute,
       const UStringVector &selectedPaths, const UString &overwriteMode,
-      const UString &pathMode, bool motw)
+      const UString &pathMode, bool motw, const std::atomic<bool> &cancel)
   {
-    UString arcPath, arcPass, arcCp;
-    ::EnterCriticalSection(&Cs);
-    arcPath = ArcPath;
-    arcPass = !userPass.IsEmpty() ? userPass : ArcPassword;
-    arcCp = ArcCodepage;
-    ::LeaveCriticalSection(&Cs);
-
-    if (arcPath.IsEmpty())
-    {
-      UString ev = L"{\"taskId\":";
-      NModernJson::AppendEscapedW(ev, taskId);
-      ev += L",\"phase\":\"extract\",\"percent\":0,\"currentFile\":\"\",\"done\":true,\"ok\":false,\"error\":\"No archive open\"}";
-      Sink->SendEvent(L"task.progress", ev);
-      return;
-    }
-
-    const bool hasSelection = !selectedPaths.IsEmpty();
-    const bool effectiveSubfolder = (!hasSelection) && (smartExtract ? ShouldCreateSubfolderSmart() : toSubfolder);
-    if (effectiveSubfolder && !testOnly)
-    {
-      int slash = arcPath.ReverseFind_PathSepar();
-      UString baseName = (slash >= 0) ? arcPath.Ptr((unsigned)(slash + 1)) : arcPath;
-      const int dot = baseName.ReverseFind_Dot();
-      if (dot > 0) baseName.DeleteFrom((unsigned)dot);
-      NName::NormalizeDirPathPrefix(outDir);
-      outDir += baseName;
-    }
-
-    // Unified Single Execution Engine (Plan A): delegate all extraction directly to native 7zG.exe!
-    if (!testOnly)
-    {
-      NName::NormalizeDirPathPrefix(outDir);
-      NDir::CreateComplexDir(us2fs(outDir));
-
-      UString args = (pathMode == L"none") ? L"e " : L"x ";
-      args += L"-spe ";
-      if (overwriteMode == L"overwrite") args += L"-aoa ";
-      else if (overwriteMode == L"skip") args += L"-aos ";
-      else if (overwriteMode == L"rename") args += L"-aou ";
-      else if (overwriteMode == L"renameExisting") args += L"-aot ";
-      if (motw) args += L"-snz ";
-      AppendCodepageArg(args, arcCp);
-      if (!arcPass.IsEmpty())
-      {
-        args += L"-p";
-        args += QuoteArg(arcPass);
-        args += L" ";
-      }
-      UString outTrim = outDir;
-      while (outTrim.Len() > 3 && (outTrim.Back() == L'\\' || outTrim.Back() == L'/'))
-        outTrim.DeleteBack();
-      std::unique_ptr<NDir::CTempFile> listFile;
-      args += L"-o";
-      args += QuoteArg(outTrim);
-      if (hasSelection)
-      {
-        UStringVector normSel;
-        for (unsigned si = 0; si < selectedPaths.Size(); si++)
-        {
-          UString path = selectedPaths[si];
-          path.Replace(L'/', L'\\');
-          normSel.Add(path);
-        }
-        listFile = WriteUtf8ListFile(normSel);
-        if (!listFile)
-        {
-          UString ev = L"{\"taskId\":";
-          NModernJson::AppendEscapedW(ev, taskId);
-          ev += L",\"phase\":\"extract\",\"percent\":0,\"currentFile\":\"\",\"done\":true,\"ok\":false,\"error\":\"Cannot write extraction selection\"}";
-          Sink->SendEvent(L"task.progress", ev);
-          return;
-        }
-        args += L" -scsUTF-8 ";
-        args += QuoteArg(arcPath);
-        args += L" @";
-        args += QuoteArg(fs2us(listFile->GetPath()));
-      }
-      else
-      {
-        args += L" -- ";
-        args += QuoteArg(arcPath);
-      }
-
-      C7zGPostJob *job = new C7zGPostJob();
-      job->TempListFile = std::move(listFile);
-      if (deleteAfter) job->DeleteAfterPaths.Add(arcPath);
-      if (openFolder) job->OpenFolderPath = outDir;
-      if (!userPass.IsEmpty())
-      {
-        if (saveToVault) job->SaveVaultPassword = userPass;
-        if (!skipContribute) { job->ContribArcPath = arcPath; job->ContribPassword = userPass; }
-      }
-
-      if (Launch7zG(args, job))
-      {
-        Sink->SendEvent(L"task.delegated", L"{\"phase\":\"extract\"}");
-      }
-      else
-      {
-        UString ev = L"{\"taskId\":";
-        NModernJson::AppendEscapedW(ev, taskId);
-        ev += L",\"phase\":\"extract\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":false,\"error\":\"Failed to launch 7zG.exe\"}";
-        Sink->SendEvent(L"task.progress", ev);
-      }
-      return;
-    }
-
-    // Quick archive integrity test (testOnly == true)
-    CExtractOptions eo;
-    eo.TestMode = true;
-    eo.YesToAll = true;
-    CModernOpenCb openCb(&ShutdownFlag);
-    CModernExtractCb *extCb = new CModernExtractCb(Sink, taskId, &ShutdownFlag);
-    CMyComPtr<IFolderArchiveExtractCallback> extCbRef(extCb);
-    if (!arcPass.IsEmpty())
-    {
-      openCb.Password = arcPass;
-      openCb.PasswordIsDefined = true;
-      extCb->Password = arcPass;
-      extCb->PasswordIsDefined = true;
-    }
-    UStringVector arcPaths, arcPathsFull;
-    arcPaths.Add(arcPath);
-    arcPathsFull.Add(arcPath);
-    NWildcard::CCensorNode censorRoot;
-    censorRoot.Add_Wildcard();
-    UString errMsg;
-    CDecompressStat st;
-    LoadGlobalCodecs();
-    const HRESULT hr = Extract(g_CodecsObj, CObjectVector<COpenType>(), CIntVector(),
-        arcPaths, arcPathsFull, censorRoot, eo, &openCb, extCb, extCb, NULL, errMsg, st);
-    const bool ok = (hr == S_OK && extCb->LastError.IsEmpty());
-    UString ev = L"{\"taskId\":";
-    NModernJson::AppendEscapedW(ev, taskId);
-    ev += L",\"phase\":\"test\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":";
-    ev += ok ? L"true" : L"false";
-    ev += L",\"outPath\":\"\"";
-    if (!ok)
-    {
-      UString finalErr = !extCb->LastError.IsEmpty() ? extCb->LastError : (!errMsg.IsEmpty() ? errMsg : L"Test failed");
-      ev += L",\"error\":";
-      NModernJson::AppendEscapedW(ev, finalErr);
-    }
-    ev += L"}";
-    Sink->SendEvent(L"task.progress", ev);
+    const UString &password = userPass.IsEmpty() ? source.Password : userPass;
+    FString actual;
+    UStringVector written;
+    NExtract::NOverwriteMode::EEnum mode = ParseOverwriteMode(overwriteMode);
+    UString error = ExtractOne(taskId, source.Path, password, source.Codepage, outDir, toSubfolder,
+        smartExtract, testOnly, selectedPaths, mode, pathMode, motw, saveToVault,
+        skipContribute || userPass.IsEmpty(), cancel, actual, written);
+    if (cancel.load() && error.IsEmpty()) error = L"Task cancelled";
+    if (error.IsEmpty() && deleteAfter && !testOnly && !MoveToRecycleBin(source.Path))
+      error = L"Extraction completed but the source archive could not be recycled";
+    CompleteExtraction(taskId, testOnly ? L"test" : L"extract", fs2us(actual), written, error, action);
   }
 
   static void ConfigureTemporaryExtraction(CExtractOptions &eo, const UString &outDir,
@@ -2023,25 +2544,15 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
       const UString &volumeSize, bool skipContribute,
       const UString &dictSize, const UString &wordSize, const UString &encMethod,
       bool sfxMode, const UString &updateMode, const UString &extraParams,
-      bool overwriteExisting)
+      bool overwriteExisting, const std::atomic<bool> &cancel)
   {
-    const bool expand = NArchiveExpander::IsExpandLevel((UInt32)level);
-    if (!expand && overwriteExisting && updateMode == L"add")
+    if (cancel.load())
     {
-      if (NFind::DoesFileOrDirExist(us2fs(outPath)))
-        NDir::DeleteFileAlways(us2fs(outPath));
-      if (ParseVolumeSizeBytes(volumeSize) >= 1024ULL)
-      {
-        for (unsigned vi = 1; vi <= 999; vi++)
-        {
-          wchar_t vb[8];
-          wsprintfW(vb, L".%03u", vi);
-          FString vf = us2fs(outPath + vb);
-          if (!NFind::DoesFileOrDirExist(vf)) break;
-          NDir::DeleteFileAlways(vf);
-        }
-      }
+      SendTaskFinished(*Sink, taskId, L"compress", outPath,
+          UStringVector(), L"Task cancelled", EPostAction::None);
+      return;
     }
+    const bool expand = NArchiveExpander::IsExpandLevel((UInt32)level);
     // Evihcra archive expansion (2x-10x) runs directly via headless expander
     if (expand)
     {
@@ -2065,24 +2576,18 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
         pair.Prefix = prefix;
         pair.Head.AddItem(true, item);
       }
-      CExpandCb cb(Sink, taskId, ShutdownFlag);
+      CExpandCb cb(Sink, taskId, cancel);
       const HRESULT hr = NArchiveExpander::ExpandToZipDirect(
           censor, outPath, NArchiveExpander::LevelToTargetPercent((UInt32)level), &cb);
-      const bool ok = (hr == S_OK);
-      UString ev = L"{\"taskId\":";
-      NModernJson::AppendEscapedW(ev, taskId);
-      ev += L",\"phase\":\"compress\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":";
-      ev += ok ? L"true" : L"false";
-      ev += L",\"outPath\":";
-      NModernJson::AppendEscapedW(ev, outPath);
-      if (hr == E_ABORT) ev += L",\"error\":\"Archive expansion cancelled\"";
-      else if (!ok) ev += L",\"error\":\"Archive expansion failed\"";
-      ev += L"}";
-      Sink->SendEvent(L"task.progress", ev);
+      UStringVector results;
+      if (hr == S_OK) results.Add(TaskArchiveName(outPath));
+      SendTaskFinished(*Sink, taskId, L"compress", outPath, results,
+          hr == S_OK ? UString() : UString(hr == E_ABORT ? L"Task cancelled" : L"Archive expansion failed"),
+          EPostAction::None);
       return;
     }
 
-    // Unified Single Execution Engine (Plan A): delegate all standard compression to native 7zG.exe!
+    // The worker waits for the native compressor and forwards its result.
     UStringVector cleanInputs;
     for (unsigned i = 0; i < inputs.Size(); i++)
     {
@@ -2136,24 +2641,62 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     args += L" @";
     args += QuoteArg(fs2us(listFile->GetPath()));
 
-    C7zGPostJob *job = new C7zGPostJob();
-    job->TempListFile = std::move(listFile);
-    if (!password.IsEmpty() && !skipContribute)
+    UString expectedPath = outPath;
+    if (extraParams.IsEmpty() && LoadGlobalCodecs() == S_OK)
     {
-      job->ContribArcPath = outPath;
-      job->ContribPassword = password;
+      const int index = g_CodecsObj->FindFormatForArchiveType(format);
+      if (index >= 0)
+      {
+        CArchivePath archive;
+        archive.VolExtension = g_CodecsObj->Formats[(unsigned)index].GetMainExt();
+        archive.BaseExtension = sfxMode && format == L"7z" ? UString(L"exe") : archive.VolExtension;
+        archive.ParseFromPath(outPath, k_ArcNameMode_Smart);
+        expectedPath = volBytes >= 1024ULL ? archive.GetFinalVolPath() : archive.GetFinalPath();
+      }
     }
-    if (Launch7zG(args, job))
+
+    CCompressionBackup backup;
+    DWORD backupError = ERROR_SUCCESS;
+    if (overwriteExisting && updateMode == L"add" && !cancel.load())
+      backupError = backup.Prepare(expectedPath, volBytes >= 1024ULL);
+    UString error = backupError == ERROR_SUCCESS
+        ? RunTrackedCompression(args, cancel)
+        : DescribeWin32Error(L"Cannot stage the existing archive for replacement", backupError);
+    const bool created = error.IsEmpty();
+    const UString remainingBackup = backup.Finish(created);
+    if (!remainingBackup.IsEmpty())
     {
-      Sink->SendEvent(L"task.delegated", L"{\"phase\":\"compress\"}");
+      if (!error.IsEmpty()) error += L". ";
+      error += L"Archive backup remains at ";
+      error += remainingBackup;
     }
-    else
+    UStringVector files;
+    UString actualPath = outPath;
+    if (created)
     {
-      UString ev = L"{\"taskId\":";
-      NModernJson::AppendEscapedW(ev, taskId);
-      ev += L",\"phase\":\"compress\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":false,\"error\":\"Failed to launch 7zG.exe\"}";
-      Sink->SendEvent(L"task.progress", ev);
+      const UString probe = volBytes >= 1024ULL ? VolumePath(outPath, 1) : outPath;
+      if (!NFind::DoesFileExist_Raw(us2fs(probe)))
+        actualPath = expectedPath;
     }
+    if (created)
+    {
+      if (volBytes >= 1024ULL)
+      {
+        for (unsigned i = 1; i <= 50; ++i)
+        {
+          const UString volumePath = VolumePath(actualPath, i);
+          if (!NFind::DoesFileExist_Raw(us2fs(volumePath))) break;
+          files.Add(TaskArchiveName(volumePath));
+        }
+      }
+      else if (NFind::DoesFileExist_Raw(us2fs(actualPath)))
+        files.Add(TaskArchiveName(actualPath));
+#ifdef Z7_PWFREE
+      if (!password.IsEmpty() && !skipContribute)
+        NPwFree::Community_ContributeAsync(us2fs(actualPath), password);
+#endif
+    }
+    SendTaskFinished(*Sink, taskId, L"compress", actualPath, files, error, EPostAction::None);
   }
 
   void HandleArchiveEdit(const UString &taskId, bool isDelete, const UStringVector &paths)
@@ -2192,7 +2735,6 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
 
     C7zGPostJob *job = new C7zGPostJob();
     job->TempListFile = std::move(listFile);
-    job->NotifyArchiveEdited = true;
     if (Launch7zG(args, job))
       Sink->SendEvent(L"task.delegated", L"{\"phase\":\"edit\"}");
   }
@@ -2260,7 +2802,9 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     bool found = false;
     UString foundPw;
     #ifdef Z7_PWFREE
-    if (!path.IsEmpty() && NPwFree::GetSettings().CanUseCloud() && !OpenCancelFlag.load())
+    found = !path.IsEmpty() && NPwFree::TryArchiveCommentPassword(
+        us2fs(path), (UInt32)(Int32)-1, foundPw, &OpenCancelFlag);
+    if (!found && !path.IsEmpty() && NPwFree::GetSettings().CanUseCloud() && !OpenCancelFlag.load())
     {
       CObjectVector<UString> cands;
       if (NPwFree::Community_LookupByPrefix(us2fs(path), cands) && !cands.IsEmpty())
@@ -2301,7 +2845,7 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
         {
           found = true;
           foundPw = ans.Password;
-          if (ans.ProviderName != "Community")
+          if (ans.ProviderName != "Community" && ans.ProviderName != "comment")
             NPwFree::Community_ContributeAsync(us2fs(path), foundPw);
         }
       }
@@ -2608,60 +3152,34 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     Sink->SendRpcReply(id, true, res);
   }
 
-  void HandleBatchExtract(const UString &taskId, const UStringVector &arcList, UString outDir,
-      bool toSubfolder, bool deleteAfter, bool openFolder, bool motw)
+  void HandleBatchExtract(const UString &taskId, const UStringVector &archives, const UString &outDir,
+      bool toSubfolder, bool deleteAfter, EPostAction action, bool motw, bool smartExtract,
+      const std::atomic<bool> &cancel)
   {
-    if (arcList.IsEmpty())
+    UString error = archives.IsEmpty() ? UString(L"No archives") : UString();
+    UString output = outDir;
+    NExtract::NOverwriteMode::EEnum overwriteMode = NExtract::NOverwriteMode::kAsk;
+    UStringVector written;
+    for (unsigned i = 0; i < archives.Size() && error.IsEmpty(); ++i)
     {
-      UString ev = L"{\"taskId\":";
-      NModernJson::AppendEscapedW(ev, taskId);
-      ev += L",\"phase\":\"extract\",\"percent\":100,\"currentFile\":\"\",\"done\":true,\"ok\":false,\"error\":\"No archives\"}";
-      Sink->SendEvent(L"task.progress", ev);
-      return;
-    }
-    LoadGlobalCodecs();
-    unsigned okCount = 0;
-    UString lastOutDir = outDir;
-    for (unsigned idx = 0; idx < arcList.Size() && !ShutdownFlag.load(); idx++)
-    {
-      const UString &arcPath = arcList[idx];
-      UString curOut = outDir;
-      if (curOut.IsEmpty())
+      FString actual;
+      UString archivePath = archives[i], missingPart;
+      ResolveMultiVolume(archivePath, missingPart);
+      error = missingPart;
+      if (error.IsEmpty())
       {
-        const int sl = arcPath.ReverseFind_PathSepar();
-        curOut = (sl >= 0) ? arcPath.Left((unsigned)(sl + 1)) : UString(L".\\");
+        const UString codepage = GetEncodingPreference(archivePath, NULL);
+        error = ExtractOne(taskId, archivePath, L"", codepage, outDir,
+            toSubfolder, smartExtract, false, UStringVector(), overwriteMode, L"full",
+            motw, false, true, cancel, actual, written);
       }
-      if (toSubfolder)
-      {
-        const int sl = arcPath.ReverseFind_PathSepar();
-        UString base = (sl >= 0) ? arcPath.Ptr((unsigned)(sl + 1)) : arcPath;
-        const int dot = base.ReverseFind_Dot();
-        if (dot > 0) base.DeleteFrom((unsigned)dot);
-        NName::NormalizeDirPathPrefix(curOut);
-        curOut += base;
-      }
-      NName::NormalizeDirPathPrefix(curOut);
-      NDir::CreateComplexDir(us2fs(curOut));
-      lastOutDir = curOut;
-
-      UString outTrim = curOut;
-      while (outTrim.Len() > 3 && (outTrim.Back() == L'\\' || outTrim.Back() == L'/'))
-        outTrim.DeleteBack();
-      UString args = L"x -spe ";
-      if (motw) args += L"-snz ";
-      args += L"-o";
-      args += QuoteArg(outTrim);
-      args += L" -- ";
-      args += QuoteArg(arcPath);
-
-      C7zGPostJob *job = new C7zGPostJob();
-      if (deleteAfter) job->DeleteAfterPaths.Add(arcPath);
-      if (openFolder && idx == arcList.Size() - 1) job->OpenFolderPath = curOut;
-      if (Launch7zG(args, job))
-        okCount++;
+      if (outDir.IsEmpty() && !actual.IsEmpty())
+        output = fs2us(actual);
+      if (cancel.load() && error.IsEmpty()) error = L"Task cancelled";
+      if (error.IsEmpty() && deleteAfter && !MoveToRecycleBin(archivePath))
+        error = L"Extraction completed but the source archive could not be recycled";
     }
-    if (okCount > 0)
-      Sink->SendEvent(L"task.delegated", L"{\"phase\":\"extract\"}");
+    CompleteExtraction(taskId, L"extract", output, written, error, action);
   }
 
   void HandleReadEntryBytes(Int64 id, const UString &fullPath, const UString &encoding)
@@ -3043,11 +3561,13 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
 
     if (invalidPath)
     {
+      SendDragOutResult(*Sink, paths, L"Invalid virtual drag path");
       Sink->SendRpcReply(id, false, L"Invalid virtual drag path");
       return;
     }
     if (arcPath.IsEmpty() || specs.IsEmpty())
     {
+      SendDragOutResult(*Sink, paths, L"Nothing to drag");
       Sink->SendRpcReply(id, false, L"Nothing to drag");
       return;
     }
@@ -3055,7 +3575,12 @@ struct CModernService::Impl : std::enable_shared_from_this<CModernService::Impl>
     CServiceVirtualDragProvider *prov = new CServiceVirtualDragProvider(
         arcPath, arcPass, arcCp, arcEnc, estSize, baseFwd,
         extractPaths, relPaths);
-    Sink->StartVirtualDrag(specs, prov);
+    if (!Sink->StartVirtualDrag(specs, paths, prov))
+    {
+      SendDragOutResult(*Sink, paths, L"Could not start the drag.");
+      Sink->SendRpcReply(id, false, L"Could not start the drag.");
+      return;
+    }
     Sink->SendRpcReply(id, true, L"{\"started\":true}");
   }
 
@@ -3360,6 +3885,9 @@ struct CAsyncTaskArg
   std::shared_ptr<CModernService::Impl> Svc;
   Int64 Id;
   UString Method;
+  CModernService::Impl::CTaskCancel TaskCancel;
+  EPostAction PostAction = EPostAction::None;
+  CExtractSource ExtractSource;
   UString Str1;
   UString Str2;
   UString Str3;
@@ -3389,11 +3917,11 @@ static void RunAsyncTask(CAsyncTaskArg *a)
   if (a->Method == L"archive.open")
     a->Svc->HandleOpenArchive(a->Id, a->Str1, a->Str2, a->Str3, a->Bool1, a->Bool2);
   else if (a->Method == L"archive.extract")
-    a->Svc->HandleExtract(a->Str1, a->Str2, a->Bool1, a->Bool2, a->Bool3, a->Str3, false,
-        a->Bool4, a->Bool5, a->Bool6, a->Vec1, a->Str4, a->Str5, a->Bool7);
+    a->Svc->HandleExtract(a->Str1, a->ExtractSource, a->Str2, a->Bool1, a->Bool2, a->PostAction, a->Str3, false,
+        a->Bool4, a->Bool5, a->Bool6, a->Vec1, a->Str4, a->Str5, a->Bool7, *a->TaskCancel);
   else if (a->Method == L"archive.test")
-    a->Svc->HandleExtract(a->Str1, L"", false, false, false, L"", true,
-        false, false, true, UStringVector(), L"overwrite", L"full", false);
+    a->Svc->HandleExtract(a->Str1, a->ExtractSource, L"", false, false, EPostAction::None, L"", true,
+        false, false, true, UStringVector(), L"overwrite", L"full", false, *a->TaskCancel);
   else if (a->Method == L"archive.preview")
     a->Svc->HandlePreviewItem(a->Id, a->Str1);
   else if (a->Method == L"archive.addFiles")
@@ -3403,7 +3931,7 @@ static void RunAsyncTask(CAsyncTaskArg *a)
   else if (a->Method == L"compress.start")
     a->Svc->HandleCompress(a->Str1, a->Vec1, a->Str2, a->Str3, a->Int1, a->Str4, a->Bool1, a->Bool2,
         a->Str5, a->Int2, a->Str6, a->Str7, a->Bool3,
-        a->Str8, a->Str9, a->Str10, a->Bool4, a->Str11, a->Str12, a->Bool5);
+        a->Str8, a->Str9, a->Str10, a->Bool4, a->Str11, a->Str12, a->Bool5, *a->TaskCancel);
   else if (a->Method == L"archive.tryClipboard")
     a->Svc->HandleTryClipboard(a->Id);
   else if (a->Method == L"archive.unlockCloud")
@@ -3415,7 +3943,7 @@ static void RunAsyncTask(CAsyncTaskArg *a)
   else if (a->Method == L"tools.benchmark")
     a->Svc->HandleToolsBenchmark(a->Id);
   else if (a->Method == L"archive.batchExtract")
-    a->Svc->HandleBatchExtract(a->Str1, a->Vec1, a->Str2, a->Bool1, a->Bool2, a->Bool3, a->Bool4);
+    a->Svc->HandleBatchExtract(a->Str1, a->Vec1, a->Str2, a->Bool1, a->Bool2, a->PostAction, a->Bool4, a->Bool5, *a->TaskCancel);
   else if (a->Method == L"archive.readEntryBytes")
     a->Svc->HandleReadEntryBytes(a->Id, a->Str1, a->Str2);
   else if (a->Method == L"tools.recoverPassword")
@@ -3493,8 +4021,15 @@ static THREAD_FUNC_DECL AsyncWorkerProc(void *p)
   }
   catch (...)
   {
-    task->Svc->Sink->SendRpcReply(task->Id, false, L"Background task failed");
+    if (task->TaskCancel)
+      SendTaskFinished(*task->Svc->Sink, task->Str1,
+          task->Method == L"compress.start" ? L"compress" : L"extract",
+          UString(), UStringVector(), L"Background task failed", EPostAction::None);
+    else
+      task->Svc->Sink->SendRpcReply(task->Id, false, L"Background task failed");
   }
+  if (task->TaskCancel)
+    task->Svc->FinishTask(task->Str1);
   return 0;
 }
 
@@ -3508,8 +4043,38 @@ static void LaunchAsync(CAsyncTaskArg *arg)
   {
     task.reset(arg);
     CModernService::Impl::CWorkerRegistration registration(*task->Svc);
-    task->Svc->Sink->SendRpcReply(task->Id, false, L"Failed to start worker thread");
+    if (task->TaskCancel)
+    {
+      task->Svc->FinishTask(task->Str1);
+      SendTaskFinished(*task->Svc->Sink, task->Str1,
+          task->Method == L"compress.start" ? L"compress" : L"extract",
+          UString(), UStringVector(), L"Failed to start worker thread", EPostAction::None);
+    }
+    else
+      task->Svc->Sink->SendRpcReply(task->Id, false, L"Failed to start worker thread");
   }
+}
+
+static void LaunchTrackedTask(CAsyncTaskArg *arg)
+{
+  arg->TaskCancel = arg->Svc->StartTask(arg->Str1);
+  if (!arg->TaskCancel)
+  {
+    arg->Svc->Sink->SendRpcReply(arg->Id, false, L"Task ID is missing or already running");
+    delete arg;
+    return;
+  }
+  if (arg->Method == L"archive.extract" || arg->Method == L"archive.test")
+    arg->ExtractSource = arg->Svc->GetExtractSource();
+  arg->Svc->Sink->SendRpcReply(arg->Id, true, L"{\"started\":true}");
+  UString event = L"{\"taskId\":";
+  NModernJson::AppendEscapedW(event, arg->Str1);
+  event += L",\"phase\":";
+  NModernJson::AppendEscapedW(event, arg->Method == L"compress.start" ? L"compress" :
+      (arg->Method == L"archive.test" ? L"test" : L"extract"));
+  event += L",\"percent\":0,\"currentFile\":\"\",\"done\":false}";
+  arg->Svc->Sink->SendEvent(L"task.progress", event);
+  LaunchAsync(arg);
 }
 
 CModernService::CModernService(IModernEventSink *sink)
@@ -3883,14 +4448,28 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     return;
   }
 
-  if (method == L"win11menu.status")
+  if (method == L"win11menu.status" || method == L"shell.registerClassicMenu" ||
+      method == L"shell.unregisterClassicMenu")
   {
-    const bool reg = IsWin11SparseRegistered();
-    const bool avail = HasWin11SparseFiles();
+    if (method != L"win11menu.status")
+    {
+      const LONG result = SetClassicMenuForUser(method == L"shell.registerClassicMenu");
+      if (result != ERROR_SUCCESS)
+      {
+        _impl->Sink->SendRpcReply(id, false, DescribeWin32Error(L"Cannot change classic menu registration", (DWORD)result));
+        return;
+      }
+    }
+    const bool sparse = IsWin11SparseRegistered();
+    const bool classic = IsClassicMenuRegistered();
     UString res = L"{\"registered\":";
-    res += reg ? L"true" : L"false";
+    res += sparse ? L"true" : L"false";
     res += L",\"available\":";
-    res += avail ? L"true" : L"false";
+    res += HasWin11SparseFiles() ? L"true" : L"false";
+    res += L",\"classicRegistered\":";
+    res += classic ? L"true" : L"false";
+    res += L",\"activeChannel\":";
+    NModernJson::AppendEscapedW(res, sparse ? L"sparse" : (classic ? L"classic" : L"none"));
     res += L"}";
     _impl->Sink->SendRpcReply(id, true, res);
     return;
@@ -3919,6 +4498,13 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     return;
   }
 
+  if (method == L"task.cancel")
+  {
+    const bool cancelled = _impl->CancelTask(params.GetStr(L"taskId"));
+    _impl->Sink->SendRpcReply(id, true, cancelled ? L"{\"cancelled\":true}" : L"{\"cancelled\":false}");
+    return;
+  }
+
   if (method == L"archive.batchExtract")
   {
     CAsyncTaskArg *arg = new CAsyncTaskArg();
@@ -3929,8 +4515,14 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     arg->Str2 = params.GetStr(L"outDir");
     arg->Bool1 = params.GetBool(L"toSubfolder", true);
     arg->Bool2 = params.GetBool(L"deleteAfter", false);
-    arg->Bool3 = params.GetBool(L"openFolder", true);
+    if (!ReadPostAction(params, arg->PostAction))
+    {
+      delete arg;
+      _impl->Sink->SendRpcReply(id, false, L"Invalid extraction postAction");
+      return;
+    }
     arg->Bool4 = params.GetBool(L"motw", true);
+    arg->Bool5 = params.GetBool(L"smartExtract", arg->Bool1);
     const NModernJson::CVal *arr = params.Get(L"paths");
     if (arr && arr->Type == NModernJson::kArray)
     {
@@ -3938,8 +4530,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
         if (arr->Arr[i].Type == NModernJson::kString)
           arg->Vec1.Add(arr->Arr[i].StrVal);
     }
-    _impl->Sink->SendRpcReply(id, true, L"{\"started\":true}");
-    LaunchAsync(arg);
+    LaunchTrackedTask(arg);
     return;
   }
 
@@ -4123,7 +4714,12 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     arg->Str5 = params.GetStr(L"pathMode", L"full");
     arg->Bool1 = params.GetBool(L"toSubfolder", true);
     arg->Bool2 = params.GetBool(L"deleteAfter", false);
-    arg->Bool3 = params.GetBool(L"openFolder", true);
+    if (!ReadPostAction(params, arg->PostAction))
+    {
+      delete arg;
+      _impl->Sink->SendRpcReply(id, false, L"Invalid extraction postAction");
+      return;
+    }
     arg->Bool4 = params.GetBool(L"smartExtract", true);
     arg->Bool5 = params.GetBool(L"saveToVault", false);
     arg->Bool6 = params.GetBool(L"skipContribute", false);
@@ -4148,8 +4744,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
         arg->Vec1.Add(sel->Arr[i].StrVal);
       }
     }
-    _impl->Sink->SendRpcReply(id, true, L"{\"started\":true}");
-    LaunchAsync(arg);
+    LaunchTrackedTask(arg);
     return;
   }
 
@@ -4161,8 +4756,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
     arg->Id = id;
     arg->Method = method;
     arg->Str1 = taskId;
-    _impl->Sink->SendRpcReply(id, true, L"{\"started\":true}");
-    LaunchAsync(arg);
+    LaunchTrackedTask(arg);
     return;
   }
 
@@ -4298,8 +4892,7 @@ void CModernService::Dispatch(Int64 id, const UString &method, const NModernJson
         if (arr->Arr[i].Type == NModernJson::kString)
           arg->Vec1.Add(arr->Arr[i].StrVal);
     }
-    _impl->Sink->SendRpcReply(id, true, L"{\"started\":true}");
-    LaunchAsync(arg);
+    LaunchTrackedTask(arg);
     return;
   }
 

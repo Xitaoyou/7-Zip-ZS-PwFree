@@ -48,6 +48,7 @@ const char *GetSourceName(ESource src)
     case kSrcDict:  return "dict";
     case kSrcCloud: return "cloud";
     case kSrcMask:  return "mask";
+    case kSrcComment: return "comment";
     case kSrcNone:
     default:        return "none";
   }
@@ -63,6 +64,7 @@ const char *GetSourceText(ESource src)
     case kSrcDict:  return "downloaded dictionary";
     case kSrcCloud: return "password database";
     case kSrcMask:  return "mask search";
+    case kSrcComment: return "archive comment";
     case kSrcNone:
     default:        return "unknown source";
   }
@@ -104,6 +106,7 @@ ESource SourceFromProviderName(const AString &name)
   if (strcmp(s, "dict") == 0) return kSrcDict;
   if (strcmp(s, "cloud") == 0) return kSrcCloud;
   if (strcmp(s, "mask") == 0) return kSrcMask;
+  if (strcmp(s, "comment") == 0) return kSrcComment;
   return kSrcNone;
 }
 
@@ -150,7 +153,7 @@ static HRESULT ResolveWithSettings(const CRequest &req, const CSettings &st,
   ans.ProviderName = providerName;
   ans.ElapsedMs = elapsedMs;
 
-  if (ans.Source != kSrcCache)
+  if (ans.Source != kSrcCache && ans.Source != kSrcComment)
     Cache_Put(req, password);
 
   return S_OK;

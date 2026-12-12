@@ -23,6 +23,7 @@
 #ifndef Z7_SFX
 #include "ModernTheme.h"
 #include "ModernWin32Style.h"
+#include "TaskCancelEvent.h"
 #include "../Common/UiLang.h"
 #endif
 
@@ -105,7 +106,34 @@ CProgressSync::CProgressSync():
     _outSize(UNDEFINED_VAL)
     {}
 
-#define CHECK_STOP  if (_stopped) return E_ABORT; if (!_paused) return S_OK;
+#ifndef Z7_SFX
+class CParentTaskCancellation
+{
+  HANDLE _event;
+
+public:
+  CParentTaskCancellation(): _event(NULL)
+  {
+    wchar_t name[96];
+    const DWORD size = ::GetEnvironmentVariableW(kTaskCancelEnv, name, Z7_ARRAY_SIZE(name));
+    if (size && size < Z7_ARRAY_SIZE(name))
+      _event = ::OpenEventW(SYNCHRONIZE, FALSE, name);
+  }
+  ~CParentTaskCancellation() { if (_event) ::CloseHandle(_event); }
+  bool IsCancelled() const { return _event && ::WaitForSingleObject(_event, 0) == WAIT_OBJECT_0; }
+};
+
+static bool ParentCancelledTask()
+{
+  static const CParentTaskCancellation cancellation;
+  return cancellation.IsCancelled();
+}
+#define CHECK_PARENT_STOP if (ParentCancelledTask()) return E_ABORT;
+#else
+#define CHECK_PARENT_STOP
+#endif
+
+#define CHECK_STOP  CHECK_PARENT_STOP if (_stopped) return E_ABORT; if (!_paused) return S_OK;
 #define CRITICAL_LOCK NSynchronization::CCriticalSectionLock lock(_cs);
 
 bool CProgressSync::Get_Paused()

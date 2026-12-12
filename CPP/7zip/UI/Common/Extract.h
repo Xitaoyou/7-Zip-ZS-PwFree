@@ -60,6 +60,8 @@ struct CExtractOptions: public CExtractOptionsBase
   bool StdOutMode;
   bool YesToAll;
   bool TestMode;
+  FString *ActualOutputDir;
+  UStringVector *WrittenFiles;
   
   // bool ShowDialog;
   // bool PasswordEnabled;
@@ -78,7 +80,8 @@ struct CExtractOptions: public CExtractOptionsBase
       StdInMode(false),
       StdOutMode(false),
       YesToAll(false),
-      TestMode(false)
+      TestMode(false),
+      ActualOutputDir(NULL), WrittenFiles(NULL)
       {}
 };
 

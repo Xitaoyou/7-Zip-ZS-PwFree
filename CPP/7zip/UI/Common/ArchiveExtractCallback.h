@@ -416,6 +416,7 @@ private:
 
   CReadArcItem _item;
   FString _diskFilePath;
+  bool _outputCreated = false;
 
   CProcessedFileInfo _fi;
 
@@ -492,6 +493,7 @@ public:
   UInt64 AltStreams_UnpackSize;
 
   FString FirstExtractedPath;
+  UStringVector *WrittenFiles = NULL;
 
   FString DirPathPrefix_for_HashFiles;
 

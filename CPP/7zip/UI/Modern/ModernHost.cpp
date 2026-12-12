@@ -296,6 +296,8 @@ public:
     _cfFileCont = (CLIPFORMAT)::RegisterClipboardFormatW(CFSTR_FILECONTENTS);
     _cfPrefEffect = (CLIPFORMAT)::RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
   }
+  bool ExtractionFailed() const { return _triedExtract && !_extractOk; }
+
   ~CVirtualDropDataObject()
   {
     delete _provider;
@@ -424,6 +426,7 @@ public:
 struct CVirtualDragPayload
 {
   CObjectVector<NModernApp::CVirtualDragItem> Items;
+  UStringVector EntryPaths;
   NModernApp::IVirtualDragProvider *Provider;
 };
 
@@ -679,20 +682,23 @@ public:
       delete copy;
   }
 
-  void StartVirtualDrag(const CObjectVector<NModernApp::CVirtualDragItem> &items,
-      NModernApp::IVirtualDragProvider *provider) Z7_override
+  bool StartVirtualDrag(const CObjectVector<NModernApp::CVirtualDragItem> &items,
+      const UStringVector &entryPaths, NModernApp::IVirtualDragProvider *provider) Z7_override
   {
     std::lock_guard<std::mutex> lock(PostedMessagesMutex);
     const HWND hwnd = Hwnd.load();
-    if (!hwnd || items.IsEmpty() || !provider) { delete provider; return; }
+    if (!hwnd || items.IsEmpty() || !provider) { delete provider; return false; }
     CVirtualDragPayload *p = new CVirtualDragPayload();
     p->Items = items;
+    p->EntryPaths = entryPaths;
     p->Provider = provider;
     if (!::PostMessageW(hwnd, WM_APP_DO_VIRTUAL_DRAG, 0, (LPARAM)p))
     {
       delete p->Provider;
       delete p;
+      return false;
     }
+    return true;
   }
 
   void PostJsonToJs(const UString &json)
@@ -1504,11 +1510,19 @@ public:
           if (!p->Items.IsEmpty() && p->Provider)
           {
             ::ReleaseCapture();
-            IDataObject *dataObj = new CVirtualDropDataObject(Hwnd, p->Items, p->Provider);
+            CVirtualDropDataObject *dataObj = new CVirtualDropDataObject(Hwnd, p->Items, p->Provider);
             p->Provider = NULL;
             IDropSource *dropSrc = new CSimpleDropSource();
             DWORD effect = DROPEFFECT_NONE;
-            ::DoDragDrop(dataObj, dropSrc, DROPEFFECT_COPY, &effect);
+            const HRESULT result = ::DoDragDrop(dataObj, dropSrc, DROPEFFECT_COPY, &effect);
+            const wchar_t *error = NULL;
+            if (dataObj->ExtractionFailed())
+              error = L"Could not extract the dragged entries.";
+            else if (result == DRAGDROP_S_CANCEL || effect == DROPEFFECT_NONE)
+              error = L"Drag was cancelled or the destination declined the transfer.";
+            else if (result != DRAGDROP_S_DROP)
+              error = L"The drag could not complete.";
+            NModernApp::SendDragOutResult(*this, p->EntryPaths, error);
             dropSrc->Release();
             dataObj->Release();
           }

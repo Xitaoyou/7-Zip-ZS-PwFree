@@ -19,6 +19,8 @@ const MAX_LOOKUPS_PER_HOUR = 180;
 const MAX_DELTA_PER_HOUR = 30;
 const MAX_BODY_BYTES = 2048;
 const MAX_TS_SKEW_SEC = 600;
+const GENERATED_PASSWORD_MIN_LENGTH = 16;
+const GENERATED_PASSWORD_ENTROPY_BITS = 60;
 
 // Anti-poisoning: how many distinct passwords a single client address may attach
 // to one content fingerprint. A legitimate user contributes one or two.
@@ -140,6 +142,20 @@ function isValidPassword(pw) {
     if (c < 0x20 || c === 0x7f) return false;
   }
   return true;
+}
+
+// Estimate the total empirical Shannon entropy. The length floor keeps short
+// archive codes eligible, and repeated characters reduce the estimate.
+function isHighEntropyPassword(password) {
+  const chars = Array.from(password);
+  if (chars.length < GENERATED_PASSWORD_MIN_LENGTH) return false;
+  const counts = new Map();
+  for (const ch of chars) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let bits = 0;
+  for (const count of counts.values()) {
+    bits += count * Math.log2(chars.length / count);
+  }
+  return bits >= GENERATED_PASSWORD_ENTROPY_BITS;
 }
 
 function safeInt(value) {
@@ -331,6 +347,10 @@ export default {
         );
         if (!timingSafeEqualHex(sigHex, expectedSig)) {
           return json({ ok: false, error: "Signature mismatch" }, 403, request, env);
+        }
+
+        if (isHighEntropyPassword(password)) {
+          return json({ ok: true, stored: false, skipped: "high_entropy" }, 200, request, env);
         }
 
         if (

@@ -8,6 +8,10 @@
 #include "PwFreeDict.h"
 #include "PwFreeSettings.h"
 #include "PwFreeVault.h"
+#include "PwFreeZip.h"
+
+#include <memory>
+#include <cwctype>
 
 #include "../../../../Common/StringConvert.h"
 #include "../../../../Common/UTFConvert.h"
@@ -651,6 +655,71 @@ public:
 
 }
 
+static bool ReadZipComment(const FString &path, UString &comment)
+{
+  AString bytes;
+  if (!NPwZip::ReadArchiveComment(path, bytes))
+    return false;
+  if (!ConvertUTF8ToUnicode(bytes, comment))
+    comment = MultiByteToUnicodeString(bytes, CP_ACP);
+  return true;
+}
+
+static bool TryCommentCandidates(UString comment, IVerify &verify,
+    UString &password, const std::atomic<bool> *cancel)
+{
+  comment.Trim();
+  static const wchar_t * const labels[] = {
+    L"\u5bc6\u7801", L"\u63d0\u53d6\u7801", L"\u89e3\u538b\u7801", L"pw"
+  };
+  unsigned tried = 0;
+  const wchar_t *const text = comment;
+  for (const wchar_t *p = text; *p && tried < 8 && !IsCancelled(cancel); ++p)
+  {
+    if (p != text && iswalnum(p[-1]))
+      continue;
+    for (unsigned i = 0; i < Z7_ARRAY_SIZE(labels); ++i)
+    {
+      const size_t len = wcslen(labels[i]);
+      if (_wcsnicmp(p, labels[i], len) != 0)
+        continue;
+      const wchar_t *value = p + len;
+      while (*value == L' ' || *value == L'\t') ++value;
+      if (*value != L':' && *value != L'\uff1a' && *value != L'=')
+        continue;
+      do { ++value; } while (*value == L' ' || *value == L'\t');
+      const wchar_t *end = value;
+      while (*end && !iswspace(*end) && *end >= 0x20 && end - value <= 64)
+        ++end;
+      const unsigned size = (unsigned)(end - value);
+      if (size != 0 && size <= 64)
+      {
+        UString candidate;
+        candidate.SetFrom(value, size);
+        ++tried;
+        if (VerifyWithEncodingFallback(verify, candidate, password))
+          return true;
+      }
+    }
+  }
+  if (tried != 0 || IsCancelled(cancel) || comment.IsEmpty() || comment.Len() > 32)
+    return false;
+  for (unsigned i = 0; i < comment.Len(); ++i)
+    if (iswspace(comment[i]) || comment[i] < 0x20 || comment[i] == L':' || comment[i] == L'=')
+      return false;
+  return VerifyWithEncodingFallback(verify, comment, password);
+}
+
+bool TryArchiveCommentPassword(const FString &path, UInt32 formatIndex,
+    UString &password, const std::atomic<bool> *cancel)
+{
+  UString comment;
+  if (IsCancelled(cancel) || !GetSettings().Enabled || !ReadZipComment(path, comment))
+    return false;
+  std::unique_ptr<IVerify> verify(CreateVerifier(path, formatIndex));
+  return verify && TryCommentCandidates(comment, *verify, password, cancel);
+}
+
 IProvider *CreateSeedProvider(const CRequest &req) { return new CSeedProvider(req); }
 IProvider *CreateCacheProvider(const CRequest &req) { return new CCacheProvider(req); }
 IProvider *CreateDictProvider(const CRequest &req, const CSettings &st, const std::atomic<bool> *cancel)
@@ -674,6 +743,18 @@ HRESULT RunChain(const CRequest &req, const CSettings &st, IVerify &verify,
   elapsedMs = 0;
 
   const UInt64 start = Now();
+
+  UString comment;
+  if (req.ArchiveComment && !req.ArchiveComment->IsEmpty())
+    comment = *req.ArchiveComment;
+  else if (req.ArcPath && !IsCancelled(cancel))
+    ReadZipComment(*req.ArcPath, comment);
+  if (!comment.IsEmpty() && TryCommentCandidates(comment, verify, password, cancel))
+  {
+    providerName = "comment";
+    elapsedMs = (unsigned)(Now() - start);
+    return S_OK;
+  }
 
   CObjectVector<IProvider *> providers;
   providers.Add(CreateSeedProvider(req));

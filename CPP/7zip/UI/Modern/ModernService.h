@@ -33,8 +33,12 @@ public:
   virtual HWND GetOwnerHwnd() const = 0;
   virtual void SetDarkMode(bool isDark) = 0;
   virtual void StartDragOutFiles(const UStringVector &filePaths) = 0;
-  virtual void StartVirtualDrag(const CObjectVector<CVirtualDragItem> &items, IVirtualDragProvider *provider) = 0;
+  // Takes ownership of provider even when the drag cannot be queued.
+  virtual bool StartVirtualDrag(const CObjectVector<CVirtualDragItem> &items,
+      const UStringVector &entryPaths, IVirtualDragProvider *provider) = 0;
 };
+
+void SendDragOutResult(IModernEventSink &sink, const UStringVector &entryPaths, const wchar_t *error);
 
 class CModernService
 {

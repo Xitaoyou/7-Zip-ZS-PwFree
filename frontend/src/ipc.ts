@@ -10,10 +10,15 @@ export interface ArchiveEntry {
   encrypted: boolean;
 }
 
+export type PostExtractAction = 'none' | 'openFolder' | 'closeWindow' | 'sleep' | 'shutdown';
+
 export interface OpenArchiveResult {
   path: string;
   format: string;
   codepage?: string;
+  detectedEncoding?: string;
+  encodingConfidence?: number;
+  showEncodingBanner?: boolean;
   totalEntries: number;
   totalSize: number;
   totalPacked: number;
@@ -34,6 +39,13 @@ export interface AssocFormat {
   color: string;
 }
 
+export interface Win11MenuStatus {
+  registered: boolean;
+  available: boolean;
+  activeChannel?: 'sparse' | 'classic' | 'none';
+  classicRegistered?: boolean;
+}
+
 export interface ProgressEvent {
   taskId: string;
   phase: string;
@@ -43,6 +55,20 @@ export interface ProgressEvent {
   ok?: boolean;
   error?: string;
   outPath?: string;
+  writtenFiles?: string[];
+  postAction?: PostExtractAction;
+}
+
+export interface TaskWaitingInputEvent {
+  taskId: string;
+  archiveName: string;
+  reason: string;
+}
+
+export interface DragOutResultEvent {
+  ok: boolean;
+  error?: string;
+  entryPaths?: string[];
 }
 
 export interface AppSettings {

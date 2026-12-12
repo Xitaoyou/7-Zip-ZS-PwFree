@@ -37,6 +37,7 @@
 
 
 #include "ZipHandler.h"
+#include "ZipLegacyName.h"
 
 using namespace NWindows;
 
@@ -383,6 +384,20 @@ Z7_COM7F_IMF(CHandler::GetProperty(UInt32 index, PROPID propID, PROPVARIANT *val
   
   switch (propID)
   {
+    case kpidLegacyNameBytes:
+    {
+      if (item.IsUtf8())
+        break;
+      const CObjectVector<CExtraSubBlock> &blocks = extra.SubBlocks;
+      for (unsigned i = 0; i < blocks.Size(); ++i)
+        if (blocks[i].ID == NFileHeader::NExtraID::kIzUnicodeName && blocks[i].CheckIzUnicode(item.Name))
+          return prop.Detach(value);
+      prop.bstrVal = ::SysAllocStringByteLen(item.Name, item.Name.Len());
+      if (!prop.bstrVal)
+        return E_OUTOFMEMORY;
+      prop.vt = VT_BSTR;
+      break;
+    }
     case kpidPath:
     {
       UString res;

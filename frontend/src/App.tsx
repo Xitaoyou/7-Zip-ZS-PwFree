@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import {
   Archive, ArrowLeft, CheckCircle2, ChevronDown, ChevronRight, ChevronUp,
-  Eye, EyeOff, FolderOpen, KeyRound, Lock, Minus, Moon, PackagePlus, Plus, Search, Settings,
+  Eye, EyeOff, FolderOpen, KeyRound, Layers, Lock, Minus, Moon, PackagePlus, Plus, Search, Settings,
   ShieldAlert, ShieldCheck, Square, Sun, Trash2, X
 } from 'lucide-react'
 import {
   ipcCall, ipcOn,
-  type AppSettings, type ArchiveEntry, type OpenArchiveResult, type ProgressEvent, type VaultEntry
+  type AppSettings, type ArchiveEntry, type DragOutResultEvent, type OpenArchiveResult,
+  type PostExtractAction, type ProgressEvent, type TaskWaitingInputEvent, type VaultEntry
 } from './ipc'
 import { VirtualArchiveList, isPreviewableEntry } from './VirtualList'
 import { SettingsModal, type SettingsTabKey } from './SettingsModal'
 import { OnboardingModal, type OnboardingChoice } from './OnboardingModal'
+import { TaskQueuePanel, type QueueTaskItem } from './components/TaskQueuePanel'
+import { EncodingBanner } from './components/EncodingBanner'
 import { readFlag, readStringArray, writeFlag, writeJson } from './storage'
 
 type ViewMode = 'home' | 'archive' | 'compress' | 'batch'
@@ -216,9 +219,17 @@ export default function App() {
   const [compUpdateMode, setCompUpdateMode] = useState<'add' | 'update' | 'sync'>('add')
   const [compExtraParams, setCompExtraParams] = useState('')
 
-  // Progress overlay
+  // Progress overlay & unified background task queue
   const [progress, setProgress] = useState<ProgressEvent | null>(null)
   const [recentPaths, setRecentPaths] = useState<string[]>(() => readStringArray('unlockzip_recent'))
+  const [queueTasks, setQueueTasks] = useState<QueueTaskItem[]>([])
+  const [showQueue, setShowQueue] = useState(false)
+  const [queueMode, setQueueMode] = useState<'parallel' | 'sequential'>('sequential')
+  const [postAction, setPostAction] = useState<PostExtractAction>('openFolder')
+  const [encodingBannerDismissed, setEncodingBannerDismissed] = useState(false)
+  const [dragOutFallback, setDragOutFallback] = useState<{ error: string; entryPaths: string[] } | null>(null)
+  const postActionRef = useRef<PostExtractAction>('openFolder')
+  useEffect(() => { postActionRef.current = postAction }, [postAction])
   /**
    * Set when the user dismisses a running progress overlay. There is no RPC to
    * cancel a task (only `archive.cancelOpen`, which aborts a pending unlock), so
@@ -308,6 +319,8 @@ export default function App() {
     setFailedArcPath('')
     setNeedPwPath(null)
     setExtractPwPrompt(null)
+    setEncodingBannerDismissed(false)
+    setDragOutFallback(null)
     setPwDropOpen(null)
     setUnlockBusy(null)
     setUnlockMsg('')
@@ -460,11 +473,79 @@ export default function App() {
       })
       .finally(() => setSettingsLoaded(true))
     const offProg = ipcOn<ProgressEvent>('task.progress', (ev) => {
+      // Sync unified background task queue regardless of whether the modal overlay was dismissed
+      setQueueTasks((prev) => {
+        const idx = prev.findIndex((t) => t.taskId === ev.taskId)
+        const nextStatus: QueueTaskItem['status'] = ev.done
+          ? (ev.ok === false ? 'error' : 'done')
+          : 'running'
+        if (idx === -1) {
+          return [{
+            taskId: ev.taskId,
+            title: ev.phase || '归档任务',
+            archiveName: ev.currentFile || ev.phase || '归档任务',
+            phase: ev.phase,
+            percent: ev.percent,
+            currentFile: ev.currentFile,
+            status: nextStatus,
+            outPath: ev.outPath,
+            writtenFiles: ev.writtenFiles,
+            error: ev.error,
+            createdAt: Date.now(),
+          }, ...prev].slice(0, 50)
+        }
+        const updated = [...prev]
+        updated[idx] = {
+          ...updated[idx],
+          phase: ev.phase || updated[idx].phase,
+          percent: ev.percent,
+          currentFile: ev.currentFile || updated[idx].currentFile,
+          status: nextStatus,
+          outPath: ev.outPath || updated[idx].outPath,
+          writtenFiles: ev.writtenFiles?.length ? ev.writtenFiles : updated[idx].writtenFiles,
+          error: ev.error || updated[idx].error,
+        }
+        return updated
+      })
+
+      if (ev.done && ev.ok !== false && ev.postAction === 'closeWindow') {
+        ipcCall('window.close').catch(() => {})
+      }
+
       // A task the user dismissed keeps running on the native side, but its
       // events stop driving a modal they chose to close.
       if (progressDismissedRef.current && !ev.done) return
       if (ev.done) setProgressDismissed(false)
       setProgress(ev)
+    })
+    const offWaiting = ipcOn<TaskWaitingInputEvent>('task.waitingInput', (ev) => {
+      if (!ev?.taskId) return
+      setQueueTasks((prev) => {
+        const idx = prev.findIndex((t) => t.taskId === ev.taskId)
+        if (idx === -1) {
+          return [{
+            taskId: ev.taskId,
+            title: ev.archiveName || '后台任务',
+            archiveName: ev.archiveName || '后台任务',
+            phase: 'waiting',
+            percent: 0,
+            currentFile: '',
+            status: 'waiting_input' as const,
+            waitingReason: ev.reason,
+            createdAt: Date.now(),
+          }, ...prev].slice(0, 50)
+        }
+        const updated = [...prev]
+        updated[idx] = { ...updated[idx], status: 'waiting_input', waitingReason: ev.reason }
+        return updated
+      })
+    })
+    const offDragOut = ipcOn<DragOutResultEvent>('dragOut.result', (ev) => {
+      if (!ev || ev.ok) return
+      setDragOutFallback({
+        error: ev.error || '虚拟拖出解压失败，可改用「解压选中项」完成提取',
+        entryPaths: ev.entryPaths || [],
+      })
     })
     const offDelegated = ipcOn<{ phase?: string }>('task.delegated', (ev) => {
       setProgress(null)
@@ -489,6 +570,8 @@ export default function App() {
       })
     return () => {
       offProg()
+      offWaiting()
+      offDragOut()
       offDelegated()
       offLaunch()
     }
@@ -649,13 +732,30 @@ export default function App() {
       const slash = Math.max(arcInfo.path.lastIndexOf('\\'), arcInfo.path.lastIndexOf('/'))
       outDir = slash >= 0 ? arcInfo.path.slice(0, slash + 1) : '.'
     }
+    const taskId = nextTaskId('ext')
+    const arcName = arcInfo.path.split(/[\\/]/).pop() || arcInfo.path
+    const effectivePostAction: PostExtractAction = postAction === 'openFolder'
+      ? (openFolder ? 'openFolder' : 'none')
+      : postAction
+    setQueueTasks((prev) => [{
+      taskId,
+      title: onlySelected ? '解压选中项' : '解压压缩包',
+      archiveName: arcName,
+      phase: 'extract',
+      percent: 0,
+      currentFile: '准备解压...',
+      status: 'running' as const,
+      outPath: outDir,
+      createdAt: Date.now(),
+    }, ...prev].slice(0, 50))
     await ipcCall('archive.extract', {
-      taskId: nextTaskId('ext'),
+      taskId,
       outDir,
       smartExtract,
       toSubfolder,
       deleteAfter: onlySelected ? false : deleteAfterExt,
-      openFolder,
+      openFolder: effectivePostAction === 'openFolder',
+      postAction: effectivePostAction,
       password: explicitPw !== undefined ? explicitPw : pwInput,
       saveToVault: explicitPw !== undefined ? savePwToVault : false,
       skipContribute,
@@ -969,6 +1069,27 @@ export default function App() {
             <Search className="h-3 w-3" />
             <span>命令</span>
             <kbd className="rounded bg-black/[0.06] px-1 py-0.2 font-mono text-[9px] dark:bg-white/[0.08]">Ctrl+K</kbd>
+          </button>
+          <button
+            onClick={() => setShowQueue(true)}
+            title="后台任务队列"
+            className="relative mr-0.5 flex h-7 items-center gap-1 rounded-lg px-2 text-neutral-500 transition hover:bg-black/[0.05] hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/[0.08] dark:hover:text-white"
+          >
+            <Layers className="h-3.5 w-3.5" />
+            {(() => {
+              const active = queueTasks.filter((t) => t.status === 'running' || t.status === 'queued' || t.status === 'waiting_input')
+              const hasWaiting = active.some((t) => t.status === 'waiting_input')
+              if (!active.length) return null
+              return (
+                <span className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold ${
+                  hasWaiting
+                    ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400'
+                    : 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
+                }`}>
+                  {active.length}
+                </span>
+              )
+            })()}
           </button>
           <button
             onClick={toggleLightDark}
@@ -1452,7 +1573,7 @@ export default function App() {
                       className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400"
                     >
                       <ShieldCheck className="h-3 w-3" />
-                      {arcInfo.pwSource === 'vault' ? '密码本解锁' : arcInfo.pwSource === 'community' ? '自有云库解锁' : arcInfo.pwSource === 'clipboard' ? '剪贴板自动解锁' : '已自动解锁'}
+                      {arcInfo.pwSource === 'vault' ? '密码本解锁' : arcInfo.pwSource === 'comment' ? '注释自动解锁' : arcInfo.pwSource === 'community' ? '自有云库解锁' : arcInfo.pwSource === 'clipboard' ? '剪贴板自动解锁' : '已自动解锁'}
                     </span>
                   )}
                 </div>
@@ -1543,6 +1664,48 @@ export default function App() {
                   >
                     知道了
                   </button>
+                </div>
+              )}
+
+              {arcInfo.showEncodingBanner && !encodingBannerDismissed && (
+                <EncodingBanner
+                  detectedEncoding={arcInfo.detectedEncoding}
+                  confidence={arcInfo.encodingConfidence}
+                  currentCodepage={arcCodepage}
+                  onSelectCodepage={(cp) => {
+                    setArcCodepage(cp)
+                    setEncodingBannerDismissed(true)
+                    openArchive(arcInfo.path, pwInput, cp, false)
+                  }}
+                  onDismiss={() => setEncodingBannerDismissed(true)}
+                />
+              )}
+
+              {dragOutFallback && (
+                <div className="flex items-center justify-between gap-2 border-b border-amber-500/20 bg-amber-500/[0.08] px-5 py-1.5 text-xs text-amber-800 dark:text-amber-200">
+                  <span>{dragOutFallback.error}</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (dragOutFallback.entryPaths.length > 0) {
+                          setSelectedItems(new Set(dragOutFallback.entryPaths))
+                        }
+                        setDragOutFallback(null)
+                        triggerExtract(true, true)
+                      }}
+                      className="rounded-md bg-blue-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-blue-700"
+                    >
+                      改用解压选中项...
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDragOutFallback(null)}
+                      className="opacity-70 hover:opacity-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -2861,6 +3024,29 @@ export default function App() {
       {settingsLoaded && onboardingDone === false && (
         <OnboardingModal onChoose={finishOnboarding} />
       )}
+
+      <TaskQueuePanel
+        open={showQueue}
+        tasks={queueTasks}
+        queueMode={queueMode}
+        postAction={postAction}
+        onClose={() => setShowQueue(false)}
+        onQueueModeChange={setQueueMode}
+        onPostActionChange={(act) => {
+          setPostAction(act)
+          setOpenFolder(act === 'openFolder')
+        }}
+        onCancelTask={(taskId) => {
+          ipcCall('task.cancel', { taskId }).catch(() => {})
+          setQueueTasks((prev) =>
+            prev.map((t) => (t.taskId === taskId ? { ...t, status: 'cancelled' } : t))
+          )
+        }}
+        onOpenOutput={(p) => { ipcCall('shell.openPath', { path: p }).catch(() => {}) }}
+        onClearFinished={() => {
+          setQueueTasks((prev) => prev.filter((t) => t.status === 'running' || t.status === 'queued' || t.status === 'waiting_input'))
+        }}
+      />
 
       {showSettings && (
         <SettingsModal

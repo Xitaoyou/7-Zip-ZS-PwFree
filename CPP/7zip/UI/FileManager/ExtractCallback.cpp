@@ -239,6 +239,7 @@ Z7_COM7F_IMF(CExtractCallbackImp::AskOverwrite(
     case IDNO:            *answer = NOverwriteAnswer::kNo; break;
     case IDB_YES_TO_ALL:  *answer = NOverwriteAnswer::kYesToAll; break;
     case IDB_NO_TO_ALL:   *answer = NOverwriteAnswer::kNoToAll; break;
+    case IDB_AUTO_RENAME_ONCE: *answer = NOverwriteAnswer::kAutoRenameOnce; break;
     case IDB_AUTO_RENAME: *answer = NOverwriteAnswer::kAutoRename; break;
     default: return E_FAIL;
   }
@@ -391,14 +392,6 @@ Z7_COM7F_IMF(CExtractCallbackImp::SetOperationResult(Int32 opRes, Int32 encrypte
   switch (opRes)
   {
     case NArchive::NExtract::NOperationResult::kOK:
-      #ifdef Z7_PWFREE
-      if (PasswordEnteredManually && !Password.IsEmpty() && !_currentArchivePath.IsEmpty())
-      {
-        PasswordEnteredManually = false;
-        NPwFree::Vault_Add(Password, UString());
-        NPwFree::Community_ContributeAsync(us2fs(_currentArchivePath), Password);
-      }
-      #endif
       break;
     default:
     {
@@ -438,7 +431,6 @@ HRESULT CExtractCallbackImp::BeforeOpen(const wchar_t *name, bool /* testMode */
 {
   _currentArchivePath = name;
   _needWriteArchivePath = true;
-  PasswordEnteredManually = false;
   #ifndef Z7_SFX
   RINOK(ProgressDialog->Sync.CheckStop())
   ProgressDialog->Sync.Set_TitleFileName(name);
@@ -729,7 +721,6 @@ Z7_COM7F_IMF(CExtractCallbackImp::CryptoGetTextPassword(BSTR *password))
       return E_ABORT;
     Password = dialog.Password;
     PasswordIsDefined = true;
-    PasswordEnteredManually = !Password.IsEmpty();
     #ifndef Z7_SFX
     if (dialog.ShowPassword != showPassword)
       NExtract::Save_ShowPassword(dialog.ShowPassword);
@@ -781,6 +772,7 @@ Z7_COM7F_IMF(CExtractCallbackImp::AskWrite(
       return S_OK;
     }
 
+    bool renameOnce = false;
     switch ((int)OverwriteMode)
     {
       case NExtract::NOverwriteMode::kSkip:
@@ -807,6 +799,7 @@ Z7_COM7F_IMF(CExtractCallbackImp::AskWrite(
           case NOverwriteAnswer::kNoToAll: OverwriteMode = NExtract::NOverwriteMode::kSkip; return S_OK;
           case NOverwriteAnswer::kYes: break;
           case NOverwriteAnswer::kYesToAll: OverwriteMode = NExtract::NOverwriteMode::kOverwrite; break;
+          case NOverwriteAnswer::kAutoRenameOnce: renameOnce = true; break;
           case NOverwriteAnswer::kAutoRename: OverwriteMode = NExtract::NOverwriteMode::kRename; break;
           default:
             return E_FAIL;
@@ -817,7 +810,7 @@ Z7_COM7F_IMF(CExtractCallbackImp::AskWrite(
         break;
     }
     
-    if (OverwriteMode == NExtract::NOverwriteMode::kRename)
+    if (renameOnce || OverwriteMode == NExtract::NOverwriteMode::kRename)
     {
       if (!AutoRenamePath(destPathSys))
       {

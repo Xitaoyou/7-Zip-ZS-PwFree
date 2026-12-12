@@ -931,13 +931,10 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
           baseFolder = _dropPath;
     
         UString specFolder ('*');
-        if (_fileNames.Size() == 1)
-          specFolder = GetSubFolderNameForExtract(fs2us(fi0.Name));
         specFolder.Add_PathSepar();
 
         // Streamlined Smart Extract: single entry replaces both "Extract Here" and "Extract to folder\".
-        // 7zG runs with -spe (eliminate duplicate root) so single-root archives unpack cleanly in place
-        // and multi-file archives unpack safely into a same-name subfolder.
+        // The wildcard and -spe select the shared Smart Extract rule.
         if ((contextMenuFlags & (NContextMenuFlags::kExtractHere | NContextMenuFlags::kExtractTo)) != 0)
         {
           CCommandMapItem cmi;

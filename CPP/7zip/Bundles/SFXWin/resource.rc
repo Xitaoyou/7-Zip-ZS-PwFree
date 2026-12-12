@@ -1,3 +1,4 @@
+#define Z7_SFX
 #include "../../MyVersionInfo.rc"
 #include "../../GuiCommon.rc"
 #include "../../UI/GUI/ExtractDialogRes.h"

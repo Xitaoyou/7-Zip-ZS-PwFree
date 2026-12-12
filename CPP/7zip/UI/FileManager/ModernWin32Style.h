@@ -11,6 +11,49 @@
 
 namespace NModernWin32 {
 
+inline void CenterOnOwnerMonitor(HWND dialog, HWND owner = NULL)
+{
+  if (!owner) owner = ::GetWindow(dialog, GW_OWNER);
+  MONITORINFO info = {};
+  info.cbSize = sizeof(info);
+  RECT rect;
+  if (!::GetMonitorInfoW(::MonitorFromWindow(owner ? owner : dialog,
+      MONITOR_DEFAULTTONEAREST), &info) || !::GetWindowRect(dialog, &rect))
+    return;
+  const RECT &work = info.rcWork;
+  const LONG x = work.left + (work.right - work.left - (rect.right - rect.left)) / 2;
+  const LONG y = work.top + (work.bottom - work.top - (rect.bottom - rect.top)) / 2;
+  ::SetWindowPos(dialog, NULL, x < work.left ? work.left : x,
+      y < work.top ? work.top : y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+inline bool FlashIfOwnerInBackground(HWND dialog, HWND owner = NULL)
+{
+  if (!owner) owner = ::GetWindow(dialog, GW_OWNER);
+  const HWND foreground = ::GetForegroundWindow();
+  if (!owner || (foreground && ::GetAncestor(owner, GA_ROOTOWNER) ==
+      ::GetAncestor(foreground, GA_ROOTOWNER)))
+    return false;
+  FLASHWINFO flash = { sizeof(FLASHWINFO), ::GetAncestor(owner, GA_ROOTOWNER),
+      FLASHW_TRAY | FLASHW_TIMERNOFG, 0, 0 };
+  ::FlashWindowEx(&flash);
+  return true;
+}
+
+inline void PreventInitialActivation(UINT message, LPARAM param, bool &background)
+{
+  if (message == WM_WINDOWPOSCHANGING && background)
+  {
+    WINDOWPOS *position = (WINDOWPOS *)param;
+    if (position->flags & SWP_SHOWWINDOW)
+    {
+      position->flags |= SWP_NOACTIVATE | SWP_NOZORDER;
+      background = false;
+    }
+  }
+}
+
+
 struct CThemePalette
 {
   bool IsDark;

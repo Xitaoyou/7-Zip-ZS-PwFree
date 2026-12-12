@@ -45,7 +45,8 @@ enum ESource
   kSrcBook,      // user password book
   kSrcDict,      // bundled or downloaded dictionary
   kSrcCloud,     // remote "hash -> password" lookup service
-  kSrcMask       // generated mask / brute force
+  kSrcMask,      // generated mask / brute force
+  kSrcComment    // transient candidate from archive metadata
 };
 
 const char *GetSourceName(ESource src);
@@ -70,6 +71,7 @@ struct CRequest
   bool HeadersEncrypted;
   // Password the caller already knows (retry, second volume, ...). Optional.
   const UString *Seed;
+  const UString *ArchiveComment = NULL;
 
   CRequest();
 };
@@ -88,6 +90,10 @@ struct CAnswer
 };
 
 HRESULT Resolve(const CRequest &req, CAnswer &ans, const std::atomic<bool> *cancel = NULL);
+// Tries at most eight explicit candidates in archive metadata, without cloud or cache.
+bool TryArchiveCommentPassword(const FString &path, UInt32 formatIndex,
+    UString &password, const std::atomic<bool> *cancel = NULL);
+
 HRESULT ResolveLocal(const CRequest &req, CAnswer &ans, const std::atomic<bool> *cancel = NULL);
 
 /*

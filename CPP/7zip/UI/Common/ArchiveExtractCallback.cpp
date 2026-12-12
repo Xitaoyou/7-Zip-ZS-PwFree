@@ -1254,6 +1254,7 @@ HRESULT CArchiveExtractCallback::CheckExistFile(FString &fullProcessedPath, bool
     if (_overwriteMode == NExtract::NOverwriteMode::kSkip)
       return S_OK;
     
+    bool renameOnce = false;
     if (_overwriteMode == NExtract::NOverwriteMode::kAsk)
     {
       const int slashPos = fullProcessedPath.ReverseFind_PathSepar();
@@ -1287,6 +1288,9 @@ HRESULT CArchiveExtractCallback::CheckExistFile(FString &fullProcessedPath, bool
         case NOverwriteAnswer::kYesToAll:
           _overwriteMode = NExtract::NOverwriteMode::kOverwrite;
           break;
+        case NOverwriteAnswer::kAutoRenameOnce:
+          renameOnce = true;
+          break;
         case NOverwriteAnswer::kAutoRename:
           _overwriteMode = NExtract::NOverwriteMode::kRename;
           break;
@@ -1295,7 +1299,7 @@ HRESULT CArchiveExtractCallback::CheckExistFile(FString &fullProcessedPath, bool
       }
     } // NExtract::NOverwriteMode::kAsk
 
-    if (_overwriteMode == NExtract::NOverwriteMode::kRename)
+    if (renameOnce || _overwriteMode == NExtract::NOverwriteMode::kRename)
     {
       if (!AutoRenamePath(fullProcessedPath))
       {
@@ -1475,6 +1479,7 @@ HRESULT CArchiveExtractCallback::GetExtractStream(CMyComPtr<ISequentialOutStream
     {
       bool linkWasSet = false;
       RINOK(SetLink(fullProcessedPath, _link, linkWasSet))
+      _outputCreated = linkWasSet;
 /*
       // we don't set attributes for placeholder.
       if (linkWasSet)
@@ -1513,6 +1518,7 @@ HRESULT CArchiveExtractCallback::GetExtractStream(CMyComPtr<ISequentialOutStream
           RINOK(CreateHardLink2(fullProcessedPath, hl, link_was_Created))
           if (!link_was_Created)
             return S_OK;
+          _outputCreated = true;
           // printf("\nHard linkWasSet Archive_Get_HardLinkNode %s\n", GetAnsiString(_diskFilePath));
           // _needSetAttrib = true; // do we need to set attribute ?
           SetAttrib(_diskFilePath);
@@ -1587,6 +1593,7 @@ HRESULT CArchiveExtractCallback::GetExtractStream(CMyComPtr<ISequentialOutStream
   
   SET_NEED_SET_OWNER
   _needSetAttrib = needSetAttrib;
+  _outputCreated = true;
 
   bool is_SymLink_in_Data = false;
 
@@ -1742,6 +1749,7 @@ Z7_COM7F_IMF(CArchiveExtractCallback::GetStream(const UInt32 index, ISequentialO
 #endif
 
   _diskFilePath.Empty();
+  _outputCreated = false;
 
   #ifdef SUPPORT_LINKS
   // _copyFile_Path.Empty();
@@ -2857,7 +2865,21 @@ Z7_COM7F_IMF(CArchiveExtractCallback::SetOperationResult(Int32 opRes))
   #endif // Z7_SFX
 
   RINOK(CloseReparseAndFile())
-  
+  if (WrittenFiles && WrittenFiles->Size() < 50 && _outputCreated && !_item.IsDir &&
+      opRes == NArchive::NExtract::NOperationResult::kOK && !_diskFilePath.IsEmpty())
+  {
+    NFind::CFileInfo info;
+    if (info.Find(_diskFilePath) && !info.IsDir())
+    {
+      const UString path = fs2us(_diskFilePath);
+      bool duplicate = false;
+      for (unsigned i = 0; i < WrittenFiles->Size(); ++i)
+        if ((*WrittenFiles)[i] == path) { duplicate = true; break; }
+      if (!duplicate)
+        WrittenFiles->Add(path);
+    }
+  }
+
 #ifdef Z7_USE_SECURITY_CODE
   RINOK(SetSecurityInfo(_index, _diskFilePath))
 #endif

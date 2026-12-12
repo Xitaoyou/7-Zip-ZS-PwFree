@@ -29,6 +29,7 @@ WIN_OBJS = $(WIN_OBJS) \
   $O\Window.obj \
 
 WIN_CTRL_OBJS = \
+  $O\Dialog.obj \
 
 7ZIP_COMMON_OBJS = $(7ZIP_COMMON_OBJS) \
   $O\FilePathAutoRename.obj \

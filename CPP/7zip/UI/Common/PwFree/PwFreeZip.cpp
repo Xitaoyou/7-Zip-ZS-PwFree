@@ -109,7 +109,7 @@ static UInt64 Get64(const Byte *p)
   directory. A plain archive yields zero.
 */
 static bool FindEocd(CReader &r, UInt64 fileSize, UInt64 &cdOffset, UInt64 &cdSize,
-    UInt64 &numEntries, UInt64 &base)
+    UInt64 &numEntries, UInt64 &base, AString *comment = NULL)
 {
   const UInt64 tailMax = 65557; // 22 byte record + 65535 byte comment
   const UInt64 tailSize = (fileSize < tailMax) ? fileSize : tailMax;
@@ -125,6 +125,11 @@ static bool FindEocd(CReader &r, UInt64 fileSize, UInt64 &cdOffset, UInt64 &cdSi
     if (Get32(tail + i) != kEocdSig)
       continue;
     const Byte *p = tail + i;
+    const unsigned commentSize = Get16(p + 20);
+    if (i + 22 + commentSize > tailSize || (comment && i + 22 + commentSize != tailSize))
+      continue;
+    if (comment)
+      comment->SetFrom((const char *)p + 22, commentSize);
     numEntries = Get16(p + 10);
     cdSize = Get32(p + 12);
     cdOffset = Get32(p + 16);
@@ -165,6 +170,15 @@ static bool FindEocd(CReader &r, UInt64 fileSize, UInt64 &cdOffset, UInt64 &cdSi
     return true;
   }
   return false;
+}
+
+bool ReadArchiveComment(const FString &path, AString &comment)
+{
+  CReader reader;
+  UInt64 size, offset, cdSize, entries, base;
+  comment.Empty();
+  return reader.Open(path, size) &&
+      FindEocd(reader, size, offset, cdSize, entries, base, &comment) && !comment.IsEmpty();
 }
 
 static bool ParseAesExtra(const Byte *extra, size_t extraSize, unsigned &strength, unsigned &method)

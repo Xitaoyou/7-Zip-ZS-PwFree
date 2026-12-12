@@ -6,6 +6,9 @@
 #include "../../../Windows/Control/Dialog.h"
 
 #include "DialogSize.h"
+#ifndef Z7_SFX
+#include <atomic>
+#endif
 #include "OverwriteDialogRes.h"
 
 namespace NOverwriteDialog
@@ -63,15 +66,10 @@ class COverwriteDialog: public NWindows::NControl::CModalDialog
 
   void SetItemIcon(unsigned iconID, HICON hIcon);
   void SetFileInfoControl(const NOverwriteDialog::CFileInfo &fileInfo, unsigned textID, unsigned iconID, unsigned iconID_2);
-  #ifndef Z7_SFX
-  bool _modernDark;
-  int _hoverBtn;   // 0=none, 1=close, 2=yesAll, 3=yes, 4=no, 5=noAll, 6=rename, 7=cancel
-  int _pressedBtn;
-  RECT _rcClose, _rcYesAll, _rcYes, _rcNo, _rcNoAll, _rcRename, _rcCancel;
-  void ComputeModernLayout(int w, int h, int dpi);
-  int HitTestModernBtn(int x, int y) const;
-  virtual bool OnMessage(UINT message, WPARAM wParam, LPARAM lParam) Z7_override;
-  #endif
+#ifndef Z7_SFX
+  bool _background;
+  bool OnMessage(UINT message, WPARAM wParam, LPARAM lParam) Z7_override;
+#endif
   virtual bool OnInit() Z7_override;
   virtual bool OnDestroy() Z7_override;
   virtual bool OnButtonClicked(unsigned buttonID, HWND buttonHWND) Z7_override;
@@ -84,10 +82,15 @@ public:
   NOverwriteDialog::CFileInfo OldFileInfo;
   NOverwriteDialog::CFileInfo NewFileInfo;
 
+#ifndef Z7_SFX
+  HWND PlacementOwner = NULL;
+  const std::atomic<bool> *CancelFlag = NULL;
+#endif
+
   COverwriteDialog():
-    #ifndef Z7_SFX
-    _modernDark(false), _hoverBtn(0), _pressedBtn(0),
-    #endif
+#ifndef Z7_SFX
+    _background(false),
+#endif
     ShowExtraButtons(true), DefaultButton_is_NO(false), ArchiveConflictMode(false) {}
 
   INT_PTR Create(HWND parent = NULL)
